@@ -177,6 +177,7 @@ impl MpvPlayer {
         let target = seconds.max(0.0);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.position_secs = target;
+            guard.is_buffering = true;
         }
         let _ = self.tx.send(PlayerCommand::Seek(target));
     }
@@ -262,6 +263,8 @@ fn run_mpv_worker(
         set_opt(mpv, "cache", "yes");
         set_opt(mpv, "demuxer-max-bytes", "64M");
         set_opt(mpv, "demuxer-readahead-secs", "5");
+        set_opt(mpv, "demuxer-seekable-cache", "yes");
+        set_opt(mpv, "hr-seek", "no");
         set_opt(mpv, "network-timeout", "10");
         set_opt(mpv, "vd-lavc-threads", "0");
         let vol_opt = format!("{:.0}", initial_volume.clamp(0.0, 100.0));
@@ -482,6 +485,7 @@ fn run_mpv_worker(
 
             let paused = get_prop_flag(mpv, "pause").unwrap_or(true);
             let paused_for_cache = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
+            let seeking = get_prop_flag(mpv, "seeking").unwrap_or(false);
             let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
             let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
             let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
@@ -493,7 +497,7 @@ fn run_mpv_worker(
                     if pending_pause.load(Ordering::Acquire) == -1 {
                         g.is_playing = !paused && dur > 0.0;
                     }
-                    g.is_buffering = paused_for_cache;
+                    g.is_buffering = paused_for_cache || seeking;
                     g.position_secs = pos;
                     g.duration_secs = dur;
                 }

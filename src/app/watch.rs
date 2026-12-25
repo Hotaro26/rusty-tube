@@ -521,6 +521,35 @@ impl YouTubeApp {
                         )
                     }),
             )
+            // Buffering indicator while seeking or re-buffering mid-playback
+            .when(
+                snapshot.frame.is_some() && snapshot.is_buffering && !self.is_seeking,
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_full()
+                                    .backdrop_blur(px(20.))
+                                    .bg(rgb(0x000000).opacity(0.55))
+                                    .text_color(rgb(0xffffff))
+                                    .child(Spinner::new().small())
+                                    .child(div().text_xs().font_medium().child("Buffering…")),
+                            ),
+                    )
+                },
+            )
             // Center play badge when paused
             .when(!is_playing && !snapshot.is_loading && snapshot.frame.is_some(), |this| {
                 this.child(

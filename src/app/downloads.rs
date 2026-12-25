@@ -1474,6 +1474,7 @@ impl YouTubeApp {
                                 is_live: false,
                             };
                             let item_play = item.clone();
+                            let item_id_ctx = item.id.clone();
                             let v_rc = summary.clone();
                             render_grid_video_card(
                                 &summary,
@@ -1485,8 +1486,9 @@ impl YouTubeApp {
                                 }),
                                 Some(Box::new(cx.listener(
                                     move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                                        this.open_video_context_menu(
+                                        this.open_downloaded_video_context_menu(
                                             v_rc.clone(),
+                                            item_id_ctx.clone(),
                                             ev.position,
                                             cx,
                                         );

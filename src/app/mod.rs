@@ -104,6 +104,7 @@ pub enum DownloadsSplitLayout {
 #[derive(Debug, Clone)]
 pub struct VideoContextMenu {
     pub video: VideoSummary,
+    pub download_id: Option<String>,
     pub position: Point<Pixels>,
 }
 
@@ -3227,7 +3228,26 @@ impl YouTubeApp {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.video_context_menu = Some(VideoContextMenu { video, position });
+        self.video_context_menu = Some(VideoContextMenu {
+            video,
+            download_id: None,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub fn open_downloaded_video_context_menu(
+        &mut self,
+        video: VideoSummary,
+        download_id: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_context_menu = Some(VideoContextMenu {
+            video,
+            download_id: Some(download_id),
+            position,
+        });
         cx.notify();
     }
 
@@ -3256,7 +3276,7 @@ impl YouTubeApp {
         let raw_x: f32 = menu.position.x.into();
         let raw_y: f32 = menu.position.y.into();
         let menu_w = 210.0_f32;
-        let menu_h = 176.0_f32;
+        let menu_h = if menu.download_id.is_some() { 216.0_f32 } else { 176.0_f32 };
         let left = raw_x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
         let top = raw_y.clamp(8.0, (vp_h - menu_h - 8.0).max(8.0));
 
@@ -3264,6 +3284,7 @@ impl YouTubeApp {
         let v_save = menu.video.clone();
         let v_dl = menu.video.clone();
         let v_copy = menu.video.video_id.clone();
+        let dl_delete_id = menu.download_id.clone();
         let glass = self.menu_glass_effect;
         let card_bg = if glass {
             cx.theme().popover.opacity(0.68)
@@ -3435,7 +3456,38 @@ impl YouTubeApp {
                                     .text_color(cx.theme().foreground)
                                     .child("Copy link"),
                             ),
-                    ),
+                    )
+                    .when_some(dl_delete_id, |m, del_id| {
+                        m.child(
+                            div()
+                                .id("ctx-delete-download")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
+                                .px_2p5()
+                                .py_2()
+                                .rounded(px(9.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.video_context_menu = None;
+                                    this.delete_downloaded_item(&del_id, cx);
+                                }))
+                                .child(
+                                    Icon::new(LucideIcon::Trash)
+                                        .size(px(15.))
+                                        .text_color(cx.theme().danger),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(cx.theme().danger)
+                                        .child("Delete download"),
+                                ),
+                        )
+                    }),
             )
             .into_any_element()
     }
