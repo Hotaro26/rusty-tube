@@ -142,13 +142,6 @@ where
                                     .child(meta),
                             )
                         }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .pt_0p5()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(LucideIcon::EllipsisVertical).size(px(16.))),
                 ),
         )
         .into_any_element()

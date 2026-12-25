@@ -1881,11 +1881,142 @@ fn download_url_to_file(
     progress: &Arc<Mutex<ProgressSnapshot>>,
     control: &DownloadControl,
 ) -> Result<(), String> {
-    use std::io::Write as _;
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::sync::atomic::AtomicU64;
+
+    let ua: &'static str = if url.contains("c=VISIONOS") {
+        innertube_rs::constants::clients::VISIONOS_USER_AGENT
+    } else if url.contains("c=ANDROID_VR") {
+        innertube_rs::constants::clients::ANDROID_VR_USER_AGENT
+    } else if url.contains("c=IOS") {
+        innertube_rs::constants::clients::IOS_USER_AGENT
+    } else if url.contains("c=ANDROID") {
+        innertube_rs::constants::clients::ANDROID_USER_AGENT
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+    };
 
     rt.block_on(async {
+        // Probe total size via a 1-byte Range request so we can run parallel chunked downloads
+        let probe = http
+            .get(url)
+            .header("User-Agent", ua)
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?;
+
+        let ranged_total = if probe.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            probe
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|n| n.parse::<u64>().ok())
+        } else {
+            None
+        };
+
+        if let Some(total) = ranged_total.filter(|&t| t >= 1_048_576) {
+            let file = std::fs::File::create(dest)
+                .map_err(|e| format!("Failed to create temp file: {e}"))?;
+            file.set_len(total)
+                .map_err(|e| format!("Failed to preallocate file: {e}"))?;
+            let file = Arc::new(Mutex::new(file));
+            let downloaded = Arc::new(AtomicU64::new(0));
+            let chunk_size: u64 = 2 * 1024 * 1024;
+            let mut ranges = Vec::new();
+            let mut offset = 0u64;
+            while offset < total {
+                let end = (offset + chunk_size - 1).min(total - 1);
+                ranges.push((offset, end));
+                offset = end + 1;
+            }
+
+            let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut handles = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let http_c = http.clone();
+                let url_c = url.to_string();
+                let file_c = file.clone();
+                let dl_c = downloaded.clone();
+                let prog_c = progress.clone();
+                let ctrl_c = control.clone();
+                let ranges_c = ranges.clone();
+                let idx_c = next_idx.clone();
+                let stage_c = stage.to_string();
+                handles.push(tokio::spawn(async move {
+                    loop {
+                        if ctrl_c.cancelled.load(Ordering::Relaxed) {
+                            return Err("Cancelled".to_string());
+                        }
+                        while ctrl_c.paused.load(Ordering::Relaxed) {
+                            if ctrl_c.cancelled.load(Ordering::Relaxed) {
+                                return Err("Cancelled".to_string());
+                            }
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let i = idx_c.fetch_add(1, Ordering::Relaxed);
+                        if i >= ranges_c.len() {
+                            return Ok(());
+                        }
+                        let (start, end) = ranges_c[i];
+                        let mut resp = http_c
+                            .get(&url_c)
+                            .header("User-Agent", ua)
+                            .header("Range", format!("bytes={start}-{end}"))
+                            .send()
+                            .await
+                            .map_err(|e| format!("Chunk request failed: {e}"))?
+                            .error_for_status()
+                            .map_err(|e| format!("HTTP error: {e}"))?;
+
+                        let mut write_pos = start;
+                        while let Some(chunk) = resp
+                            .chunk()
+                            .await
+                            .map_err(|e| format!("Stream read failed: {e}"))?
+                        {
+                            if ctrl_c.cancelled.load(Ordering::Relaxed) {
+                                return Err("Cancelled".to_string());
+                            }
+                            while ctrl_c.paused.load(Ordering::Relaxed) {
+                                if ctrl_c.cancelled.load(Ordering::Relaxed) {
+                                    return Err("Cancelled".to_string());
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                            }
+                            {
+                                let mut f = file_c.lock().unwrap();
+                                f.seek(SeekFrom::Start(write_pos))
+                                    .map_err(|e| format!("Seek failed: {e}"))?;
+                                f.write_all(&chunk)
+                                    .map_err(|e| format!("File write failed: {e}"))?;
+                            }
+                            write_pos += chunk.len() as u64;
+                            let cur = dl_c.fetch_add(chunk.len() as u64, Ordering::Relaxed)
+                                + chunk.len() as u64;
+                            let frac = (cur as f32 / total as f32).clamp(0.0, 1.0);
+                            let mut g = prog_c.lock().unwrap();
+                            g.downloaded_bytes = cur;
+                            g.total_bytes = Some(total);
+                            g.stage = stage_c.clone();
+                            g.progress = base_progress + frac * weight;
+                        }
+                    }
+                }));
+            }
+
+            for h in handles {
+                h.await
+                    .map_err(|e| format!("Download worker failed: {e}"))??;
+            }
+            return Ok(());
+        }
+
         let mut resp = http
             .get(url)
+            .header("User-Agent", ua)
             .send()
             .await
             .map_err(|e| format!("Request failed: {e}"))?
@@ -1893,8 +2024,11 @@ fn download_url_to_file(
             .map_err(|e| format!("HTTP error: {e}"))?;
 
         let total = resp.content_length();
-        let mut file = std::fs::File::create(dest)
-            .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        let mut file = std::io::BufWriter::with_capacity(
+            256 * 1024,
+            std::fs::File::create(dest)
+                .map_err(|e| format!("Failed to create temp file: {e}"))?,
+        );
         let mut downloaded = 0u64;
 
         loop {
@@ -1925,6 +2059,7 @@ fn download_url_to_file(
             g.stage = stage.to_string();
             g.progress = base_progress + frac * weight;
         }
+        file.flush().map_err(|e| format!("File flush failed: {e}"))?;
         Ok(())
     })
 }
