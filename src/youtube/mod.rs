@@ -1137,6 +1137,109 @@ impl YouTubeService {
         })
     }
 
+    pub fn fetch_fallback_streams_blocking(
+        &self,
+        video_id: String,
+    ) -> Result<(Vec<StreamOption>, Option<String>)> {
+        let anon_lock = self.anon_client.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube_anon(&anon_lock).await?;
+            let mut stream_options = Vec::new();
+            let mut audio_url = None;
+
+            for client_name in ["ANDROID_VR", "IOS", "ANDROID"] {
+                let opts = GetVideoInfoOptions {
+                    client: Some(client_name.to_string()),
+                    ..Default::default()
+                };
+                if let Ok(extra) = yt.get_basic_info(&video_id, Some(&opts)).await {
+                    if let Some(streaming) = &extra.player_response.streaming_data {
+                        let mut adaptive = streaming.adaptive_formats.clone();
+                        adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
+                        for fmt in &adaptive {
+                            if fmt.is_video_only() {
+                                if let Ok(url) =
+                                    innertube_rs::endpoints::player::resolve_stream_url_full(
+                                        fmt,
+                                        &yt.player.decipherer,
+                                        yt.session.po_token.as_deref(),
+                                        None,
+                                    )
+                                {
+                                    let height = fmt.height.unwrap_or(0);
+                                    let label = fmt
+                                        .quality_label
+                                        .clone()
+                                        .unwrap_or_else(|| format!("{height}p"));
+                                    if !stream_options
+                                        .iter()
+                                        .any(|o: &StreamOption| o.label == label)
+                                    {
+                                        stream_options.push(StreamOption {
+                                            label,
+                                            url,
+                                            height,
+                                            is_muxed: false,
+                                        });
+                                    }
+                                }
+                            } else if fmt.is_audio_only() && audio_url.is_none() {
+                                if let Ok(url) =
+                                    innertube_rs::endpoints::player::resolve_stream_url_full(
+                                        fmt,
+                                        &yt.player.decipherer,
+                                        yt.session.po_token.as_deref(),
+                                        None,
+                                    )
+                                {
+                                    audio_url = Some(url);
+                                }
+                            }
+                        }
+                        if stream_options.is_empty() {
+                            for fmt in &streaming.formats {
+                                if let Ok(url) =
+                                    innertube_rs::endpoints::player::resolve_stream_url_full(
+                                        fmt,
+                                        &yt.player.decipherer,
+                                        yt.session.po_token.as_deref(),
+                                        None,
+                                    )
+                                {
+                                    let height = fmt.height.unwrap_or(360);
+                                    let label = fmt
+                                        .quality_label
+                                        .clone()
+                                        .unwrap_or_else(|| format!("{height}p"));
+                                    if !stream_options
+                                        .iter()
+                                        .any(|o: &StreamOption| o.label == label)
+                                    {
+                                        stream_options.push(StreamOption {
+                                            label,
+                                            url,
+                                            height,
+                                            is_muxed: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !stream_options.is_empty() && (audio_url.is_some() || stream_options.iter().any(|o| o.is_muxed)) {
+                    break;
+                }
+            }
+
+            stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
+            if stream_options.is_empty() {
+                anyhow::bail!("No fallback stream URLs available");
+            }
+            Ok((stream_options, audio_url))
+        })
+    }
+
     pub fn captions_to_srt(cues: &[CaptionCue]) -> String {
         fn fmt_ts(ms: u64) -> String {
             let h = ms / 3_600_000;

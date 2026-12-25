@@ -310,6 +310,7 @@ fn run_mpv_worker(
                         file_loaded = false;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
+                        set_prop_str(mpv, "user-agent", user_agent_for_stream_url(&video_url));
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
                         set_prop_flag(mpv, "pause", false);
                     }
@@ -571,6 +572,21 @@ unsafe fn run_cmd(mpv: *mut mpv_handle, args: &[&str]) {
     ptrs.push(ptr::null());
     unsafe {
         mpv_command(mpv, ptrs.as_mut_ptr());
+    }
+}
+
+fn user_agent_for_stream_url(url: &str) -> &'static str {
+    use innertube_rs::constants::clients;
+    if url.contains("c=VISIONOS") {
+        clients::VISIONOS_USER_AGENT
+    } else if url.contains("c=ANDROID_VR") {
+        clients::ANDROID_VR_USER_AGENT
+    } else if url.contains("c=IOS") {
+        clients::IOS_USER_AGENT
+    } else if url.contains("c=ANDROID") {
+        clients::ANDROID_USER_AGENT
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
     }
 }
 

@@ -167,6 +167,7 @@ pub struct YouTubeApp {
     pub selected_quality: String,
     pub default_quality_pref: String,
     pub manual_quality_override: bool,
+    stream_fallback_attempted: bool,
     buffering_since: Option<std::time::Instant>,
     pub selected_audio_label: String,
     pub selected_caption_lang: Option<String>,
@@ -370,6 +371,17 @@ impl YouTubeApp {
                             app.buffering_since = None;
                         }
 
+                        // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams
+                        if snap.error.is_some()
+                            && !app.stream_fallback_attempted
+                            && !app.watch_loading
+                        {
+                            if let Route::Watch(vid) = app.route.clone() {
+                                app.stream_fallback_attempted = true;
+                                app.retry_with_fallback_streams(vid, cx);
+                            }
+                        }
+
                         if changed {
                             app.last_frame_seq = snap.frame_seq;
                             app.last_pos_tenths = pos_tenths;
@@ -446,6 +458,7 @@ impl YouTubeApp {
             selected_quality: "Auto".to_string(),
             default_quality_pref: load_saved_string("default_quality_pref", "auto"),
             manual_quality_override: false,
+            stream_fallback_attempted: false,
             buffering_since: None,
             selected_audio_label: "Original".to_string(),
             selected_caption_lang: None,
@@ -1292,6 +1305,7 @@ impl YouTubeApp {
         self.miniplayer_active = false;
         self.miniplayer_drag_offset = None;
         self.manual_quality_override = false;
+        self.stream_fallback_attempted = false;
         self.buffering_since = None;
 
         if summary.thumbnail_url.is_none() && !video_id.is_empty() {
@@ -1377,6 +1391,39 @@ impl YouTubeApp {
                     }
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn retry_with_fallback_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let yt = self.yt.clone();
+        let expected_id = video_id.clone();
+        let pref = self.default_quality_pref.clone();
+        tracing::info!(video_id = %video_id, "Retrying playback with fallback InnerTube client");
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_fallback_streams_blocking(video_id) })
+                .await;
+            this.update(cx, |app, cx| {
+                if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
+                    return;
+                }
+                if let Ok((options, audio_url)) = res {
+                    if let Some(opt) = pick_stream_for_pref(&options, &pref).cloned() {
+                        app.selected_quality = opt.label.clone();
+                        let audio = if opt.is_muxed { None } else { audio_url.clone() };
+                        app.player.load(opt.url, audio, None);
+                    }
+                    if let Some(watch) = &mut app.watch_data {
+                        watch.stream_options = options;
+                        if audio_url.is_some() {
+                            watch.audio_url = audio_url;
+                        }
+                    }
+                    cx.notify();
+                }
             })
             .ok();
         })
