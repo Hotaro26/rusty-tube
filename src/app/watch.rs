@@ -414,7 +414,7 @@ impl YouTubeApp {
             watch
                 .captions
                 .iter()
-                .find(|c| pos_ms >= c.start_ms && pos_ms <= c.end_ms)
+                .rfind(|c| pos_ms >= c.start_ms && pos_ms <= c.end_ms)
                 .map(|c| c.text.clone())
         } else {
             None

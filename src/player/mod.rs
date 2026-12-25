@@ -261,6 +261,9 @@ fn run_mpv_worker(
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");
         set_opt(mpv, "demuxer-max-bytes", "64M");
+        set_opt(mpv, "demuxer-readahead-secs", "5");
+        set_opt(mpv, "network-timeout", "10");
+        set_opt(mpv, "vd-lavc-threads", "0");
         let vol_opt = format!("{:.0}", initial_volume.clamp(0.0, 100.0));
         set_opt(mpv, "volume", &vol_opt);
         set_opt(mpv, "mute", if initial_muted { "yes" } else { "no" });

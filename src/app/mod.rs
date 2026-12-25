@@ -168,6 +168,7 @@ pub struct YouTubeApp {
     pub default_quality_pref: String,
     pub manual_quality_override: bool,
     stream_fallback_attempted: bool,
+    fast_stream_started: bool,
     buffering_since: Option<std::time::Instant>,
     pub auto_hide_controls: bool,
     pub auto_hide_delay_secs: f32,
@@ -495,6 +496,7 @@ impl YouTubeApp {
             default_quality_pref: load_saved_string("default_quality_pref", "auto"),
             manual_quality_override: false,
             stream_fallback_attempted: false,
+            fast_stream_started: false,
             buffering_since: None,
             auto_hide_controls: saved_auto_hide,
             auto_hide_delay_secs: saved_auto_hide_delay,
@@ -1348,6 +1350,7 @@ impl YouTubeApp {
         self.miniplayer_drag_offset = None;
         self.manual_quality_override = false;
         self.stream_fallback_attempted = false;
+        self.fast_stream_started = false;
         self.buffering_since = None;
         self.last_player_activity = std::time::Instant::now();
         self.controls_auto_hidden = false;
@@ -1380,6 +1383,35 @@ impl YouTubeApp {
             .update(cx, |s, cx| s.set_value(SliderValue::Single(0.0), window, cx));
         cx.notify();
 
+        let yt_fast = self.yt.clone();
+        let fast_vid = video_id.clone();
+        let fast_expected = video_id.clone();
+        let fast_pref = self.default_quality_pref.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt_fast.load_fast_streams_blocking(fast_vid) })
+                .await;
+            this.update(cx, |app, cx| {
+                if !matches!(&app.route, Route::Watch(cur) if *cur == fast_expected)
+                    || app.fast_stream_started
+                    || app.watch_data.is_some()
+                {
+                    return;
+                }
+                if let Ok((options, audio_url)) = res {
+                    if let Some(opt) = pick_stream_for_pref(&options, &fast_pref).cloned() {
+                        app.fast_stream_started = true;
+                        app.selected_quality = opt.label.clone();
+                        let audio = if opt.is_muxed { None } else { audio_url };
+                        app.player.load(opt.url, audio, None);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+
         let yt = self.yt.clone();
         let expected_id = video_id.clone();
         cx.spawn(async move |this, cx| {
@@ -1404,20 +1436,22 @@ impl YouTubeApp {
                             }
                         }
 
-                        if let Some(opt) =
-                            pick_stream_for_pref(&watch.stream_options, &app.default_quality_pref)
-                                .cloned()
-                        {
-                            app.selected_quality = opt.label.clone();
-                            let audio = if opt.is_muxed {
-                                None
-                            } else {
-                                watch.audio_url.clone()
-                            };
-                            app.player.load(opt.url, audio, None);
-                        } else if let Some(url) = &watch.selected_video_url {
-                            app.selected_quality = "Auto".to_string();
-                            app.player.load(url.clone(), watch.audio_url.clone(), None);
+                        if !app.fast_stream_started {
+                            if let Some(opt) =
+                                pick_stream_for_pref(&watch.stream_options, &app.default_quality_pref)
+                                    .cloned()
+                            {
+                                app.selected_quality = opt.label.clone();
+                                let audio = if opt.is_muxed {
+                                    None
+                                } else {
+                                    watch.audio_url.clone()
+                                };
+                                app.player.load(opt.url, audio, None);
+                            } else if let Some(url) = &watch.selected_video_url {
+                                app.selected_quality = "Auto".to_string();
+                                app.player.load(url.clone(), watch.audio_url.clone(), None);
+                            }
                         }
                         app.selected_audio_label = watch
                             .audio_tracks
