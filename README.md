@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/rustytube-512.png" width="180" height="180" alt="RustyTube Logo" style="border-radius: 40px;" />
+  <img src="assets/rustytube-app-icon.svg" width="180" height="180" alt="RustyTube Logo" />
 </p>
 
 <h1 align="center">RustyTube</h1>

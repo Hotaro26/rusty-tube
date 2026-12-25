@@ -1,6 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <rect x="4" y="4" width="120" height="120" rx="28" fill="#121216"/>
-  <rect x="4.5" y="4.5" width="119" height="119" rx="27.5" stroke="#FFFFFF" stroke-opacity="0.10"/>
   <g transform="translate(4, 22)">
     <!-- Left curly brace -->
     <path d="M26 10 C18 10 15 14 15 21 L15 33 C15 38 12 41 7 42 C12 43 15 46 15 51 L15 63 C15 70 18 74 26 74"
