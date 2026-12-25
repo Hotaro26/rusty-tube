@@ -418,7 +418,7 @@ fn run_mpv_worker(
 
         set_opt(mpv, "vo", "libmpv");
         set_opt(mpv, "ao", "pipewire,pulse,alsa,auto");
-        set_opt(mpv, "hwdec", "auto-safe");
+        set_opt(mpv, "hwdec", "no");
         set_opt(mpv, "ytdl", "no");
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");
@@ -490,6 +490,7 @@ fn run_mpv_worker(
         let mut file_loaded = false;
         let mut user_muted = initial_muted;
         let mut temp_muted_for_frame = false;
+        let mut frames_rendered_since_load: u32 = 0;
 
         'main: loop {
             while let Ok(cmd) = rx.try_recv() {
@@ -503,6 +504,7 @@ fn run_mpv_worker(
                         active_epoch = epoch;
                         file_loaded = false;
                         temp_muted_for_frame = true;
+                        frames_rendered_since_load = 0;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
                         let ua = user_agent_for_stream_url(&video_url);
@@ -542,6 +544,7 @@ fn run_mpv_worker(
                     PlayerCommand::Stop => {
                         file_loaded = false;
                         temp_muted_for_frame = false;
+                        frames_rendered_since_load = 0;
                         pending_audio_url = None;
                         pending_seek_secs = None;
                         run_cmd(mpv, &["stop"]);
@@ -651,9 +654,11 @@ fn run_mpv_worker(
                         && file_loaded
                         && active_epoch == playback_epoch.load(Ordering::Acquire)
                     {
-                        if temp_muted_for_frame {
+                        frames_rendered_since_load = frames_rendered_since_load.saturating_add(1);
+                        if temp_muted_for_frame && frames_rendered_since_load >= 3 {
                             let buffering_now = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
-                            if !buffering_now {
+                            let cur_pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
+                            if !buffering_now && cur_pos > 0.05 {
                                 temp_muted_for_frame = false;
                                 set_prop_flag(mpv, "mute", user_muted);
                             }

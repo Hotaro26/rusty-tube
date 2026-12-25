@@ -859,8 +859,19 @@ impl YouTubeService {
                 audio_url = Some(preferred.url.clone());
             }
             stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
-            if stream_options.is_empty() {
-                anyhow::bail!("No fast stream options resolved");
+            // Verify top candidate stream is actually reachable (not HTTP 403) before returning
+            let probe_ok = if let Some(cand) = stream_options
+                .iter()
+                .find(|o| o.height <= 720)
+                .or_else(|| stream_options.first())
+            {
+                verify_stream_url(&self.http, &cand.url).await
+            } else {
+                false
+            };
+            if !probe_ok {
+                *anon_lock.write().await = None;
+                anyhow::bail!("Fast stream URL returned 403/unreachable, falling back");
             }
             Ok((stream_options, audio_url))
         })
@@ -1343,12 +1354,15 @@ impl YouTubeService {
         video_id: String,
     ) -> Result<(Vec<StreamOption>, Option<String>)> {
         let anon_lock = self.anon_client.clone();
+        let http = self.http.clone();
         self.runtime.block_on(async move {
+            // Reset cached anonymous session in case visitor/po_token/player state became stale
+            *anon_lock.write().await = None;
             let yt = Self::innertube_anon(&anon_lock).await?;
-            let mut stream_options = Vec::new();
-            let mut audio_url = None;
 
-            for client_name in ["VISIONOS", "IOS", "ANDROID", "ANDROID_VR"] {
+            for client_name in ["VISIONOS", "IOS", "ANDROID_VR", "ANDROID", "MWEB", "WEB"] {
+                let mut stream_options = Vec::new();
+                let mut audio_url = None;
                 let opts = GetVideoInfoOptions {
                     client: Some(client_name.to_string()),
                     ..Default::default()
@@ -1428,16 +1442,24 @@ impl YouTubeService {
                         }
                     }
                 }
-                if !stream_options.is_empty() && (audio_url.is_some() || stream_options.iter().any(|o| o.is_muxed)) {
-                    break;
+                stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
+                if let Some(cand) = stream_options
+                    .iter()
+                    .find(|o| o.height <= 720)
+                    .or_else(|| stream_options.first())
+                {
+                    if verify_stream_url(&http, &cand.url).await {
+                        return Ok((stream_options, audio_url));
+                    }
                 }
             }
 
-            stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
-            if stream_options.is_empty() {
-                anyhow::bail!("No fallback stream URLs available");
+            // Final rock-hard fallback: ask yt-dlp (if installed) for playable stream URLs
+            if let Some(res) = resolve_via_ytdlp(&video_id).await {
+                return Ok(res);
             }
-            Ok((stream_options, audio_url))
+
+            anyhow::bail!("No playable fallback stream URLs available")
         })
     }
 
@@ -1767,6 +1789,76 @@ fn extract_saved_playlists(v: &serde_json::Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
+    let ua = if url.contains("c=VISIONOS") {
+        innertube_rs::constants::clients::VISIONOS_USER_AGENT
+    } else if url.contains("c=ANDROID_VR") {
+        innertube_rs::constants::clients::ANDROID_VR_USER_AGENT
+    } else if url.contains("c=IOS") {
+        innertube_rs::constants::clients::IOS_USER_AGENT
+    } else if url.contains("c=ANDROID") {
+        innertube_rs::constants::clients::ANDROID_USER_AGENT
+    } else {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+    };
+    http.get(url)
+        .header("User-Agent", ua)
+        .header("Range", "bytes=0-1023")
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
+}
+
+async fn resolve_via_ytdlp(video_id: &str) -> Option<(Vec<StreamOption>, Option<String>)> {
+    let vid = video_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+        let out = std::process::Command::new("yt-dlp")
+            .args([
+                "--no-playlist",
+                "--no-warnings",
+                "-f",
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+                "-g",
+                &watch_url,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| l.starts_with("http"))
+            .collect();
+        match lines.as_slice() {
+            [video, audio, ..] => Some((
+                vec![StreamOption {
+                    label: "720p".to_string(),
+                    url: video.clone(),
+                    height: 720,
+                    is_muxed: false,
+                }],
+                Some(audio.clone()),
+            )),
+            [muxed] => Some((
+                vec![StreamOption {
+                    label: "Auto".to_string(),
+                    url: muxed.clone(),
+                    height: 360,
+                    is_muxed: true,
+                }],
+                None,
+            )),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn fetch_json3_captions(
