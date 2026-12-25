@@ -1,6 +1,6 @@
-use crate::app::{PlayerSettingsTab, PlayerUiBg, YouTubeApp};
+use crate::app::{PlayerSettingsTab, PlayerUiBg, YouTubeApp, save_bool_setting};
 use crate::app::cards::{render_avatar, render_compact_skeleton_row, render_compact_video_row};
-use crate::app::swipe_cue::pop_icon_scale;
+use crate::app::swipe_cue::{hover_bar_height, pop_icon_scale};
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -134,7 +134,8 @@ impl YouTubeApp {
         let up_next_col_w: f32 = if stacked {
             0.0
         } else {
-            (viewport_w * 0.27).clamp(310.0, 400.0)
+            let max_w = (viewport_w * 0.48).clamp(320.0, 560.0);
+            self.up_next_width.clamp(260.0, max_w)
         };
         let up_next_total_w: f32 = if stacked { 0.0 } else { up_next_col_w + 24.0 };
         let padding_w: f32 = 40.0;
@@ -152,7 +153,6 @@ impl YouTubeApp {
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.watch_left_scroll_handle)
-                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .p_5()
                 .child(
                     div()
@@ -186,7 +186,7 @@ impl YouTubeApp {
             .flex()
             .flex_row()
             .size_full()
-            .gap_6()
+            .gap_3()
             .p_5()
             .overflow_hidden()
             .child(
@@ -203,7 +203,6 @@ impl YouTubeApp {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.watch_left_scroll_handle)
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .gap_4()
                             .child(player_viewport)
                             .child(metadata_and_comments),
@@ -211,6 +210,36 @@ impl YouTubeApp {
                     .when(self.show_scrollbars, |d| {
                         d.child(Scrollbar::vertical(&self.watch_left_scroll_handle))
                     }),
+            )
+            .child(
+                div()
+                    .id("watch-split-resizer")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(8.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resizing_up_next = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(if self.resizing_up_next { 2. } else { 1. }))
+                            .h_full()
+                            .rounded_full()
+                            .bg(if self.resizing_up_next {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border.opacity(0.45)
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -224,7 +253,6 @@ impl YouTubeApp {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.watch_right_scroll_handle)
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(related_column),
                     )
                     .when(self.show_scrollbars, |d| {
@@ -288,6 +316,8 @@ impl YouTubeApp {
         let vol_bounds_canvas = vol_bounds.clone();
         let vol_bounds_down = vol_bounds.clone();
         let vol_bounds_move = vol_bounds.clone();
+        let (seek_h, seek_hovered) = hover_bar_height("seek-bar-thick", 4.0, 9.0, window, cx);
+        let (vol_h, vol_hovered) = hover_bar_height("vol-bar-thick", 4.0, 9.0, window, cx);
         let pos_str = format_duration(snapshot.position_secs);
         let dur_secs = if snapshot.duration_secs > 0.0 {
             snapshot.duration_secs
@@ -472,6 +502,12 @@ impl YouTubeApp {
                             .w_full()
                             .py_1p5()
                             .cursor_pointer()
+                            .on_hover(move |h, _, cx| {
+                                seek_hovered.update(cx, |v, cx| {
+                                    *v = *h;
+                                    cx.notify();
+                                });
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
@@ -487,7 +523,7 @@ impl YouTubeApp {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(4.))
+                                    .h(px(seek_h))
                                     .rounded_full()
                                     .overflow_hidden()
                                     .bg(rgb(0xffffff).opacity(0.28))
@@ -603,6 +639,12 @@ impl YouTubeApp {
                                             .py_2()
                                             .px_1()
                                             .cursor_pointer()
+                                            .on_hover(move |h, _, cx| {
+                                                vol_hovered.update(cx, |v, cx| {
+                                                    *v = *h;
+                                                    cx.notify();
+                                                });
+                                            })
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
@@ -643,7 +685,7 @@ impl YouTubeApp {
                                             .child(
                                                 div()
                                                     .w_full()
-                                                    .h(px(4.))
+                                                    .h(px(vol_h))
                                                     .rounded_full()
                                                     .overflow_hidden()
                                                     .bg(ctrl_fg.opacity(0.24))
@@ -696,6 +738,7 @@ impl YouTubeApp {
                                             .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.captions_enabled = !this.captions_enabled;
+                                                save_bool_setting("captions_enabled", this.captions_enabled);
                                                 if this.captions_enabled && !has_captions {
                                                     gpui_kit::component::WindowExt::push_notification(
                                                         window,

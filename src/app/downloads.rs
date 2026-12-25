@@ -43,6 +43,7 @@ pub struct DownloadItem {
     pub video_id: String,
     pub title: String,
     pub author: String,
+    pub channel_id: Option<String>,
     pub thumbnail_url: Option<String>,
     pub avatar_url: Option<String>,
     pub quality_label: String,
@@ -165,6 +166,10 @@ pub fn load_saved_downloads() -> Vec<DownloadItem> {
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            channel_id: obj
+                .get("channel_id")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
             thumbnail_url: obj
                 .get("thumbnail_url")
                 .and_then(|s| s.as_str())
@@ -224,6 +229,9 @@ pub fn save_completed_downloads(items: &[DownloadItem]) {
                 "author".into(),
                 serde_json::Value::String(it.author.clone()),
             );
+            if let Some(cid) = &it.channel_id {
+                m.insert("channel_id".into(), serde_json::Value::String(cid.clone()));
+            }
             if let Some(t) = &it.thumbnail_url {
                 m.insert("thumbnail_url".into(), serde_json::Value::String(t.clone()));
             }
@@ -344,10 +352,24 @@ impl YouTubeApp {
         }
         if let Some(av) = &summary.avatar_url {
             self.enqueue_image(av.clone(), cx);
+        } else if let Some(cid) = &summary.channel_id {
+            self.enqueue_channel_avatar(cid.clone(), cx);
         }
         if let Some(watch) = &self.watch_data {
             if watch.detail.video_id == summary.video_id && !watch.stream_options.is_empty() {
-                self.download_modal = Some(modal_from_watch(summary, watch));
+                if summary.avatar_url.is_none() {
+                    summary.avatar_url = watch.detail.author_avatar.clone();
+                }
+                if summary.channel_id.is_none() && !watch.detail.channel_id.is_empty() {
+                    summary.channel_id = Some(watch.detail.channel_id.clone());
+                }
+                let modal = modal_from_watch(summary.clone(), watch);
+                if let Some(av) = &summary.avatar_url {
+                    self.enqueue_image(av.clone(), cx);
+                } else if let Some(cid) = &summary.channel_id {
+                    self.enqueue_channel_avatar(cid.clone(), cx);
+                }
+                self.download_modal = Some(modal);
                 cx.notify();
                 return;
             }
@@ -380,8 +402,19 @@ impl YouTubeApp {
                 modal.loading = false;
                 match res {
                     Ok(watch) => {
-                        let summary = modal.summary.clone();
-                        *modal = modal_from_watch(summary, &watch);
+                        let mut summary = modal.summary.clone();
+                        if summary.avatar_url.is_none() {
+                            summary.avatar_url = watch.detail.author_avatar.clone();
+                        }
+                        if summary.channel_id.is_none() && !watch.detail.channel_id.is_empty() {
+                            summary.channel_id = Some(watch.detail.channel_id.clone());
+                        }
+                        *modal = modal_from_watch(summary.clone(), &watch);
+                        if let Some(av) = summary.avatar_url {
+                            app.enqueue_image(av, cx);
+                        } else if let Some(cid) = summary.channel_id {
+                            app.enqueue_channel_avatar(cid, cx);
+                        }
                     }
                     Err(e) => {
                         modal.error = Some(e.to_string());
@@ -440,6 +473,7 @@ impl YouTubeApp {
             video_id: modal.summary.video_id.clone(),
             title: modal.summary.title.clone(),
             author: modal.summary.author.clone(),
+            channel_id: modal.summary.channel_id.clone(),
             thumbnail_url: modal.summary.thumbnail_url.clone().or_else(|| {
                 Some(format!(
                     "https://i.ytimg.com/vi/{}/hqdefault.jpg",
@@ -1355,12 +1389,17 @@ impl YouTubeApp {
                                     let avatar = item
                                         .avatar_url
                                         .as_ref()
-                                        .and_then(|u| self.thumbnails.get(u));
+                                        .and_then(|u| self.thumbnails.get(u))
+                                        .or_else(|| {
+                                            item.channel_id
+                                                .as_ref()
+                                                .and_then(|cid| self.channel_avatars.get(cid))
+                                        });
                                     let summary = VideoSummary {
                                         video_id: item.video_id.clone(),
                                         title: item.title.clone(),
                                         author: item.author.clone(),
-                                        channel_id: None,
+                                        channel_id: item.channel_id.clone(),
                                         duration: Some(item.quality_label.clone()),
                                         view_count: Some(format_bytes(item.file_size_bytes)),
                                         published_time: Some("Downloaded".to_string()),

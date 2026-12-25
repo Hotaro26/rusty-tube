@@ -142,6 +142,8 @@ pub struct YouTubeApp {
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
     pub ui_scale: f32,
+    pub up_next_width: f32,
+    pub resizing_up_next: bool,
     pub video_context_menu: Option<VideoContextMenu>,
     pub play_next_queue: Vec<VideoSummary>,
     pub show_save_playlist_modal: bool,
@@ -372,7 +374,7 @@ impl YouTubeApp {
             watch_error: None,
             description_expanded: false,
             theater_mode: false,
-            captions_enabled: false,
+            captions_enabled: load_saved_bool("captions_enabled", false),
             show_quality_menu: false,
             show_speed_menu: false,
             show_player_settings: false,
@@ -380,17 +382,23 @@ impl YouTubeApp {
             selected_quality: "Auto".to_string(),
             selected_audio_label: "Original".to_string(),
             selected_caption_lang: None,
-            show_create_button: false,
-            show_notifications_button: true,
+            show_create_button: load_saved_bool("show_create_button", false),
+            show_notifications_button: load_saved_bool("show_notifications_button", true),
             show_scrollbars: load_saved_bool("show_scrollbars", true),
             menu_glass_effect: load_saved_bool("menu_glass_effect", true),
-            player_ui_bg: PlayerUiBg::Solid,
+            player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
+                "glass" => PlayerUiBg::Glass,
+                "none" => PlayerUiBg::None,
+                _ => PlayerUiBg::Solid,
+            },
             quick_search_bg: match load_saved_string("quick_search_bg", "blurred").as_str() {
                 "solid" => QuickSearchBg::Solid,
                 "translucent" => QuickSearchBg::Translucent,
                 _ => QuickSearchBg::Blurred,
             },
-            ui_scale: 1.0,
+            ui_scale: load_saved_f32("ui_scale", 1.0).clamp(0.75, 1.5),
+            up_next_width: load_saved_f32("up_next_width", 360.0).clamp(260.0, 560.0),
+            resizing_up_next: false,
             video_context_menu: None,
             play_next_queue: Vec::new(),
             show_save_playlist_modal: false,
@@ -438,6 +446,10 @@ impl YouTubeApp {
             ],
         };
 
+        if (app.ui_scale - 1.0).abs() > 0.01 {
+            window.set_rem_size(px(16.0 * app.ui_scale));
+        }
+
         if has_saved_cookie {
             app.refresh_account(cx);
         }
@@ -448,6 +460,15 @@ impl YouTubeApp {
             .collect();
         for url in dl_urls {
             app.enqueue_image(url, cx);
+        }
+        let dl_cids: Vec<String> = app
+            .downloads
+            .iter()
+            .filter(|d| d.avatar_url.is_none())
+            .filter_map(|d| d.channel_id.clone())
+            .collect();
+        for cid in dl_cids {
+            app.enqueue_channel_avatar(cid, cx);
         }
         app.load_home_feed(None, cx);
         app
@@ -3676,8 +3697,10 @@ impl YouTubeApp {
                                             })
                                             .on_click(|_, window, cx| {
                                                 let next = if cx.theme().mode.is_dark() {
+                                                    save_string_setting("theme_mode", "light");
                                                     ThemeMode::Light
                                                 } else {
+                                                    save_string_setting("theme_mode", "dark");
                                                     ThemeMode::Dark
                                                 };
                                                 Theme::change(next, Some(window), cx);
@@ -3731,6 +3754,7 @@ impl YouTubeApp {
                                                     .when(!active, |b| b.outline())
                                                     .label(label)
                                                     .on_click(move |_, window, cx| {
+                                                        save_f32_setting("ui_scale", scale);
                                                         app_c.update(cx, |this, cx| {
                                                             this.ui_scale = scale;
                                                             window.set_rem_size(px(16.0 * scale));
@@ -3767,6 +3791,7 @@ impl YouTubeApp {
                                                 "none" => PlayerUiBg::None,
                                                 _ => PlayerUiBg::Solid,
                                             };
+                                            save_string_setting("player_ui_bg", val.as_ref());
                                             player_bg_write.update(cx, |this, cx| {
                                                 this.player_ui_bg = next;
                                                 cx.notify();
@@ -3783,6 +3808,7 @@ impl YouTubeApp {
                                     SettingField::switch(
                                         move |cx| cc_read.read(cx).captions_enabled,
                                         move |val, cx| {
+                                            save_bool_setting("captions_enabled", val);
                                             cc_write.update(cx, |this, cx| {
                                                 this.captions_enabled = val;
                                                 cx.notify();
@@ -3823,6 +3849,7 @@ impl YouTubeApp {
                                     SettingField::switch(
                                         move |cx| create_read.read(cx).show_create_button,
                                         move |val, cx| {
+                                            save_bool_setting("show_create_button", val);
                                             create_write.update(cx, |this, cx| {
                                                 this.show_create_button = val;
                                                 cx.notify();
@@ -3839,6 +3866,7 @@ impl YouTubeApp {
                                     SettingField::switch(
                                         move |cx| notif_read.read(cx).show_notifications_button,
                                         move |val, cx| {
+                                            save_bool_setting("show_notifications_button", val);
                                             notif_write.update(cx, |this, cx| {
                                                 this.show_notifications_button = val;
                                                 if !val {
@@ -4003,10 +4031,17 @@ impl Render for YouTubeApp {
                     }
                 }
             }))
-            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
                 if let Some(offset) = this.miniplayer_drag_offset {
                     this.miniplayer_pos =
                         Some(point(ev.position.x - offset.x, ev.position.y - offset.y));
+                    cx.notify();
+                }
+                if this.resizing_up_next {
+                    let vp_w: f32 = window.viewport_size().width.into();
+                    let ev_x: f32 = ev.position.x.into();
+                    let max_w = (vp_w * 0.48).clamp(320.0, 560.0);
+                    this.up_next_width = (vp_w - ev_x - 24.0).clamp(260.0, max_w);
                     cx.notify();
                 }
             }))
@@ -4014,6 +4049,10 @@ impl Render for YouTubeApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.miniplayer_drag_offset = None;
+                    if this.resizing_up_next {
+                        this.resizing_up_next = false;
+                        save_f32_setting("up_next_width", this.up_next_width);
+                    }
                 }),
             )
             .flex()
@@ -4300,7 +4339,45 @@ fn save_string_setting(key: &str, value: &str) {
     }
 }
 
-fn load_saved_bool(key: &str, default: bool) -> bool {
+pub fn load_saved_theme_dark() -> bool {
+    load_saved_string("theme_mode", "dark") != "light"
+}
+
+fn load_saved_f32(key: &str, default: f32) -> f32 {
+    let Some(path) = settings_file_path() else {
+        return default;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return default;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get(key).and_then(|n| n.as_f64()))
+        .map(|f| f as f32)
+        .unwrap_or(default)
+}
+
+fn save_f32_setting(key: &str, value: f32) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(num) = serde_json::Number::from_f64(value as f64) {
+        obj.insert(key.to_string(), serde_json::Value::Number(num));
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub(crate) fn load_saved_bool(key: &str, default: bool) -> bool {
     let Some(path) = settings_file_path() else {
         return default;
     };
@@ -4313,7 +4390,7 @@ fn load_saved_bool(key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-fn save_bool_setting(key: &str, value: bool) {
+pub(crate) fn save_bool_setting(key: &str, value: bool) {
     let Some(path) = settings_file_path() else {
         return;
     };

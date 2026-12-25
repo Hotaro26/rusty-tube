@@ -447,3 +447,27 @@ pub fn pop_icon_scale(
         st.spring.position.clamp(0.65, 1.32)
     })
 }
+
+/// Smoothly animates a bar's thickness (e.g. iOS Music volume/seek bar) between `rest_h` and `hover_h`.
+pub fn hover_bar_height(
+    id: impl Into<ElementId>,
+    rest_h: f32,
+    hover_h: f32,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> (f32, gpui_kit::Entity<bool>) {
+    let id: ElementId = id.into();
+    let hovered_key = ElementId::NamedChild(std::sync::Arc::new(id.clone()), "bar-hovered".into());
+    let hovered = window.use_keyed_state(hovered_key, cx, |_, _| false);
+    let target = if *hovered.read(cx) { hover_h } else { rest_h };
+    let anim_h = gpui_kit::base::spring(
+        id,
+        target,
+        gpui_kit::component::ActiveTheme::theme(cx)
+            .motion_tokens()
+            .spring_control,
+        window,
+        cx,
+    );
+    (anim_h.clamp(rest_h * 0.85, hover_h * 1.15), hovered)
+}

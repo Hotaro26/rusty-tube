@@ -35,7 +35,12 @@ fn main() {
         .with_assets(AppAssets)
         .run(|cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            let mode = if app::load_saved_theme_dark() {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            Theme::change(mode, None, cx);
 
             let bounds = Bounds::centered(None, Size::new(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
