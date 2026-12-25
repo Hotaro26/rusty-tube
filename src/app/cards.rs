@@ -147,21 +147,22 @@ where
                         .gap_0p5()
                         .child(
                             div()
+                                .h(px(38.))
+                                .overflow_hidden()
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .line_clamp(2)
                                 .child(title),
                         )
-                        .when(!meta.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(meta),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .h(px(16.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .when(!meta.is_empty(), |this| this.child(meta)),
+                        ),
                 ),
         )
         .into_any_element()
