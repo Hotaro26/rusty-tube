@@ -120,11 +120,12 @@ pub struct AccountProfile {
     pub avatar_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistSummary {
     pub id: String,
     pub title: String,
     pub video_count: Option<u32>,
+    pub thumbnail_url: Option<String>,
 }
 
 pub struct YouTubeService {
@@ -1506,6 +1507,7 @@ impl YouTubeService {
                     id: p.id,
                     title: p.title,
                     video_count: p.video_count,
+                    thumbnail_url: p.thumbnails.thumbnails.last().map(|t| t.url.clone()),
                 })
                 .collect())
         })

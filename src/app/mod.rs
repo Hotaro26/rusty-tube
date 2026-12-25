@@ -61,6 +61,7 @@ pub struct GitHubProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Feed(NavSection),
+    Playlist(PlaylistSummary),
     Search(String),
     Watch(String),
     Settings,
@@ -773,6 +774,11 @@ impl YouTubeApp {
             });
         }
         if let Some(cached_pls) = load_playlists_cache(app.active_account_id.as_deref()) {
+            for pl in &cached_pls {
+                if let Some(u) = &pl.thumbnail_url {
+                    app.enqueue_image(u.clone(), cx);
+                }
+            }
             app.user_playlists = cached_pls;
         }
         if has_saved_cookie {
@@ -1406,11 +1412,27 @@ impl YouTubeApp {
             }
             Route::Feed(NavSection::Playlists) => {
                 self.stop_player_if_away();
+                self.selected_playlist = None;
+                self.playlist_videos.clear();
                 self.route = Route::Feed(NavSection::Playlists);
                 if self.account.is_some() && !self.playlists_loading {
                     self.refresh_user_playlists(cx);
                 }
                 cx.notify();
+            }
+            Route::Playlist(pl) => {
+                self.stop_player_if_away();
+                self.route = Route::Playlist(pl.clone());
+                let already = self
+                    .selected_playlist
+                    .as_ref()
+                    .is_some_and(|cur| cur.id == pl.id)
+                    && !self.playlist_videos.is_empty();
+                if !already {
+                    self.load_playlist_videos(pl, cx);
+                } else {
+                    cx.notify();
+                }
             }
             Route::Feed(NavSection::Downloads) => {
                 self.stop_player_if_away();
@@ -1590,6 +1612,11 @@ impl YouTubeApp {
                 app.playlists_loading = false;
                 match res {
                     Ok(list) => {
+                        for pl in &list {
+                            if let Some(u) = &pl.thumbnail_url {
+                                app.enqueue_image(u.clone(), cx);
+                            }
+                        }
                         save_playlists_cache(acc_id.as_deref(), &list);
                         app.user_playlists = list;
                     }
@@ -1607,6 +1634,11 @@ impl YouTubeApp {
     }
 
     pub fn open_playlist_view(&mut self, pl: PlaylistSummary, cx: &mut Context<Self>) {
+        self.set_route(Route::Playlist(pl.clone()));
+        self.load_playlist_videos(pl, cx);
+    }
+
+    fn load_playlist_videos(&mut self, pl: PlaylistSummary, cx: &mut Context<Self>) {
         let pid = pl.id.clone();
         self.selected_playlist = Some(pl);
         self.playlist_videos.clear();
@@ -2644,7 +2676,10 @@ impl YouTubeApp {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let is_home = matches!(self.route, Route::Feed(NavSection::Home));
-        let is_playlists = matches!(self.route, Route::Feed(NavSection::Playlists));
+        let is_playlists = matches!(
+            self.route,
+            Route::Feed(NavSection::Playlists) | Route::Playlist(_)
+        );
         let is_downloads = matches!(self.route, Route::Feed(NavSection::Downloads));
         let is_history = matches!(self.route, Route::Feed(NavSection::History));
         let is_settings = matches!(self.route, Route::Settings);
@@ -3299,64 +3334,78 @@ impl YouTubeApp {
                             .flex()
                             .flex_row()
                             .flex_wrap()
-                            .gap_3()
+                            .gap_4()
                             .children(self.user_playlists.iter().enumerate().map(|(i, pl)| {
                                 let pl_open = pl.clone();
                                 let count_txt = pl
                                     .video_count
                                     .map(|c| format!("{c} videos"))
                                     .unwrap_or_else(|| "Playlist".to_string());
+                                let thumb = pl
+                                    .thumbnail_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u))
+                                    .cloned();
+                                let thumb_h = (card_w - 8.0) * (9.0 / 16.0);
                                 div()
                                     .id(SharedString::from(format!("pl-card-{i}")))
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .w(px(280.))
-                                    .p_3p5()
-                                    .rounded(px(12.))
-                                    .bg(cx.theme().secondary.opacity(0.45))
-                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                                    .flex_col()
+                                    .gap_2()
+                                    .w(px(card_w))
+                                    .p_1()
+                                    .rounded(px(14.))
+                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_playlist_view(pl_open.clone(), cx);
                                     }))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(40.))
-                                            .h(px(40.))
-                                            .rounded(px(10.))
+                                            .relative()
+                                            .w_full()
+                                            .h(px(thumb_h))
+                                            .rounded(px(12.))
+                                            .overflow_hidden()
                                             .bg(cx.theme().secondary)
+                                            .when_some(thumb, |box_d, frame| {
+                                                box_d.child(
+                                                    img(frame)
+                                                        .size_full()
+                                                        .rounded(px(12.))
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                            })
+                                            .when(pl.thumbnail_url.is_none() || self.thumbnails.get(pl.thumbnail_url.as_deref().unwrap_or("")).is_none(), |box_d| {
+                                                box_d.flex().items_center().justify_center().child(
+                                                    Icon::new(LucideIcon::Bookmark)
+                                                        .size(px(28.))
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                            })
                                             .child(
-                                                Icon::new(LucideIcon::Bookmark)
-                                                    .size(px(18.))
-                                                    .text_color(cx.theme().foreground),
+                                                div()
+                                                    .absolute()
+                                                    .bottom_2()
+                                                    .right_2()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(6.))
+                                                    .bg(rgb(0x000000).opacity(0.75))
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(count_txt.clone()),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(cx.theme().foreground)
-                                                    .truncate()
-                                                    .child(pl.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(count_txt),
-                                            ),
+                                            .px_1()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .line_clamp(2)
+                                            .child(pl.title.clone()),
                                     )
                             })),
                     )
@@ -3378,6 +3427,7 @@ impl YouTubeApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.selected_playlist = None;
                                     this.playlist_videos.clear();
+                                    this.set_route(Route::Feed(NavSection::Playlists));
                                     cx.notify();
                                 })),
                         )
@@ -4399,6 +4449,7 @@ impl YouTubeApp {
                                     id: new_id,
                                     title: title.clone(),
                                     video_count: Some(1),
+                                    thumbnail_url: None,
                                 },
                             );
                         }
@@ -6301,6 +6352,7 @@ impl Render for YouTubeApp {
             window.is_fullscreen() && matches!(self.route, Route::Watch(_));
         let content = match self.route.clone() {
             Route::Feed(section) => self.render_feed_page(section, window, cx),
+            Route::Playlist(_) => self.render_playlists_page(window, cx),
             Route::Search(q) => self.render_search_page(&q, cx),
             Route::Watch(_) => self.render_watch_page(window, cx),
             Route::Settings => self.render_settings_page(cx),
@@ -6983,6 +7035,7 @@ fn save_playlists_cache(account_id: Option<&str>, playlists: &[PlaylistSummary])
         "id": p.id,
         "title": p.title,
         "video_count": p.video_count,
+        "thumbnail_url": p.thumbnail_url,
     })).collect::<Vec<_>>());
     if let Ok(text) = serde_json::to_string(&json) {
         let _ = std::fs::write(path, text);
@@ -7003,6 +7056,10 @@ fn load_playlists_cache(account_id: Option<&str>) -> Option<Vec<PlaylistSummary>
                         .get("video_count")
                         .and_then(|v| v.as_u64())
                         .map(|n| n as u32),
+                    thumbnail_url: p
+                        .get("thumbnail_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
                 })
             })
             .collect(),
