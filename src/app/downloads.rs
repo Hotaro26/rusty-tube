@@ -12,10 +12,11 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, relative, rgb,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, relative, rgb,
 };
 
+use crate::app::cards::render_grid_video_card;
 use crate::app::{Route, YouTubeApp, load_saved_string, save_string_setting};
 use crate::youtube::{
     AudioTrackOption, CaptionTrackOption, StreamOption, VideoDetail, VideoSummary, WatchData,
@@ -42,6 +43,8 @@ pub struct DownloadItem {
     pub video_id: String,
     pub title: String,
     pub author: String,
+    pub thumbnail_url: Option<String>,
+    pub avatar_url: Option<String>,
     pub quality_label: String,
     pub audio_label: Option<String>,
     pub subtitle_label: Option<String>,
@@ -162,6 +165,22 @@ pub fn load_saved_downloads() -> Vec<DownloadItem> {
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            thumbnail_url: obj
+                .get("thumbnail_url")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    let vid = obj.get("video_id").and_then(|s| s.as_str()).unwrap_or_default();
+                    if vid.is_empty() {
+                        None
+                    } else {
+                        Some(format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"))
+                    }
+                }),
+            avatar_url: obj
+                .get("avatar_url")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
             quality_label: obj
                 .get("quality_label")
                 .and_then(|s| s.as_str())
@@ -205,6 +224,12 @@ pub fn save_completed_downloads(items: &[DownloadItem]) {
                 "author".into(),
                 serde_json::Value::String(it.author.clone()),
             );
+            if let Some(t) = &it.thumbnail_url {
+                m.insert("thumbnail_url".into(), serde_json::Value::String(t.clone()));
+            }
+            if let Some(av) = &it.avatar_url {
+                m.insert("avatar_url".into(), serde_json::Value::String(av.clone()));
+            }
             m.insert(
                 "quality_label".into(),
                 serde_json::Value::String(it.quality_label.clone()),
@@ -295,7 +320,31 @@ fn modal_from_watch(summary: VideoSummary, watch: &WatchData) -> DownloadModalSt
 }
 
 impl YouTubeApp {
-    pub fn open_download_modal(&mut self, summary: VideoSummary, cx: &mut Context<Self>) {
+    pub fn active_downloads_count(&self) -> usize {
+        self.downloads
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::Preparing | DownloadStatus::Downloading { .. } | DownloadStatus::Muxing
+                )
+            })
+            .count()
+    }
+
+    pub fn open_download_modal(&mut self, mut summary: VideoSummary, cx: &mut Context<Self>) {
+        if summary.thumbnail_url.is_none() && !summary.video_id.is_empty() {
+            summary.thumbnail_url = Some(format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                summary.video_id
+            ));
+        }
+        if let Some(t) = &summary.thumbnail_url {
+            self.enqueue_image(t.clone(), cx);
+        }
+        if let Some(av) = &summary.avatar_url {
+            self.enqueue_image(av.clone(), cx);
+        }
         if let Some(watch) = &self.watch_data {
             if watch.detail.video_id == summary.video_id && !watch.stream_options.is_empty() {
                 self.download_modal = Some(modal_from_watch(summary, watch));
@@ -391,6 +440,13 @@ impl YouTubeApp {
             video_id: modal.summary.video_id.clone(),
             title: modal.summary.title.clone(),
             author: modal.summary.author.clone(),
+            thumbnail_url: modal.summary.thumbnail_url.clone().or_else(|| {
+                Some(format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    modal.summary.video_id
+                ))
+            }),
+            avatar_url: modal.summary.avatar_url.clone(),
             quality_label: stream.label.clone(),
             audio_label: audio_label.clone(),
             subtitle_label: subtitle_label.clone(),
@@ -598,6 +654,12 @@ impl YouTubeApp {
         let Some(modal) = self.download_modal.as_ref() else {
             return div().into_any_element();
         };
+        let modal_thumb = modal
+            .summary
+            .thumbnail_url
+            .as_ref()
+            .and_then(|u| self.thumbnails.get(u))
+            .cloned();
 
         div()
             .id("download-modal-backdrop")
@@ -606,7 +668,7 @@ impl YouTubeApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgb(0x000000).opacity(0.68))
+            .bg(rgb(0x000000).opacity(0.64))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.download_modal = None;
@@ -618,14 +680,14 @@ impl YouTubeApp {
                     .id("download-modal-card")
                     .flex()
                     .flex_col()
-                    .w(px(440.))
-                    .max_h(px(560.))
+                    .w(px(460.))
+                    .max_h(px(600.))
                     .p_5()
-                    .gap_3p5()
-                    .rounded(px(16.))
-                    .backdrop_blur(px(26.))
-                    .backdrop_saturate(1.35)
-                    .bg(cx.theme().popover.opacity(0.92))
+                    .gap_4()
+                    .rounded(px(18.))
+                    .backdrop_blur(px(28.))
+                    .backdrop_saturate(1.4)
+                    .bg(cx.theme().popover.opacity(0.84))
                     .shadow_xl()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -677,13 +739,58 @@ impl YouTubeApp {
                                     ),
                             ),
                     )
+                    // Video preview card inside modal
                     .child(
                         div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
-                            .line_clamp(2)
-                            .child(modal.summary.title.clone()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .p_2p5()
+                            .rounded(px(12.))
+                            .bg(cx.theme().secondary.opacity(0.45))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(112.))
+                                    .h(px(63.))
+                                    .rounded(px(8.))
+                                    .overflow_hidden()
+                                    .bg(cx.theme().muted)
+                                    .when_some(modal_thumb, |box_div, frame| {
+                                        box_div.child(
+                                            img(frame)
+                                                .size_full()
+                                                .rounded(px(8.))
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .line_clamp(2)
+                                            .child(modal.summary.title.clone()),
+                                    )
+                                    .when(!modal.summary.author.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(modal.summary.author.clone()),
+                                        )
+                                    }),
+                            ),
                     )
                     .when(modal.loading, |card| {
                         card.child(
@@ -937,9 +1044,25 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    pub fn render_downloads_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_downloads_page(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let dir_display = self.download_dir.clone();
         let dir_open = self.download_dir.clone();
+        let (_cols, card_w) = self.grid_layout(window);
+
+        let ongoing: Vec<&DownloadItem> = self
+            .downloads
+            .iter()
+            .filter(|d| !matches!(d.status, DownloadStatus::Completed))
+            .collect();
+        let completed: Vec<&DownloadItem> = self
+            .downloads
+            .iter()
+            .filter(|d| matches!(d.status, DownloadStatus::Completed))
+            .collect();
 
         let inner = div()
             .id("downloads-scroll")
@@ -948,8 +1071,8 @@ impl YouTubeApp {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.downloads_scroll_handle)
-            .p_6()
-            .gap_4()
+            .p_5()
+            .gap_5()
             .child(
                 div()
                     .flex()
@@ -1018,16 +1141,26 @@ impl YouTubeApp {
                         ),
                 )
             })
-            .when(!self.downloads.is_empty(), |this| {
+            .when(!ongoing.is_empty(), |this| {
                 this.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .max_w(px(960.))
-                        .children(self.downloads.iter().enumerate().map(|(i, item)| {
-                            let item_play = item.clone();
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child("Active Downloads"),
+                        )
+                        .children(ongoing.iter().enumerate().map(|(i, item)| {
                             let item_del = item.id.clone();
+                            let thumb = item
+                                .thumbnail_url
+                                .as_ref()
+                                .and_then(|u| self.thumbnails.get(u))
+                                .cloned();
                             let meta_parts = [
                                 Some(item.author.clone()).filter(|s| !s.is_empty()),
                                 Some(item.quality_label.clone()),
@@ -1040,72 +1173,70 @@ impl YouTubeApp {
                             .join(" · ");
 
                             div()
-                                .id(SharedString::from(format!("dl-card-{i}")))
+                                .id(SharedString::from(format!("dl-active-{i}")))
                                 .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_4()
-                                .rounded(px(12.))
+                                .flex_row()
+                                .items_center()
+                                .gap_3p5()
+                                .p_3()
+                                .rounded(px(14.))
                                 .bg(cx.theme().secondary.opacity(0.45))
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .w(px(144.))
+                                        .h(px(81.))
+                                        .rounded(px(10.))
+                                        .overflow_hidden()
+                                        .bg(cx.theme().muted)
+                                        .when_some(thumb, |box_div, frame| {
+                                            box_div.child(
+                                                img(frame)
+                                                    .size_full()
+                                                    .rounded(px(10.))
+                                                    .object_fit(ObjectFit::Cover),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_semibold()
-                                                        .text_color(cx.theme().foreground)
-                                                        .truncate()
-                                                        .child(item.title.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .truncate()
-                                                        .child(meta_parts),
-                                                ),
-                                        )
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_2()
-                                                .when(
-                                                    matches!(item.status, DownloadStatus::Completed),
-                                                    |btns| {
-                                                        btns.child(
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .truncate()
+                                                                .child(item.title.clone()),
+                                                        )
+                                                        .child(
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(cx.theme().muted_foreground)
-                                                                .child(format_bytes(item.file_size_bytes)),
-                                                        )
-                                                        .child(
-                                                            Button::new(SharedString::from(format!("dl-play-{i}")))
-                                                                .primary()
-                                                                .xsmall()
-                                                                .icon(LucideIcon::Play)
-                                                                .label("Play")
-                                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                                    this.play_downloaded_video(&item_play, window, cx);
-                                                                })),
-                                                        )
-                                                    },
+                                                                .truncate()
+                                                                .child(meta_parts),
+                                                        ),
                                                 )
                                                 .child(
-                                                    Button::new(SharedString::from(format!("dl-del-{i}")))
+                                                    Button::new(SharedString::from(format!("dl-cancel-{i}")))
                                                         .outline()
                                                         .xsmall()
                                                         .icon(LucideIcon::Trash)
@@ -1113,76 +1244,153 @@ impl YouTubeApp {
                                                             this.delete_downloaded_item(&item_del, cx);
                                                         })),
                                                 ),
-                                        ),
-                                )
-                                .when_some(
-                                    match &item.status {
-                                        DownloadStatus::Preparing => Some((0.0_f32, "Preparing...".to_string())),
-                                        DownloadStatus::Downloading {
-                                            progress,
-                                            downloaded_bytes,
-                                            total_bytes,
-                                            stage,
-                                        } => {
-                                            let pct = (progress * 100.0).round() as i32;
-                                            let size_txt = match total_bytes {
-                                                Some(tot) if *tot > 0 => format!(
-                                                    "{} / {} ({pct}%)",
-                                                    format_bytes(*downloaded_bytes),
-                                                    format_bytes(*tot)
-                                                ),
-                                                _ => format_bytes(*downloaded_bytes),
-                                            };
-                                            Some((*progress, format!("{stage} · {size_txt}")))
-                                        }
-                                        DownloadStatus::Muxing => Some((0.96_f32, "Muxing audio & subtitles with ffmpeg...".to_string())),
-                                        _ => None,
-                                    },
-                                    |card, (pct, label)| {
-                                        card.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .child(
+                                        )
+                                        .when_some(
+                                            match &item.status {
+                                                DownloadStatus::Preparing => Some((0.0_f32, "Preparing...".to_string())),
+                                                DownloadStatus::Downloading {
+                                                    progress,
+                                                    downloaded_bytes,
+                                                    total_bytes,
+                                                    stage,
+                                                } => {
+                                                    let pct = (progress * 100.0).round() as i32;
+                                                    let size_txt = match total_bytes {
+                                                        Some(tot) if *tot > 0 => format!(
+                                                            "{} / {} ({pct}%)",
+                                                            format_bytes(*downloaded_bytes),
+                                                            format_bytes(*tot)
+                                                        ),
+                                                        _ => format_bytes(*downloaded_bytes),
+                                                    };
+                                                    Some((*progress, format!("{stage} · {size_txt}")))
+                                                }
+                                                DownloadStatus::Muxing => Some((0.96_f32, "Muxing audio & subtitles with ffmpeg...".to_string())),
+                                                _ => None,
+                                            },
+                                            |card, (pct, label)| {
+                                                card.child(
                                                     div()
-                                                        .w_full()
-                                                        .h(px(6.))
-                                                        .rounded_full()
-                                                        .overflow_hidden()
-                                                        .bg(cx.theme().secondary)
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
                                                         .child(
                                                             div()
-                                                                .h_full()
+                                                                .w_full()
+                                                                .h(px(6.))
                                                                 .rounded_full()
-                                                                .w(relative(pct.clamp(0.02, 1.0)))
-                                                                .bg(rgb(0xff0033)),
+                                                                .overflow_hidden()
+                                                                .bg(cx.theme().secondary)
+                                                                .child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .rounded_full()
+                                                                        .w(relative(pct.clamp(0.02, 1.0)))
+                                                                        .bg(rgb(0xff0033)),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(cx.theme().muted_foreground)
+                                                                .child(label),
                                                         ),
                                                 )
-                                                .child(
+                                            },
+                                        )
+                                        .when_some(
+                                            match &item.status {
+                                                DownloadStatus::Failed(err) => Some(err.clone()),
+                                                _ => None,
+                                            },
+                                            |card, err| {
+                                                card.child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(label),
-                                                ),
-                                        )
-                                    },
-                                )
-                                .when_some(
-                                    match &item.status {
-                                        DownloadStatus::Failed(err) => Some(err.clone()),
-                                        _ => None,
-                                    },
-                                    |card, err| {
-                                        card.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().danger)
-                                                .child(format!("Error: {err}")),
-                                        )
-                                    },
+                                                        .text_color(cx.theme().danger)
+                                                        .child(format!("Error: {err}")),
+                                                )
+                                            },
+                                        ),
                                 )
                         })),
+                )
+            })
+            .when(!ongoing.is_empty() && !completed.is_empty(), |this| {
+                this.child(
+                    div()
+                        .my_1()
+                        .h(px(1.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(cx.theme().border.opacity(0.6)),
+                )
+            })
+            .when(!completed.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .when(!ongoing.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Downloaded Videos"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_4()
+                                .children(completed.into_iter().map(|item| {
+                                    let thumb = item
+                                        .thumbnail_url
+                                        .as_ref()
+                                        .and_then(|u| self.thumbnails.get(u));
+                                    let avatar = item
+                                        .avatar_url
+                                        .as_ref()
+                                        .and_then(|u| self.thumbnails.get(u));
+                                    let summary = VideoSummary {
+                                        video_id: item.video_id.clone(),
+                                        title: item.title.clone(),
+                                        author: item.author.clone(),
+                                        channel_id: None,
+                                        duration: Some(item.quality_label.clone()),
+                                        view_count: Some(format_bytes(item.file_size_bytes)),
+                                        published_time: Some("Downloaded".to_string()),
+                                        thumbnail_url: item.thumbnail_url.clone(),
+                                        avatar_url: item.avatar_url.clone(),
+                                        is_live: false,
+                                    };
+                                    let item_play = item.clone();
+                                    let v_rc = summary.clone();
+                                    render_grid_video_card(
+                                        &summary,
+                                        card_w,
+                                        thumb,
+                                        avatar,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.play_downloaded_video(&item_play, window, cx);
+                                        }),
+                                        Some(Box::new(cx.listener(
+                                            move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                this.open_video_context_menu(
+                                                    v_rc.clone(),
+                                                    ev.position,
+                                                    cx,
+                                                );
+                                            },
+                                        ))),
+                                        cx,
+                                    )
+                                })),
+                        ),
                 )
             });
 

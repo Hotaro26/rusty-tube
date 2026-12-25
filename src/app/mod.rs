@@ -441,6 +441,14 @@ impl YouTubeApp {
         if has_saved_cookie {
             app.refresh_account(cx);
         }
+        let dl_urls: Vec<String> = app
+            .downloads
+            .iter()
+            .flat_map(|d| d.thumbnail_url.iter().chain(d.avatar_url.iter()).cloned())
+            .collect();
+        for url in dl_urls {
+            app.enqueue_image(url, cx);
+        }
         app.load_home_feed(None, cx);
         app
     }
@@ -1652,6 +1660,10 @@ impl YouTubeApp {
             cx,
         );
         let show_mini = anim_w < 116.0;
+        let dl_badge = match self.active_downloads_count() {
+            0 => None,
+            n => Some(n),
+        };
 
         if show_mini {
             return div()
@@ -1669,6 +1681,7 @@ impl YouTubeApp {
                     "Home",
                     LucideIcon::House,
                     is_home,
+                    None,
                     cx.listener(|this, _, _, cx| {
                         this.navigate_home(cx);
                     }),
@@ -1679,6 +1692,7 @@ impl YouTubeApp {
                     "Downloads",
                     LucideIcon::Download,
                     is_downloads,
+                    dl_badge,
                     cx.listener(|this, _, _, cx| {
                         this.navigate_downloads(cx);
                     }),
@@ -1689,6 +1703,7 @@ impl YouTubeApp {
                     "History",
                     LucideIcon::Clock,
                     is_history,
+                    None,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
                         this.set_route(Route::Feed(NavSection::History));
@@ -1701,6 +1716,7 @@ impl YouTubeApp {
                     "Settings",
                     LucideIcon::Settings,
                     is_settings,
+                    None,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
                         this.set_route(Route::Settings);
@@ -1726,6 +1742,7 @@ impl YouTubeApp {
                 "Home",
                 LucideIcon::House,
                 is_home,
+                None,
                 cx.listener(|this, _, _, cx| {
                     this.navigate_home(cx);
                 }),
@@ -1736,6 +1753,7 @@ impl YouTubeApp {
                 "Downloads",
                 LucideIcon::Download,
                 is_downloads,
+                dl_badge,
                 cx.listener(|this, _, _, cx| {
                     this.navigate_downloads(cx);
                 }),
@@ -1746,6 +1764,7 @@ impl YouTubeApp {
                 "History",
                 LucideIcon::Clock,
                 is_history,
+                None,
                 cx.listener(|this, _, _, cx| {
                     this.stop_player_if_away();
                     this.set_route(Route::Feed(NavSection::History));
@@ -1758,6 +1777,7 @@ impl YouTubeApp {
                 "Settings",
                 LucideIcon::Settings,
                 is_settings,
+                None,
                 cx.listener(|this, _, _, cx| {
                     this.stop_player_if_away();
                     this.set_route(Route::Settings);
@@ -1768,12 +1788,14 @@ impl YouTubeApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_nav_item<F>(
         &self,
         id: &'static str,
         label: &'static str,
         icon: LucideIcon,
         active: bool,
+        badge: Option<usize>,
         on_click: F,
         cx: &gpui_kit::App,
     ) -> AnyElement
@@ -1785,7 +1807,7 @@ impl YouTubeApp {
             .flex()
             .flex_row()
             .items_center()
-            .gap_2p5()
+            .justify_between()
             .px_3()
             .h(px(36.))
             .rounded(cx.theme().radius)
@@ -1794,35 +1816,66 @@ impl YouTubeApp {
             .when(!active, |s| s.hover(|h| h.bg(cx.theme().secondary.opacity(0.55))))
             .on_click(on_click)
             .child(
-                Icon::new(icon)
-                    .size(px(16.))
-                    .text_color(if active {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-            )
-            .child(
                 div()
-                    .text_sm()
-                    .when(active, |s| s.font_semibold())
-                    .when(!active, |s| s.font_medium())
-                    .text_color(if active {
-                        cx.theme().foreground
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(label),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        Icon::new(icon)
+                            .size(px(16.))
+                            .text_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .when(active, |s| s.font_semibold())
+                            .when(!active, |s| s.font_medium())
+                            .text_color(if active {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(label),
+                    ),
             )
+            .when_some(badge, |row, count| {
+                let txt = if count > 9 {
+                    "9+".to_string()
+                } else {
+                    count.to_string()
+                };
+                row.child(
+                    div()
+                        .px_1p5()
+                        .min_w(px(18.))
+                        .h(px(17.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(0xff0033))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_bold()
+                        .child(txt),
+                )
+            })
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_mini_nav_item<F>(
         &self,
         id: &'static str,
         label: &'static str,
         icon: LucideIcon,
         active: bool,
+        badge: Option<usize>,
         on_click: F,
         cx: &gpui_kit::App,
     ) -> AnyElement
@@ -1833,6 +1886,7 @@ impl YouTubeApp {
 
         div()
             .id(id)
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -1853,6 +1907,31 @@ impl YouTubeApp {
                         cx.theme().muted_foreground
                     }),
             )
+            .when_some(badge, |btn, count| {
+                let txt = if count > 9 {
+                    "9+".to_string()
+                } else {
+                    count.to_string()
+                };
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .right(px(1.))
+                        .px_1()
+                        .min_w(px(15.))
+                        .h(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(0xff0033))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_bold()
+                        .child(txt),
+                )
+            })
             .into_any_element()
     }
 
@@ -1876,7 +1955,7 @@ impl YouTubeApp {
             return self.render_history_page(window, cx);
         }
         if section == NavSection::Downloads {
-            return self.render_downloads_page(cx);
+            return self.render_downloads_page(window, cx);
         }
         let (cols, card_w) = self.grid_layout(window);
         let skeleton_count = cols * 4;
