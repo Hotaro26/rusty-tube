@@ -823,7 +823,7 @@ impl YouTubeApp {
         if let Some(cached_pls) = load_playlists_cache(app.active_account_id.as_deref()) {
             for pl in &cached_pls {
                 if let Some(u) = &pl.thumbnail_url {
-                    app.enqueue_image(u.clone(), cx);
+                    app.enqueue_playlist_image(u.clone(), cx);
                 }
             }
             app.user_playlists = cached_pls;
@@ -1144,6 +1144,13 @@ impl YouTubeApp {
         self.notifications.clear();
         self.unseen_notifications_count = 0;
         self.user_playlists = load_playlists_cache(Some(&acc.id)).unwrap_or_default();
+        let cached_pls = self.user_playlists.clone();
+        for pl in &cached_pls {
+            if let Some(u) = &pl.thumbnail_url {
+                self.enqueue_playlist_image(u.clone(), cx);
+            }
+        }
+        self.refresh_user_playlists(cx);
         self.history = load_history_cache(Some(&acc.id));
         if !self.history.is_empty() {
             let hist = self.history.clone();
@@ -1660,7 +1667,7 @@ impl YouTubeApp {
                     Ok(list) => {
                         for pl in &list {
                             if let Some(u) = &pl.thumbnail_url {
-                                app.enqueue_image(u.clone(), cx);
+                                app.enqueue_playlist_image(u.clone(), cx);
                             }
                         }
                         save_playlists_cache(acc_id.as_deref(), &list);
@@ -3047,6 +3054,39 @@ impl YouTubeApp {
             .as_ref()
             .and_then(|u| self.thumbnail_colors.get(u))
             .copied()
+    }
+
+    fn enqueue_playlist_image(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.thumbnails.contains_key(&url) || self.loading_thumbs.contains(&url) {
+            return;
+        }
+        let Some(cache_path) = playlist_thumb_cache_path(&url) else {
+            self.enqueue_image(url, cx);
+            return;
+        };
+        self.loading_thumbs.insert(url.clone());
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let url_bg = url.clone();
+            let res = cx
+                .background_spawn(async move {
+                    yt.fetch_or_load_cached_image_with_color_blocking(url_bg, cache_path)
+                })
+                .await;
+
+            this.update(cx, |app, cx| {
+                app.loading_thumbs.remove(&url);
+                if let Ok((img, color)) = res {
+                    if let Some(c) = color {
+                        app.thumbnail_colors.insert(url.clone(), c);
+                    }
+                    app.thumbnails.insert(url, img);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn enqueue_image(&mut self, url: String, cx: &mut Context<Self>) {
@@ -5545,9 +5585,12 @@ impl YouTubeApp {
             input.set_value("", window, cx);
         });
         if self.account.is_some() {
-            self.playlists_loading = true;
+            if self.user_playlists.is_empty() {
+                self.playlists_loading = true;
+            }
             cx.notify();
             let yt = self.yt.clone();
+            let acc_id = self.active_account_id.clone();
             cx.spawn(async move |this, cx| {
                 let res = cx
                     .background_spawn(async move { yt.fetch_user_playlists_blocking() })
@@ -5555,8 +5598,20 @@ impl YouTubeApp {
                 this.update(cx, |app, cx| {
                     app.playlists_loading = false;
                     match res {
-                        Ok(list) => app.user_playlists = list,
-                        Err(e) => app.playlists_error = Some(e.to_string()),
+                        Ok(list) => {
+                            for pl in &list {
+                                if let Some(u) = &pl.thumbnail_url {
+                                    app.enqueue_playlist_image(u.clone(), cx);
+                                }
+                            }
+                            save_playlists_cache(acc_id.as_deref(), &list);
+                            app.user_playlists = list;
+                        }
+                        Err(e) => {
+                            if app.user_playlists.is_empty() {
+                                app.playlists_error = Some(e.to_string());
+                            }
+                        }
                     }
                     cx.notify();
                 })
@@ -5821,37 +5876,83 @@ impl YouTubeApp {
                                                     cx,
                                                 );
                                             }))
-                                            .child(
+                                            .child({
+                                                let thumb = pl
+                                                    .thumbnail_url
+                                                    .as_ref()
+                                                    .and_then(|u| self.thumbnails.get(u))
+                                                    .cloned();
                                                 div()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_2p5()
+                                                    .min_w_0()
+                                                    .flex_1()
                                                     .child(
-                                                        Icon::new(if already_saved {
-                                                            LucideIcon::Check
-                                                        } else {
-                                                            LucideIcon::ListVideo
-                                                        })
-                                                            .size(px(15.))
-                                                            .text_color(cx.theme().muted_foreground),
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .w(px(48.))
+                                                            .h(px(28.))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(6.))
+                                                            .overflow_hidden()
+                                                            .bg(cx.theme().secondary)
+                                                            .when_some(thumb, |box_d, frame| {
+                                                                box_d.child(
+                                                                    img(frame)
+                                                                        .size_full()
+                                                                        .object_fit(ObjectFit::Cover),
+                                                                )
+                                                            })
+                                                            .when(
+                                                                pl.thumbnail_url
+                                                                    .as_ref()
+                                                                    .and_then(|u| self.thumbnails.get(u))
+                                                                    .is_none(),
+                                                                |box_d| {
+                                                                    box_d.child(
+                                                                        Icon::new(LucideIcon::ListVideo)
+                                                                            .size(px(14.))
+                                                                            .text_color(cx.theme().muted_foreground),
+                                                                    )
+                                                                },
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_sm()
                                                             .font_medium()
                                                             .text_color(cx.theme().foreground)
+                                                            .truncate()
                                                             .child(pl.title.clone()),
-                                                    ),
-                                            )
-                                            .when_some(pl.video_count, |r, cnt| {
-                                                r.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(format!("{cnt}")),
-                                                )
+                                                    )
                                             })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .flex_shrink_0()
+                                                    .when_some(pl.video_count, |r, cnt| {
+                                                        r.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(cx.theme().muted_foreground)
+                                                                .child(format!("{cnt}")),
+                                                        )
+                                                    })
+                                                    .when(already_saved, |r| {
+                                                        r.child(
+                                                            Icon::new(LucideIcon::Check)
+                                                                .size(px(15.))
+                                                                .text_color(cx.theme().primary),
+                                                        )
+                                                    }),
+                                            )
                                     })),
                             )
                         })
@@ -8282,6 +8383,18 @@ pub(crate) fn save_bool_setting(key: &str, value: bool) {
     if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(path, json);
     }
+}
+
+fn playlist_thumb_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    settings_file_path().map(|p| {
+        p.with_file_name("playlist_thumbs")
+            .join(format!("{hash:016x}.img"))
+    })
 }
 
 fn playlists_cache_path(account_id: Option<&str>) -> Option<std::path::PathBuf> {

@@ -164,6 +164,20 @@ pub struct YouTubeService {
     channel_avatar_urls: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
+fn decode_render_image_with_color(
+    bytes: &[u8],
+) -> Result<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
+    let decoded = image::load_from_memory(bytes).context("Failed to decode image")?;
+    let mut rgba = decoded.to_rgba8();
+    let accent = extract_hover_color(&rgba);
+    // GPUI RenderImage expects BGRA pixel layout.
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+    Ok((render_img, accent))
+}
+
 impl YouTubeService {
     pub fn new(initial_cookie: Option<String>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1938,6 +1952,22 @@ impl YouTubeService {
         &self,
         url: String,
     ) -> Result<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
+        self.fetch_image_with_optional_disk_cache(url, None)
+    }
+
+    pub fn fetch_or_load_cached_image_with_color_blocking(
+        &self,
+        url: String,
+        cache_path: std::path::PathBuf,
+    ) -> Result<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
+        self.fetch_image_with_optional_disk_cache(url, Some(cache_path))
+    }
+
+    fn fetch_image_with_optional_disk_cache(
+        &self,
+        url: String,
+        cache_path: Option<std::path::PathBuf>,
+    ) -> Result<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
         let cache = self.image_cache.clone();
         let http = self.http.clone();
         self.runtime.block_on(async move {
@@ -1945,6 +1975,16 @@ impl YouTubeService {
                 let guard = cache.lock().await;
                 if let Some(existing) = guard.get(&url) {
                     return Ok(existing.clone());
+                }
+            }
+
+            if let Some(path) = &cache_path {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok(entry) = decode_render_image_with_color(&bytes) {
+                        let mut guard = cache.lock().await;
+                        guard.insert(url, entry.clone());
+                        return Ok(entry);
+                    }
                 }
             }
 
@@ -1957,17 +1997,15 @@ impl YouTubeService {
                 .context("Image HTTP error")?;
             let bytes = resp.bytes().await.context("Failed to read image bytes")?;
 
-            let decoded = image::load_from_memory(&bytes).context("Failed to decode image")?;
-            let mut rgba = decoded.to_rgba8();
-            let accent = extract_hover_color(&rgba);
-            // GPUI RenderImage expects BGRA pixel layout.
-            for px in rgba.pixels_mut() {
-                px.0.swap(0, 2);
+            if let Some(path) = &cache_path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, &bytes);
             }
-            let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
 
+            let entry = decode_render_image_with_color(&bytes)?;
             let mut guard = cache.lock().await;
-            let entry = (render_img, accent);
             guard.insert(url, entry.clone());
             Ok(entry)
         })
