@@ -397,6 +397,11 @@ impl YouTubeApp {
         } else {
             0.0
         };
+        let buffered_progress = if dur_secs > 0.0 {
+            (snapshot.buffered_secs / dur_secs).clamp(progress as f64, 1.0) as f32
+        } else {
+            progress
+        };
         let display_pos_secs = if let Some(preview) = self.seek_preview_frac.filter(|_| self.is_seeking) {
             dur_secs * (preview as f64)
         } else {
@@ -504,24 +509,20 @@ impl YouTubeApp {
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
-                                .bg(rgb(0x000000).opacity(0.45))
+                                .bg(rgb(0x000000).opacity(0.28))
                                 .text_color(rgb(0xffffff))
-                                .child(Spinner::new())
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .child(if snapshot.is_loading {
-                                            "Buffering stream…".to_string()
-                                        } else if let Some(err) = &snapshot.error {
-                                            err.clone()
-                                        } else {
-                                            "Starting player…".to_string()
-                                        }),
-                                ),
+                                    Spinner::new()
+                                        .with_size(px(46.))
+                                        .color(Hsla::from(rgb(0xffffff))),
+                                )
+                                .when_some(snapshot.error.clone(), |d, err| {
+                                    d.child(div().text_xs().child(err))
+                                }),
                         )
                     }),
             )
-            // Buffering indicator while seeking or re-buffering mid-playback
+            // YouTube-style centered circular buffering spinner during seeking or re-buffering
             .when(
                 snapshot.frame.is_some() && snapshot.is_buffering && !self.is_seeking,
                 |this| {
@@ -533,25 +534,17 @@ impl YouTubeApp {
                             .items_center()
                             .justify_center()
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded_full()
-                                    .backdrop_blur(px(20.))
-                                    .bg(rgb(0x000000).opacity(0.55))
-                                    .text_color(rgb(0xffffff))
-                                    .child(Spinner::new().small())
-                                    .child(div().text_xs().font_medium().child("Buffering…")),
+                                Spinner::new()
+                                    .with_size(px(46.))
+                                    .color(Hsla::from(rgb(0xffffff))),
                             ),
                     )
                 },
             )
             // Center play badge when paused
-            .when(!is_playing && !snapshot.is_loading && snapshot.frame.is_some(), |this| {
+            .when(
+                !is_playing && !snapshot.is_loading && !snapshot.is_buffering && snapshot.frame.is_some(),
+                |this| {
                 this.child(
                     div()
                         .absolute()
@@ -682,13 +675,25 @@ impl YouTubeApp {
                             )
                             .child(
                                 div()
+                                    .relative()
                                     .w_full()
                                     .h(px(if self.is_seeking { 9.0 } else { seek_h }))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .bg(rgb(0xffffff).opacity(0.28))
+                                    .bg(rgb(0xffffff).opacity(0.24))
                                     .child(
                                         div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .h_full()
+                                            .rounded_full()
+                                            .w(gpui_kit::relative(buffered_progress))
+                                            .bg(rgb(0xffffff).opacity(0.32)),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
                                             .h_full()
                                             .rounded_full()
                                             .w(gpui_kit::relative(progress))

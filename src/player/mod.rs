@@ -40,6 +40,7 @@ pub struct PlayerSnapshot {
     pub is_buffering: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
+    pub buffered_secs: f64,
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
@@ -56,6 +57,7 @@ impl Default for PlayerSnapshot {
             is_buffering: false,
             position_secs: 0.0,
             duration_secs: 0.0,
+            buffered_secs: 0.0,
             volume: 85.0,
             muted: false,
             speed: 1.0,
@@ -672,6 +674,7 @@ fn run_mpv_worker(
             let seeking = get_prop_flag(mpv, "seeking").unwrap_or(false);
             let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
             let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
+            let buffered = get_prop_double(mpv, "demuxer-cache-time").unwrap_or(0.0);
             let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
             let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
 
@@ -688,6 +691,7 @@ fn run_mpv_worker(
                     g.is_buffering = paused_for_cache || seeking;
                     g.position_secs = pos;
                     g.duration_secs = dur;
+                    g.buffered_secs = buffered.max(pos);
                 }
                 g.volume = vol;
                 g.muted = user_muted;
