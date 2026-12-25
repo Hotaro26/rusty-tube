@@ -5,12 +5,12 @@ use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, ElementId, Hsla, IntoElement, NavigationDirection, ParentElement, Pixels, Point,
-    Render, Rgba, ScrollEvent, Styled, TouchPhase, Window, div, px,
+    Render, Rgba, ScrollDelta, ScrollEvent, Styled, TouchPhase, Window, div, point, px,
 };
 
-const REACH: Pixels = px(150.);
-const DRIFT: Pixels = px(30.);
-const PAUSE: Duration = Duration::from_millis(150);
+const REACH: Pixels = px(110.);
+const DRIFT: Pixels = px(48.);
+const PAUSE: Duration = Duration::from_millis(180);
 
 const STRETCH: f32 = 0.3;
 const PEEK: f32 = 0.6;
@@ -88,9 +88,13 @@ pub struct SwipeTracker {
 
 impl SwipeTracker {
     pub fn turned(&mut self, event: &ScrollEvent) -> Option<NavigationDirection> {
-        if !event.delta.precise() {
-            return None;
-        }
+        let delta = match event.delta {
+            ScrollDelta::Pixels(p) => p,
+            ScrollDelta::Lines(l) if l.y.abs() < 0.1 && l.x != 0.0 => {
+                point(px(l.x * 36.0), Pixels::ZERO)
+            }
+            _ => return None,
+        };
 
         let now = Instant::now();
         let started = event.touch_phase == TouchPhase::Started;
@@ -109,11 +113,12 @@ impl SwipeTracker {
             TouchPhase::Ended => true,
             TouchPhase::Cancelled => {
                 self.spent = true;
+                self.travel = Point::default();
                 return None;
             }
         };
 
-        self.travel += event.delta.pixel_delta(px(1.));
+        self.travel += delta;
         let Point { x, y } = self.travel;
         if y.abs() > DRIFT && y.abs() > x.abs() {
             self.spent = true;
@@ -126,6 +131,7 @@ impl SwipeTracker {
             return None;
         }
         self.spent = true;
+        self.travel = Point::default();
         Some(direction(x))
     }
 
@@ -233,6 +239,10 @@ impl SwipeCue {
     }
 
     fn step(&mut self) -> bool {
+        if self.pull.is_some() && self.tracker.pull().is_none() {
+            self.pull = None;
+        }
+
         let now = Instant::now();
         let elapsed = self
             .beat
@@ -272,7 +282,7 @@ impl SwipeCue {
                 self.armed = SpringState::default();
             }
         }
-        moving || self.launched.is_some()
+        moving || self.launched.is_some() || self.pull.is_some()
     }
 }
 

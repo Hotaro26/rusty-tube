@@ -120,6 +120,13 @@ pub struct AccountProfile {
     pub avatar_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaylistSummary {
+    pub id: String,
+    pub title: String,
+    pub video_count: Option<u32>,
+}
+
 pub struct YouTubeService {
     runtime: Arc<tokio::runtime::Runtime>,
     cookie: Arc<RwLock<Option<String>>>,
@@ -1129,6 +1136,64 @@ impl YouTubeService {
             let mut guard = cache.lock().await;
             guard.insert(url, render_img.clone());
             Ok(render_img)
+        })
+    }
+
+    pub fn fetch_user_playlists_blocking(&self) -> Result<Vec<PlaylistSummary>> {
+        self.runtime.block_on(async {
+            let client = self
+                .client
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required to load playlists"))?;
+            let feed = client.get_playlists().await?;
+            Ok(feed
+                .playlists
+                .into_iter()
+                .filter(|p| !p.is_mix && !p.id.is_empty())
+                .map(|p| PlaylistSummary {
+                    id: p.id,
+                    title: p.title,
+                    video_count: p.video_count,
+                })
+                .collect())
+        })
+    }
+
+    pub fn add_video_to_playlist_blocking(
+        &self,
+        playlist_id: String,
+        video_id: String,
+    ) -> Result<()> {
+        self.runtime.block_on(async {
+            let client = self
+                .client
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required to save to playlist"))?;
+            client.add_to_playlist(&playlist_id, &[&video_id]).await?;
+            Ok(())
+        })
+    }
+
+    pub fn create_playlist_with_video_blocking(
+        &self,
+        title: String,
+        video_id: String,
+    ) -> Result<String> {
+        self.runtime.block_on(async {
+            let client = self
+                .client
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required to create a playlist"))?;
+            let res = client
+                .create_playlist(&title, Some(&[&video_id]))
+                .await?;
+            Ok(res.playlist_id.unwrap_or_default())
         })
     }
 }

@@ -10,7 +10,8 @@ use crate::app::swipe_cue::{SwipeCue, pop_icon_scale};
 use crate::auth;
 use crate::player::{MpvPlayer, format_duration};
 use crate::youtube::{
-    AccountProfile, CategoryChip, NotificationItem, VideoSummary, WatchData, YouTubeService,
+    AccountProfile, CategoryChip, NotificationItem, PlaylistSummary, VideoSummary, WatchData,
+    YouTubeService,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -53,6 +54,13 @@ pub enum PlayerSettingsTab {
     Subtitles,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerUiBg {
+    Solid,
+    Glass,
+    None,
+}
+
 pub struct YouTubeApp {
     pub yt: Arc<YouTubeService>,
     pub player: Arc<MpvPlayer>,
@@ -61,6 +69,7 @@ pub struct YouTubeApp {
     pub back_stack: Vec<Route>,
     pub forward_stack: Vec<Route>,
     pub swipe_cue: Entity<SwipeCue>,
+    pub route_entrance: Option<std::time::Instant>,
 
     pub search_input: Entity<InputState>,
     pub quick_search_input: Entity<InputState>,
@@ -100,8 +109,16 @@ pub struct YouTubeApp {
     pub selected_caption_lang: Option<String>,
     pub show_create_button: bool,
     pub show_notifications_button: bool,
-    pub player_ui_glass: bool,
+    pub player_ui_bg: PlayerUiBg,
     pub ui_scale: f32,
+    pub show_save_playlist_modal: bool,
+    pub save_playlist_video_id: Option<String>,
+    pub user_playlists: Vec<PlaylistSummary>,
+    pub playlists_loading: bool,
+    pub playlists_error: Option<String>,
+    pub saving_playlist: bool,
+    pub new_playlist_input: Entity<InputState>,
+    pub show_download_wip_modal: bool,
     pub show_notifications_menu: bool,
     pub notifications_loading: bool,
     pub unseen_notifications_count: u64,
@@ -146,6 +163,8 @@ impl YouTubeApp {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
         let quick_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search videos… (Enter to search, Esc to close)"));
+        let new_playlist_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New playlist title…"));
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.5));
         let volume_slider = cx.new(|_| {
             SliderState::new()
@@ -279,6 +298,7 @@ impl YouTubeApp {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             swipe_cue,
+            route_entrance: Some(std::time::Instant::now()),
             search_input,
             quick_search_input,
             seek_slider,
@@ -313,8 +333,16 @@ impl YouTubeApp {
             selected_caption_lang: None,
             show_create_button: false,
             show_notifications_button: true,
-            player_ui_glass: false,
+            player_ui_bg: PlayerUiBg::Solid,
             ui_scale: 1.0,
+            show_save_playlist_modal: false,
+            save_playlist_video_id: None,
+            user_playlists: Vec::new(),
+            playlists_loading: false,
+            playlists_error: None,
+            saving_playlist: false,
+            new_playlist_input,
+            show_download_wip_modal: false,
             show_notifications_menu: false,
             notifications_loading: false,
             unseen_notifications_count: 0,
@@ -564,6 +592,7 @@ impl YouTubeApp {
             }
             self.forward_stack.clear();
             self.route = next;
+            self.route_entrance = Some(std::time::Instant::now());
         }
     }
 
@@ -590,6 +619,7 @@ impl YouTubeApp {
     }
 
     fn restore_route(&mut self, target: Route, window: &mut Window, cx: &mut Context<Self>) {
+        self.route_entrance = Some(std::time::Instant::now());
         match target {
             Route::Feed(NavSection::Home) => {
                 self.stop_player_if_away();
@@ -1080,7 +1110,25 @@ impl YouTubeApp {
             return;
         }
 
-        if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
+        if self.show_save_playlist_modal {
+            if key == "escape" {
+                self.show_save_playlist_modal = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.show_download_wip_modal {
+            if key == "escape" {
+                self.show_download_wip_modal = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.new_playlist_input.read(cx).focus_handle(cx).is_focused(window)
+        {
             return;
         }
 
@@ -2426,6 +2474,418 @@ impl YouTubeApp {
             .into_any_element()
     }
 
+    pub fn open_save_playlist_modal(
+        &mut self,
+        video_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_playlist_video_id = Some(video_id);
+        self.show_save_playlist_modal = true;
+        self.playlists_error = None;
+        self.new_playlist_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        if self.account.is_some() {
+            self.playlists_loading = true;
+            cx.notify();
+            let yt = self.yt.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_spawn(async move { yt.fetch_user_playlists_blocking() })
+                    .await;
+                this.update(cx, |app, cx| {
+                    app.playlists_loading = false;
+                    match res {
+                        Ok(list) => app.user_playlists = list,
+                        Err(e) => app.playlists_error = Some(e.to_string()),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn add_to_existing_playlist(
+        &mut self,
+        playlist_id: String,
+        playlist_title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(video_id) = self.save_playlist_video_id.clone() else {
+            return;
+        };
+        if self.saving_playlist {
+            return;
+        }
+        self.saving_playlist = true;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let pid = playlist_id.clone();
+        let ptitle = playlist_title.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.add_video_to_playlist_blocking(pid, video_id) })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                app.saving_playlist = false;
+                match res {
+                    Ok(()) => {
+                        app.show_save_playlist_modal = false;
+                        gpui_kit::component::WindowExt::push_notification(
+                            window,
+                            format!("Saved to {ptitle}"),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        app.playlists_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn create_and_save_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(video_id) = self.save_playlist_video_id.clone() else {
+            return;
+        };
+        let title = self.new_playlist_input.read(cx).value().trim().to_string();
+        if title.is_empty() || self.saving_playlist {
+            return;
+        }
+        self.saving_playlist = true;
+        self.playlists_error = None;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let t = title.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.create_playlist_with_video_blocking(t, video_id) })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                app.saving_playlist = false;
+                match res {
+                    Ok(new_id) => {
+                        if !new_id.is_empty() {
+                            app.user_playlists.insert(
+                                0,
+                                PlaylistSummary {
+                                    id: new_id,
+                                    title: title.clone(),
+                                    video_count: Some(1),
+                                },
+                            );
+                        }
+                        app.show_save_playlist_modal = false;
+                        gpui_kit::component::WindowExt::push_notification(
+                            window,
+                            format!("Created & saved to {title}"),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        app.playlists_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_save_playlist_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_signed_in = self.account.is_some();
+        div()
+            .id("save-playlist-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x000000).opacity(0.68))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_save_playlist_modal = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("save-playlist-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(380.))
+                    .max_h(px(460.))
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .bg(cx.theme().popover)
+                    .shadow_xl()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Save to playlist"),
+                            )
+                            .child(
+                                div()
+                                    .id("save-playlist-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_save_playlist_modal = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::X)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().foreground),
+                                    ),
+                            ),
+                    )
+                    .when(!is_signed_in, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .py_4()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Sign in to your YouTube account to save videos to playlists."),
+                                )
+                                .child(
+                                    Button::new("save-playlist-signin")
+                                        .primary()
+                                        .small()
+                                        .label("Sign in with YouTube")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_save_playlist_modal = false;
+                                            this.start_webview_login(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(is_signed_in, |card| {
+                        card.when_some(self.playlists_error.clone(), |c, err| {
+                            c.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().danger)
+                                    .child(err),
+                            )
+                        })
+                        .when(self.playlists_loading, |c| {
+                            c.child(
+                                div()
+                                    .py_4()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Loading playlists..."),
+                            )
+                        })
+                        .when(!self.playlists_loading, |c| {
+                            c.child(
+                                div()
+                                    .id("save-playlist-list")
+                                    .flex()
+                                    .flex_col()
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .gap_1()
+                                    .when(self.user_playlists.is_empty(), |l| {
+                                        l.child(
+                                            div()
+                                                .py_2()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("No playlists found. Create one below."),
+                                        )
+                                    })
+                                    .children(self.user_playlists.iter().enumerate().map(|(i, pl)| {
+                                        let pid = pl.id.clone();
+                                        let ptitle = pl.title.clone();
+                                        div()
+                                            .id(SharedString::from(format!("pl-row-{i}")))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(10.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.add_to_existing_playlist(
+                                                    pid.clone(),
+                                                    ptitle.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        Icon::new(LucideIcon::ListVideo)
+                                                            .size(px(15.))
+                                                            .text_color(cx.theme().muted_foreground),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(pl.title.clone()),
+                                                    ),
+                                            )
+                                            .when_some(pl.video_count, |r, cnt| {
+                                                r.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{cnt}")),
+                                                )
+                                            })
+                                    })),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.5))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(cx.theme().secondary.opacity(0.6))
+                                        .child(Input::new(&self.new_playlist_input).appearance(false)),
+                                )
+                                .child(
+                                    Button::new("save-playlist-create")
+                                        .primary()
+                                        .small()
+                                        .loading(self.saving_playlist)
+                                        .label("Create")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_and_save_playlist(window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_download_wip_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("download-wip-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x000000).opacity(0.68))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_download_wip_modal = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("download-wip-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(340.))
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(16.))
+                    .bg(cx.theme().popover)
+                    .shadow_xl()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                Icon::new(LucideIcon::Download)
+                                    .size(px(18.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Download (Work in Progress)"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Offline video downloading is currently a work in progress and will be implemented in a future update."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt_1()
+                            .child(
+                                Button::new("download-wip-ok")
+                                    .primary()
+                                    .small()
+                                    .label("OK")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_download_wip_modal = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_miniplayer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.player.snapshot();
         let vp = window.viewport_size();
@@ -2796,7 +3256,7 @@ impl YouTubeApp {
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Solid (theme colors) or translucent glass"),
+                                    .child("Solid (theme colors), glass, or no pill"),
                             ),
                     )
                     .child(
@@ -2814,17 +3274,17 @@ impl YouTubeApp {
                                     .text_xs()
                                     .font_medium()
                                     .cursor_pointer()
-                                    .when(!self.player_ui_glass, |s| {
+                                    .when(self.player_ui_bg == PlayerUiBg::Solid, |s| {
                                         s.bg(cx.theme().foreground)
                                             .text_color(cx.theme().background)
                                     })
-                                    .when(self.player_ui_glass, |s| {
+                                    .when(self.player_ui_bg != PlayerUiBg::Solid, |s| {
                                         s.bg(cx.theme().secondary)
                                             .text_color(cx.theme().foreground)
                                             .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player_ui_glass = false;
+                                        this.player_ui_bg = PlayerUiBg::Solid;
                                         cx.notify();
                                     }))
                                     .child("Solid"),
@@ -2838,20 +3298,44 @@ impl YouTubeApp {
                                     .text_xs()
                                     .font_medium()
                                     .cursor_pointer()
-                                    .when(self.player_ui_glass, |s| {
+                                    .when(self.player_ui_bg == PlayerUiBg::Glass, |s| {
                                         s.bg(cx.theme().foreground)
                                             .text_color(cx.theme().background)
                                     })
-                                    .when(!self.player_ui_glass, |s| {
+                                    .when(self.player_ui_bg != PlayerUiBg::Glass, |s| {
                                         s.bg(cx.theme().secondary)
                                             .text_color(cx.theme().foreground)
                                             .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player_ui_glass = true;
+                                        this.player_ui_bg = PlayerUiBg::Glass;
                                         cx.notify();
                                     }))
                                     .child("Glass"),
+                            )
+                            .child(
+                                div()
+                                    .id("player-bg-none")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .text_xs()
+                                    .font_medium()
+                                    .cursor_pointer()
+                                    .when(self.player_ui_bg == PlayerUiBg::None, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                    })
+                                    .when(self.player_ui_bg != PlayerUiBg::None, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.player_ui_bg = PlayerUiBg::None;
+                                        cx.notify();
+                                    }))
+                                    .child("None"),
                             ),
                     ),
             )
@@ -3141,7 +3625,28 @@ impl Render for YouTubeApp {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(content)
+                    .child({
+                        let hidden = if let Some(started) = self.route_entrance {
+                            let span = 0.22_f32;
+                            let elapsed = started.elapsed().as_secs_f32();
+                            if elapsed < span {
+                                window.request_animation_frame();
+                                let t = (elapsed / span).clamp(0.0, 1.0);
+                                let ease = 1.0 - (1.0 - t).powi(3);
+                                1.0 - ease
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        div()
+                            .size_full()
+                            .opacity((1.0 - hidden).clamp(0.0, 1.0))
+                            .pt(px(14.0 * hidden))
+                            .px(px(10.0 * hidden))
+                            .child(content)
+                    })
                     .child(self.swipe_cue.clone()),
             )
             .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
@@ -3156,6 +3661,12 @@ impl Render for YouTubeApp {
             }),
             )
             .child(self.render_quick_search_modal(window, cx))
+            .when(self.show_save_playlist_modal, |this| {
+                this.child(self.render_save_playlist_modal(cx))
+            })
+            .when(self.show_download_wip_modal, |this| {
+                this.child(self.render_download_wip_modal(cx))
+            })
             .when(
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),
                 |this| this.child(self.render_miniplayer(window, cx)),

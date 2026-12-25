@@ -1,4 +1,4 @@
-use crate::app::{PlayerSettingsTab, YouTubeApp};
+use crate::app::{PlayerSettingsTab, PlayerUiBg, YouTubeApp};
 use crate::app::cards::{render_avatar, render_compact_skeleton_row, render_compact_video_row};
 use crate::app::swipe_cue::pop_icon_scale;
 use crate::player::format_duration;
@@ -190,36 +190,33 @@ impl YouTubeApp {
         let theater_pop = pop_icon_scale("player-theater-pop", self.theater_mode, window, cx);
         let fs_pop = pop_icon_scale("player-fs-pop", is_fullscreen, window, cx);
 
-        let is_glass = self.player_ui_glass;
-        let pill_bg = if is_glass {
-            Hsla::from(rgb(0xffffff)).opacity(0.14)
-        } else {
-            cx.theme().popover
+        let ui_bg = self.player_ui_bg;
+        let is_no_pill = ui_bg == PlayerUiBg::None;
+        let pill_bg = match ui_bg {
+            PlayerUiBg::Solid => cx.theme().popover,
+            PlayerUiBg::Glass => Hsla::from(rgb(0xffffff)).opacity(0.14),
+            PlayerUiBg::None => Hsla::from(rgb(0x000000)).opacity(0.0),
         };
-        let popup_bg = if is_glass {
-            Hsla::from(rgb(0x16161a)).opacity(0.84)
-        } else {
-            cx.theme().popover
+        let popup_bg = match ui_bg {
+            PlayerUiBg::Solid => cx.theme().popover,
+            PlayerUiBg::Glass => Hsla::from(rgb(0x16161a)).opacity(0.84),
+            PlayerUiBg::None => Hsla::from(rgb(0x16161a)).opacity(0.92),
         };
-        let ctrl_fg = if is_glass {
-            Hsla::from(rgb(0xffffff))
-        } else {
-            cx.theme().foreground
+        let ctrl_fg = match ui_bg {
+            PlayerUiBg::Solid => cx.theme().foreground,
+            PlayerUiBg::Glass | PlayerUiBg::None => Hsla::from(rgb(0xffffff)),
         };
-        let ctrl_muted = if is_glass {
-            Hsla::from(rgb(0xcccccc))
-        } else {
-            cx.theme().muted_foreground
+        let ctrl_muted = match ui_bg {
+            PlayerUiBg::Solid => cx.theme().muted_foreground,
+            PlayerUiBg::Glass | PlayerUiBg::None => Hsla::from(rgb(0xcccccc)),
         };
-        let ctrl_hover = if is_glass {
-            Hsla::from(rgb(0xffffff)).opacity(0.16)
-        } else {
-            cx.theme().secondary
+        let ctrl_hover = match ui_bg {
+            PlayerUiBg::Solid => cx.theme().secondary,
+            PlayerUiBg::Glass | PlayerUiBg::None => Hsla::from(rgb(0xffffff)).opacity(0.16),
         };
-        let ctrl_active_bg = if is_glass {
-            Hsla::from(rgb(0xffffff)).opacity(0.22)
-        } else {
-            cx.theme().secondary
+        let ctrl_active_bg = match ui_bg {
+            PlayerUiBg::Solid => cx.theme().secondary,
+            PlayerUiBg::Glass | PlayerUiBg::None => Hsla::from(rgb(0xffffff)).opacity(0.22),
         };
         let vol_frac = if snapshot.muted {
             0.0_f32
@@ -456,7 +453,7 @@ impl YouTubeApp {
                                     .h(px(38.))
                                     .rounded_full()
                                     .bg(pill_bg)
-                                    .shadow_md()
+                                    .when(!is_no_pill, |s| s.shadow_md())
                                     .child(
                                         div()
                                             .id("player-play-pause")
@@ -611,7 +608,7 @@ impl YouTubeApp {
                                     .h(px(38.))
                                     .rounded_full()
                                     .bg(pill_bg)
-                                    .shadow_md()
+                                    .when(!is_no_pill, |s| s.shadow_md())
                                     .child(
                                         div()
                                             .id("player-captions")
@@ -1232,6 +1229,60 @@ impl YouTubeApp {
                                             })
                                     })
                                     .child(if is_liked { "Liked" } else { "Like" }),
+                            )
+                            .child({
+                                let save_video_id = detail.video_id.clone();
+                                div()
+                                    .id("watch-save")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_4()
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_medium()
+                                    .bg(cx.theme().secondary)
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_save_playlist_modal(save_video_id.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::Bookmark)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                    .child("Save")
+                            })
+                            .child(
+                                div()
+                                    .id("watch-download")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_4()
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_medium()
+                                    .bg(cx.theme().secondary)
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_download_wip_modal = true;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::Download)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                    .child("Download"),
                             )
                             .child(
                                 div()
