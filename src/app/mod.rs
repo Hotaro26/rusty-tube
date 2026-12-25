@@ -231,6 +231,7 @@ pub struct YouTubeApp {
     focus_handle: FocusHandle,
 
     pub history: Vec<VideoSummary>,
+    pub refresh_seen_ids: HashSet<String>,
     pub subscribed_channels: HashSet<String>,
     pub liked_videos: HashSet<String>,
     pub saved_video_playlists: HashMap<String, HashSet<String>>,
@@ -726,6 +727,7 @@ impl YouTubeApp {
             notifications: Vec::new(),
             focus_handle,
             history: Vec::new(),
+            refresh_seen_ids: HashSet::new(),
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
             saved_video_playlists: HashMap::new(),
@@ -1718,7 +1720,11 @@ impl YouTubeApp {
     }
 
     pub fn refresh_home_feed(&mut self, cx: &mut Context<Self>) {
+        for v in &self.feed_videos {
+            self.refresh_seen_ids.insert(v.video_id.clone());
+        }
         let chip = self.active_chip.clone();
+        self.feed_videos.clear();
         self.feed_scroll_handle.set_offset(point(px(0.), px(0.)));
         self.load_home_feed(chip, cx);
     }
@@ -1792,9 +1798,22 @@ impl YouTubeApp {
             this.update(cx, |app, cx| {
                 app.feed_loading = false;
                 match res {
-                    Ok(data) => {
+                    Ok(mut data) => {
                         if !data.chips.is_empty() {
                             app.home_chips = data.chips;
+                        }
+                        if is_default_home && !app.refresh_seen_ids.is_empty() {
+                            let (mut unseen, mut seen): (Vec<_>, Vec<_>) = data
+                                .videos
+                                .into_iter()
+                                .partition(|v| !app.refresh_seen_ids.contains(&v.video_id));
+                            if !unseen.is_empty() {
+                                unseen.append(&mut seen);
+                                data.videos = unseen;
+                            } else {
+                                data.videos = seen;
+                                app.refresh_seen_ids.clear();
+                            }
                         }
                         app.enqueue_video_images(&data.videos, cx);
                         app.feed_videos = data.videos;

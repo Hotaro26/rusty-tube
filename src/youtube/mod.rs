@@ -326,7 +326,7 @@ impl YouTubeService {
                 })
                 .collect();
 
-            let continuation_token = feed.continuation_token;
+            let mut continuation_token = feed.continuation_token;
 
             let mut videos: Vec<VideoSummary> = feed
                 .videos
@@ -358,6 +358,45 @@ impl YouTubeService {
                     is_live: v.is_live,
                 })
                 .collect();
+
+            if fresh && params.is_none() {
+                if let Some(tok) = continuation_token.clone() {
+                    if let Ok(page2) = yt.get_home_feed_continuation(&tok).await {
+                        continuation_token = page2.continuation_token;
+                        let mut seen: std::collections::HashSet<String> =
+                            videos.iter().map(|v| v.video_id.clone()).collect();
+                        for v in page2.videos.into_iter().filter(|v| !v.id.is_empty()) {
+                            if seen.insert(v.id.clone()) {
+                                videos.push(VideoSummary {
+                                    video_id: v.id,
+                                    title: v.title,
+                                    author: v
+                                        .author
+                                        .as_ref()
+                                        .map(|a| a.name.clone())
+                                        .unwrap_or_else(|| "Unknown".to_string()),
+                                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                                    duration: v.duration,
+                                    view_count: v.view_count,
+                                    published_time: v.published_time,
+                                    thumbnail_url: v
+                                        .thumbnails
+                                        .thumbnails
+                                        .last()
+                                        .or_else(|| v.thumbnails.thumbnails.first())
+                                        .map(|t| normalize_url(&t.url)),
+                                    avatar_url: v
+                                        .author
+                                        .as_ref()
+                                        .and_then(|a| a.thumbnails.thumbnails.last())
+                                        .map(|t| normalize_url(&t.url)),
+                                    is_live: v.is_live,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
 
             tracing::info!(
                 videos = videos.len(),
