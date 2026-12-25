@@ -549,8 +549,7 @@ impl YouTubeApp {
         self.downloads.insert(0, item);
         self.download_modal = None;
         self.focus_handle.focus(window, cx);
-        gpui_kit::component::WindowExt::push_notification(
-            window,
+        self.show_toast(
             format!("Downloading {} ({})", modal.summary.title, stream.label),
             cx,
         );
@@ -627,11 +626,7 @@ impl YouTubeApp {
                             app.download_controls.remove(&poll_id);
                             if let Some(err) = snap.8.clone() {
                                 entry.status = DownloadStatus::Failed(err.clone());
-                                gpui_kit::component::WindowExt::push_notification(
-                                    window,
-                                    format!("Download failed: {err}"),
-                                    cx,
-                                );
+                                app.show_toast(format!("Download failed: {err}"), cx);
                             } else {
                                 if let Some(path) = snap.6.clone() {
                                     entry.file_path = path;
@@ -640,11 +635,7 @@ impl YouTubeApp {
                                 entry.status = DownloadStatus::Completed;
                                 let completed_title = entry.title.clone();
                                 save_completed_downloads(&app.downloads);
-                                gpui_kit::component::WindowExt::push_notification(
-                                    window,
-                                    format!("Download complete: {completed_title}"),
-                                    cx,
-                                );
+                                app.show_toast(format!("Download complete: {completed_title}"), cx);
                             }
                             cx.notify();
                             return true;
@@ -683,15 +674,11 @@ impl YouTubeApp {
     pub fn play_downloaded_video(
         &mut self,
         item: &DownloadItem,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !std::path::Path::new(&item.file_path).exists() {
-            gpui_kit::component::WindowExt::push_notification(
-                window,
-                "Downloaded file not found on disk",
-                cx,
-            );
+            self.show_toast("Downloaded file not found on disk", cx);
             return;
         }
         self.miniplayer_active = false;
@@ -1563,7 +1550,7 @@ impl YouTubeApp {
                                             .h_full()
                                             .rounded_full()
                                             .bg(if self.resizing_downloads_split {
-                                                cx.theme().primary
+                                                cx.theme().muted_foreground.opacity(0.55)
                                             } else {
                                                 cx.theme().border.opacity(0.55)
                                             }),
@@ -1631,7 +1618,7 @@ impl YouTubeApp {
                                             .w_full()
                                             .rounded_full()
                                             .bg(if self.resizing_downloads_split {
-                                                cx.theme().primary
+                                                cx.theme().muted_foreground.opacity(0.55)
                                             } else {
                                                 cx.theme().border.opacity(0.55)
                                             }),

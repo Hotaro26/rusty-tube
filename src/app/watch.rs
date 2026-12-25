@@ -235,7 +235,7 @@ impl YouTubeApp {
                             .h_full()
                             .rounded_full()
                             .bg(if self.resizing_up_next {
-                                cx.theme().primary
+                                cx.theme().muted_foreground.opacity(0.55)
                             } else {
                                 cx.theme().border.opacity(0.45)
                             }),
@@ -736,15 +736,11 @@ impl YouTubeApp {
                                                 s.bg(ctrl_active_bg)
                                             })
                                             .hover(move |s| s.bg(ctrl_hover))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
                                                 this.captions_enabled = !this.captions_enabled;
                                                 save_bool_setting("captions_enabled", this.captions_enabled);
                                                 if this.captions_enabled && !has_captions {
-                                                    gpui_kit::component::WindowExt::push_notification(
-                                                        window,
-                                                        "No captions available for this video",
-                                                        cx,
-                                                    );
+                                                    this.show_toast("No captions available for this video", cx);
                                                 }
                                                 cx.notify();
                                             }))
@@ -1437,7 +1433,7 @@ impl YouTubeApp {
                                     .bg(cx.theme().secondary)
                                     .text_color(cx.theme().foreground)
                                     .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(|this, _, _window, cx| {
                                         if let Some(w) = &this.watch_data {
                                             let url = format!(
                                                 "https://www.youtube.com/watch?v={}",
@@ -1446,11 +1442,7 @@ impl YouTubeApp {
                                             cx.write_to_clipboard(
                                                 gpui_kit::ClipboardItem::new_string(url),
                                             );
-                                            gpui_kit::component::WindowExt::push_notification(
-                                                window,
-                                                "Video link copied to clipboard",
-                                                cx,
-                                            );
+                                            this.show_toast("Video link copied to clipboard", cx);
                                         }
                                     }))
                                     .child(

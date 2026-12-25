@@ -96,6 +96,12 @@ pub struct VideoContextMenu {
     pub position: Point<Pixels>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ToastItem {
+    pub id: u64,
+    pub message: String,
+}
+
 pub struct YouTubeApp {
     pub yt: Arc<YouTubeService>,
     pub player: Arc<MpvPlayer>,
@@ -199,6 +205,14 @@ pub struct YouTubeApp {
     pub miniplayer_video: Option<VideoSummary>,
     miniplayer_pos: Option<Point<Pixels>>,
     miniplayer_drag_offset: Option<Point<Pixels>>,
+    miniplayer_drag_start: Option<Point<Pixels>>,
+    miniplayer_dragged: bool,
+    pub miniplayer_width: f32,
+    pub resizing_miniplayer: bool,
+    miniplayer_resize_start_x: f32,
+    miniplayer_resize_start_w: f32,
+    pub toasts: Vec<ToastItem>,
+    next_toast_id: u64,
 
     is_seeking: bool,
     last_frame_seq: u64,
@@ -466,6 +480,14 @@ impl YouTubeApp {
             miniplayer_video: None,
             miniplayer_pos: None,
             miniplayer_drag_offset: None,
+            miniplayer_drag_start: None,
+            miniplayer_dragged: false,
+            miniplayer_width: load_saved_f32("miniplayer_width", 340.0).clamp(260.0, 640.0),
+            resizing_miniplayer: false,
+            miniplayer_resize_start_x: 0.0,
+            miniplayer_resize_start_w: 340.0,
+            toasts: Vec::new(),
+            next_toast_id: 1,
             is_seeking: false,
             last_frame_seq: 0,
             last_pos_tenths: 0,
@@ -659,11 +681,7 @@ impl YouTubeApp {
                     .status();
                 let _ = child.wait();
             }
-            gpui_kit::component::WindowExt::push_notification(
-                window,
-                "Transcribing speech…",
-                cx,
-            );
+            self.show_toast("Transcribing speech…", cx);
             cx.notify();
 
             let search_input = self.search_input.clone();
@@ -682,14 +700,10 @@ impl YouTubeApp {
                         app.perform_search(q, cx);
                     }
                     Ok(_) => {
-                        gpui_kit::component::WindowExt::push_notification(
-                            window,
-                            "No speech detected",
-                            cx,
-                        );
+                        app.show_toast("No speech detected", cx);
                     }
                     Err(msg) => {
-                        gpui_kit::component::WindowExt::push_notification(window, msg, cx);
+                        app.show_toast(msg, cx);
                     }
                 })
                 .ok();
@@ -706,21 +720,116 @@ impl YouTubeApp {
             Ok(child) => {
                 self.voice_child = Some(child);
                 self.is_listening = true;
-                gpui_kit::component::WindowExt::push_notification(
-                    window,
-                    "Listening… Click the mic button again to search",
-                    cx,
-                );
+                self.show_toast("Listening… Click the mic button again to search", cx);
                 cx.notify();
             }
             Err(e) => {
-                gpui_kit::component::WindowExt::push_notification(
-                    window,
-                    format!("Microphone recording unavailable: {e}"),
-                    cx,
-                );
+                self.show_toast(format!("Microphone recording unavailable: {e}"), cx);
             }
         }
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        self.toasts.push(ToastItem {
+            id,
+            message: msg.into(),
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3600))
+                .await;
+            this.update(cx, |app, cx| {
+                app.dismiss_toast(id, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.id != id);
+        if self.toasts.len() != before {
+            cx.notify();
+        }
+    }
+
+    fn render_toasts(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.toasts.is_empty() {
+            return div().into_any_element();
+        }
+
+        div()
+            .id("top-toasts-container")
+            .absolute()
+            .top(px(64.))
+            .right(px(16.))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_2()
+            .children(self.toasts.iter().map(|toast| {
+                let tid = toast.id;
+                div()
+                    .id(SharedString::from(format!("toast-{tid}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .max_w(px(360.))
+                    .px_3p5()
+                    .py_2()
+                    .rounded(px(12.))
+                    .backdrop_blur(px(24.))
+                    .backdrop_saturate(1.35)
+                    .bg(cx.theme().popover.opacity(0.86))
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.5))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        Icon::new(LucideIcon::Bell)
+                            .size(px(14.))
+                            .text_color(cx.theme().foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(toast.message.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("toast-close-{tid}")))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismiss_toast(tid, cx);
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(px(13.))
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    )
+            }))
+            .into_any_element()
     }
 
     pub fn set_route(&mut self, next: Route) {
@@ -1469,22 +1578,18 @@ impl YouTubeApp {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Right,
-                                cx.listener(|this, _, window, cx| {
+                                cx.listener(|this, _, _window, cx| {
                                     if matches!(
                                         this.logo_refresh_trigger,
                                         LogoRefreshTrigger::RightClick | LogoRefreshTrigger::Both
                                     ) {
                                         this.refresh_home_feed(cx);
-                                        gpui_kit::component::WindowExt::push_notification(
-                                            window,
-                                            "Refreshing home feed…",
-                                            cx,
-                                        );
+                                        this.show_toast("Refreshing home feed…", cx);
                                         cx.stop_propagation();
                                     }
                                 }),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, _window, cx| {
                                 let now = std::time::Instant::now();
                                 let allow_double = matches!(
                                     this.logo_refresh_trigger,
@@ -1498,11 +1603,7 @@ impl YouTubeApp {
                                 if is_double {
                                     this.last_logo_click = None;
                                     this.refresh_home_feed(cx);
-                                    gpui_kit::component::WindowExt::push_notification(
-                                        window,
-                                        "Refreshing home feed…",
-                                        cx,
-                                    );
+                                    this.show_toast("Refreshing home feed…", cx);
                                 } else {
                                     this.navigate_home(cx);
                                 }
@@ -2816,7 +2917,7 @@ impl YouTubeApp {
         self.play_next_queue
             .retain(|v| v.video_id != video.video_id);
         self.play_next_queue.insert(0, video);
-        gpui_kit::component::WindowExt::push_notification(window, "Added to Play Next", cx);
+        self.show_toast("Added to Play Next", cx);
         cx.notify();
     }
 
@@ -2996,11 +3097,7 @@ impl YouTubeApp {
                                 this.video_context_menu = None;
                                 let url = format!("https://www.youtube.com/watch?v={v_copy}");
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
-                                gpui_kit::component::WindowExt::push_notification(
-                                    window,
-                                    "Video link copied",
-                                    cx,
-                                );
+                                this.show_toast("Video link copied", cx);
                                 cx.notify();
                             }))
                             .child(
@@ -3079,16 +3176,12 @@ impl YouTubeApp {
             let res = cx
                 .background_spawn(async move { yt.add_video_to_playlist_blocking(pid, video_id) })
                 .await;
-            this.update_in(cx, |app, window, cx| {
+            this.update_in(cx, |app, _window, cx| {
                 app.saving_playlist = false;
                 match res {
                     Ok(()) => {
                         app.show_save_playlist_modal = false;
-                        gpui_kit::component::WindowExt::push_notification(
-                            window,
-                            format!("Saved to {ptitle}"),
-                            cx,
-                        );
+                        app.show_toast(format!("Saved to {ptitle}"), cx);
                     }
                     Err(e) => {
                         app.playlists_error = Some(e.to_string());
@@ -3134,11 +3227,7 @@ impl YouTubeApp {
                             );
                         }
                         app.show_save_playlist_modal = false;
-                        gpui_kit::component::WindowExt::push_notification(
-                            window,
-                            format!("Created & saved to {title}"),
-                            cx,
-                        );
+                        app.show_toast(format!("Created & saved to {title}"), cx);
                     }
                     Err(e) => {
                         app.playlists_error = Some(e.to_string());
@@ -3368,8 +3457,9 @@ impl YouTubeApp {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
-        let card_w = 340.0_f32;
-        let card_h = 242.0_f32;
+        let card_w = self.miniplayer_width.clamp(260.0, (vp_w - 32.0).max(260.0));
+        let preview_h = (card_w * (9.0 / 16.0)).round();
+        let card_h = preview_h + 52.0;
 
         let pos = self.miniplayer_pos.unwrap_or_else(|| {
             point(px((vp_w - card_w - 20.0).max(16.0)), px((vp_h - card_h - 20.0).max(64.0)))
@@ -3392,12 +3482,12 @@ impl YouTubeApp {
 
         div()
             .id("miniplayer-card")
+            .relative()
             .absolute()
             .left(px(cur_x.clamp(8.0, (vp_w - card_w - 8.0).max(8.0))))
             .top(px(cur_y.clamp(64.0, (vp_h - card_h - 8.0).max(64.0))))
             .w(px(card_w))
             .max_w(px(card_w))
-            .max_h(px(270.))
             .flex()
             .flex_col()
             .rounded(px(12.))
@@ -3411,18 +3501,28 @@ impl YouTubeApp {
                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
                     let cur = this.miniplayer_pos.unwrap_or(point(px(cur_x), px(cur_y)));
                     this.miniplayer_drag_offset = Some(point(ev.position.x - cur.x, ev.position.y - cur.y));
+                    this.miniplayer_drag_start = Some(ev.position);
+                    this.miniplayer_dragged = false;
                     cx.stop_propagation();
                 }),
             )
-            // Video preview
+            // Video preview (click to pause/play)
             .child(
                 div()
+                    .id("miniplayer-preview-click")
                     .relative()
                     .flex_shrink_0()
                     .w_full()
-                    .h(px(191.))
+                    .h(px(preview_h))
                     .overflow_hidden()
+                    .cursor_pointer()
                     .bg(rgb(0x0f0f0f))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.miniplayer_dragged {
+                            this.player.toggle_play();
+                            cx.notify();
+                        }
+                    }))
                     .when_some(snap.frame.clone(), |this, frame| {
                         this.child(
                             img(frame)
@@ -3576,7 +3676,7 @@ impl YouTubeApp {
                             ),
                     ),
             )
-            // Thin bottom progress bar (caged inside rounded card)
+            // Thin bottom progress bar (caged inside rounded card) + corner resize handle
             .child(
                 div()
                     .w_full()
@@ -3596,6 +3696,26 @@ impl YouTubeApp {
                                     .w(relative(progress))
                                     .bg(rgb(0xff0033)),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("miniplayer-resize-handle")
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .cursor_nwse_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.resizing_miniplayer = true;
+                            this.miniplayer_resize_start_x = ev.position.x.into();
+                            this.miniplayer_resize_start_w = card_w;
+                            this.miniplayer_drag_offset = None;
+                            cx.stop_propagation();
+                        }),
                     ),
             )
             .into_any_element()
@@ -4181,8 +4301,23 @@ impl Render for YouTubeApp {
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
                 if let Some(offset) = this.miniplayer_drag_offset {
+                    if let Some(start) = this.miniplayer_drag_start {
+                        let dx: f32 = (ev.position.x - start.x).into();
+                        let dy: f32 = (ev.position.y - start.y).into();
+                        if dx.abs() > 4.0 || dy.abs() > 4.0 {
+                            this.miniplayer_dragged = true;
+                        }
+                    }
                     this.miniplayer_pos =
                         Some(point(ev.position.x - offset.x, ev.position.y - offset.y));
+                    cx.notify();
+                }
+                if this.resizing_miniplayer {
+                    let vp_w: f32 = window.viewport_size().width.into();
+                    let ev_x: f32 = ev.position.x.into();
+                    let delta = ev_x - this.miniplayer_resize_start_x;
+                    this.miniplayer_width =
+                        (this.miniplayer_resize_start_w + delta).clamp(260.0, (vp_w - 32.0).max(260.0).min(640.0));
                     cx.notify();
                 }
                 if this.resizing_up_next {
@@ -4216,6 +4351,11 @@ impl Render for YouTubeApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.miniplayer_drag_offset = None;
+                    this.miniplayer_drag_start = None;
+                    if this.resizing_miniplayer {
+                        this.resizing_miniplayer = false;
+                        save_f32_setting("miniplayer_width", this.miniplayer_width);
+                    }
                     if this.resizing_up_next {
                         this.resizing_up_next = false;
                         save_f32_setting("up_next_width", this.up_next_width);
@@ -4313,6 +4453,7 @@ impl Render for YouTubeApp {
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),
                 |this| this.child(self.render_miniplayer(window, cx)),
             )
+            .child(self.render_toasts(cx))
     }
 }
 
