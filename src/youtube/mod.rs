@@ -1511,6 +1511,44 @@ impl YouTubeService {
         })
     }
 
+    pub fn fetch_playlist_videos_blocking(&self, playlist_id: String) -> Result<Vec<VideoSummary>> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let view = match yt.get_playlist(&playlist_id).await {
+                Ok(v) => v,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    anon.get_playlist(&playlist_id).await?
+                }
+            };
+            Ok(view
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty() && v.is_playable)
+                .map(|v| {
+                    let thumb = v
+                        .thumbnail
+                        .or_else(|| Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.id)));
+                    VideoSummary {
+                        video_id: v.id,
+                        title: v.title,
+                        author: v.author,
+                        channel_id: v.author_id,
+                        duration: v.duration,
+                        view_count: None,
+                        published_time: None,
+                        thumbnail_url: thumb,
+                        avatar_url: None,
+                        is_live: false,
+                    }
+                })
+                .collect())
+        })
+    }
+
     pub fn add_video_to_playlist_blocking(
         &self,
         playlist_id: String,
@@ -1701,16 +1739,22 @@ mod tests {
     #[ignore]
     fn inspect_watch_streams() {
         let svc = YouTubeService::new(None).unwrap();
-        let vid = "NdvqHc56lE0";
+        let vid = "oFtcsJkzxT8";
         let watch = svc.load_watch_blocking(vid.to_string()).unwrap();
-        for opt in watch.stream_options.iter().filter(|o| o.height <= 720).take(3) {
+        let http = svc.http_client();
+        for opt in watch.stream_options.iter().take(3) {
+            let ua = innertube_rs::constants::clients::VISIONOS_USER_AGENT;
+            let status = svc.runtime().block_on(async {
+                http.get(&opt.url).header("User-Agent", ua).header("Range", "bytes=0-1023").send().await.map(|r| r.status().as_u16())
+            });
+            println!("REQWEST {} (muxed={}): {:?}", opt.label, opt.is_muxed, status);
             let player = crate::player::MpvPlayer::new_with_volume(0.0, true);
             player.load(opt.url.clone(), watch.audio_url.clone(), None);
             for _ in 0..35 {
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 let snap = player.snapshot();
                 if snap.error.is_some() || (!snap.is_loading && snap.duration_secs > 0.0) {
-                    println!("WATCH {} (muxed={}): playing={} dur={} err={:?}", opt.label, opt.is_muxed, snap.is_playing, snap.duration_secs, snap.error);
+                    println!("MPVPLAYER {}: playing={} dur={} err={:?}", opt.label, snap.is_playing, snap.duration_secs, snap.error);
                     break;
                 }
             }

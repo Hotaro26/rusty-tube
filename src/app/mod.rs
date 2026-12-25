@@ -42,6 +42,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
     Home,
+    Playlists,
     Downloads,
     History,
 }
@@ -210,6 +211,11 @@ pub struct YouTubeApp {
     pub user_playlists: Vec<PlaylistSummary>,
     pub playlists_loading: bool,
     pub playlists_error: Option<String>,
+    pub selected_playlist: Option<PlaylistSummary>,
+    pub playlist_videos: Vec<VideoSummary>,
+    pub playlist_videos_loading: bool,
+    pub playlist_videos_error: Option<String>,
+    pub playlists_scroll_handle: ScrollHandle,
     pub saving_playlist: bool,
     pub new_playlist_input: Entity<InputState>,
     pub download_dir: String,
@@ -679,6 +685,11 @@ impl YouTubeApp {
             user_playlists: Vec::new(),
             playlists_loading: false,
             playlists_error: None,
+            selected_playlist: None,
+            playlist_videos: Vec::new(),
+            playlist_videos_loading: false,
+            playlist_videos_error: None,
+            playlists_scroll_handle: ScrollHandle::new(),
             saving_playlist: false,
             new_playlist_input,
             download_dir: load_saved_download_dir(),
@@ -761,8 +772,12 @@ impl YouTubeApp {
                 avatar_url: acc.avatar_url.clone(),
             });
         }
+        if let Some(cached_pls) = load_playlists_cache(app.active_account_id.as_deref()) {
+            app.user_playlists = cached_pls;
+        }
         if has_saved_cookie {
             app.refresh_account(cx);
+            app.refresh_user_playlists(cx);
         }
         let dl_urls: Vec<String> = app
             .downloads
@@ -995,6 +1010,9 @@ impl YouTubeApp {
             return;
         }
         self.login_in_progress = true;
+        self.user_playlists.clear();
+        self.selected_playlist = None;
+        self.playlist_videos.clear();
         self.login_error = None;
         cx.notify();
 
@@ -1049,31 +1067,8 @@ impl YouTubeApp {
                         app.notifications.clear();
                         app.unseen_notifications_count = 0;
                         app.load_notifications(cx);
-                        let mut loaded_from_cache = false;
-        if app.use_home_feed_cache {
-            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
-                if !cached_videos.is_empty() {
-                    app.home_chips = cached_chips;
-                    app.enqueue_video_images(&cached_videos, cx);
-                    app.feed_videos = cached_videos;
-                    app.feed_loading = false;
-                    loaded_from_cache = true;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let due = app.home_feed_refresh_mode == "on_ready"
-                        || now.saturating_sub(updated_at)
-                            >= (app.home_feed_refresh_mins * 60.0) as u64;
-                    if due {
-                        app.refresh_home_feed_background(cx);
-                    }
-                }
-            }
-        }
-        if !loaded_from_cache {
-            app.load_home_feed(None, cx);
-        }
+                        app.refresh_user_playlists(cx);
+                        app.load_home_feed(None, cx);
                     }
                     Err(e) => {
                         app.login_error = Some(e.to_string());
@@ -1105,7 +1100,9 @@ impl YouTubeApp {
         }
         self.notifications.clear();
         self.unseen_notifications_count = 0;
-        self.user_playlists.clear();
+        self.user_playlists = load_playlists_cache(Some(&acc.id)).unwrap_or_default();
+        self.selected_playlist = None;
+        self.playlist_videos.clear();
         self.show_toast(format!("Switched to {}", acc.name), cx);
         cx.notify();
 
@@ -1117,31 +1114,8 @@ impl YouTubeApp {
                 .await;
             this.update(cx, |app, cx| {
                 app.refresh_account(cx);
-                let mut loaded_from_cache = false;
-        if app.use_home_feed_cache {
-            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
-                if !cached_videos.is_empty() {
-                    app.home_chips = cached_chips;
-                    app.enqueue_video_images(&cached_videos, cx);
-                    app.feed_videos = cached_videos;
-                    app.feed_loading = false;
-                    loaded_from_cache = true;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let due = app.home_feed_refresh_mode == "on_ready"
-                        || now.saturating_sub(updated_at)
-                            >= (app.home_feed_refresh_mins * 60.0) as u64;
-                    if due {
-                        app.refresh_home_feed_background(cx);
-                    }
-                }
-            }
-        }
-        if !loaded_from_cache {
-            app.load_home_feed(None, cx);
-        }
+                app.refresh_user_playlists(cx);
+                app.load_home_feed(None, cx);
             })
             .ok();
         })
@@ -1181,6 +1155,9 @@ impl YouTubeApp {
         self.notifications.clear();
         self.unseen_notifications_count = 0;
         self.show_notifications_menu = false;
+        self.user_playlists.clear();
+        self.selected_playlist = None;
+        self.playlist_videos.clear();
         self.login_error = None;
         cx.notify();
 
@@ -1427,6 +1404,14 @@ impl YouTubeApp {
                 }
                 cx.notify();
             }
+            Route::Feed(NavSection::Playlists) => {
+                self.stop_player_if_away();
+                self.route = Route::Feed(NavSection::Playlists);
+                if self.account.is_some() && !self.playlists_loading {
+                    self.refresh_user_playlists(cx);
+                }
+                cx.notify();
+            }
             Route::Feed(NavSection::Downloads) => {
                 self.stop_player_if_away();
                 self.route = Route::Feed(NavSection::Downloads);
@@ -1587,6 +1572,69 @@ impl YouTubeApp {
             self.set_route(Route::Watch(vid));
             cx.notify();
         }
+    }
+
+    pub fn refresh_user_playlists(&mut self, cx: &mut Context<Self>) {
+        if self.account.is_none() || self.playlists_loading {
+            return;
+        }
+        self.playlists_loading = true;
+        self.playlists_error = None;
+        let yt = self.yt.clone();
+        let acc_id = self.active_account_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_user_playlists_blocking() })
+                .await;
+            this.update(cx, |app, cx| {
+                app.playlists_loading = false;
+                match res {
+                    Ok(list) => {
+                        save_playlists_cache(acc_id.as_deref(), &list);
+                        app.user_playlists = list;
+                    }
+                    Err(e) => {
+                        if app.user_playlists.is_empty() {
+                            app.playlists_error = Some(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_playlist_view(&mut self, pl: PlaylistSummary, cx: &mut Context<Self>) {
+        let pid = pl.id.clone();
+        self.selected_playlist = Some(pl);
+        self.playlist_videos.clear();
+        self.playlist_videos_loading = true;
+        self.playlist_videos_error = None;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_playlist_videos_blocking(pid) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.playlist_videos_loading = false;
+                match res {
+                    Ok(videos) => {
+                        app.enqueue_video_images(&videos, cx);
+                        app.playlist_videos = videos;
+                    }
+                    Err(e) => {
+                        app.playlist_videos_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn navigate_home(&mut self, cx: &mut Context<Self>) {
@@ -2596,6 +2644,7 @@ impl YouTubeApp {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let is_home = matches!(self.route, Route::Feed(NavSection::Home));
+        let is_playlists = matches!(self.route, Route::Feed(NavSection::Playlists));
         let is_downloads = matches!(self.route, Route::Feed(NavSection::Downloads));
         let is_history = matches!(self.route, Route::Feed(NavSection::History));
         let is_settings = matches!(self.route, Route::Settings);
@@ -2637,6 +2686,22 @@ impl YouTubeApp {
                     None,
                     cx.listener(|this, _, _, cx| {
                         this.navigate_home(cx);
+                    }),
+                    cx,
+                ))
+                .child(self.render_mini_nav_item(
+                    "mini-playlists",
+                    "Playlists",
+                    LucideIcon::Bookmark,
+                    is_playlists,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.stop_player_if_away();
+                        this.set_route(Route::Feed(NavSection::Playlists));
+                        if this.account.is_some() {
+                            this.refresh_user_playlists(cx);
+                        }
+                        cx.notify();
                     }),
                     cx,
                 ))
@@ -2698,6 +2763,22 @@ impl YouTubeApp {
                 None,
                 cx.listener(|this, _, _, cx| {
                     this.navigate_home(cx);
+                }),
+                cx,
+            ))
+            .child(self.render_nav_item(
+                "nav-playlists",
+                "Playlists",
+                LucideIcon::Bookmark,
+                is_playlists,
+                None,
+                cx.listener(|this, _, _, cx| {
+                    this.stop_player_if_away();
+                    this.set_route(Route::Feed(NavSection::Playlists));
+                    if this.account.is_some() {
+                        this.refresh_user_playlists(cx);
+                    }
+                    cx.notify();
                 }),
                 cx,
             ))
@@ -2904,6 +2985,9 @@ impl YouTubeApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if section == NavSection::Playlists {
+            return self.render_playlists_page(window, cx);
+        }
         if section == NavSection::History {
             return self.render_history_page(window, cx);
         }
@@ -3109,6 +3193,278 @@ impl YouTubeApp {
             .child(feed_inner)
             .when(self.show_scrollbars, |d| {
                 d.child(Scrollbar::vertical(&self.feed_scroll_handle))
+            })
+            .into_any_element()
+    }
+
+    fn render_playlists_page(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (_cols, card_w) = self.grid_layout(window);
+        let is_signed_in = self.account.is_some();
+
+        let inner = div()
+            .id("playlists-scroll")
+            .track_scroll(&self.playlists_scroll_handle)
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .p_5()
+            .gap_4()
+            .when(!is_signed_in, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .py_16()
+                        .child(
+                            Icon::new(LucideIcon::Bookmark)
+                                .size(px(36.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child("Sign in to view your playlists"),
+                        )
+                        .child(
+                            Button::new("playlists-signin")
+                                .primary()
+                                .small()
+                                .label("Sign in with YouTube")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_webview_login(cx);
+                                })),
+                        ),
+                )
+            })
+            .when(is_signed_in && self.selected_playlist.is_none(), |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_bold()
+                                .text_color(cx.theme().foreground)
+                                .child("Playlists"),
+                        )
+                        .child(
+                            Button::new("refresh-playlists")
+                                .outline()
+                                .xsmall()
+                                .loading(self.playlists_loading)
+                                .label("Refresh")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_user_playlists(cx);
+                                })),
+                        ),
+                )
+                .when(self.playlists_loading && self.user_playlists.is_empty(), |p| {
+                    p.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .py_8()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(gpui_kit::component::spinner::Spinner::new())
+                            .child("Loading playlists…"),
+                    )
+                })
+                .when_some(self.playlists_error.clone(), |p, err| {
+                    p.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(err),
+                    )
+                })
+                .when(!self.user_playlists.is_empty(), |p| {
+                    p.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(self.user_playlists.iter().enumerate().map(|(i, pl)| {
+                                let pl_open = pl.clone();
+                                let count_txt = pl
+                                    .video_count
+                                    .map(|c| format!("{c} videos"))
+                                    .unwrap_or_else(|| "Playlist".to_string());
+                                div()
+                                    .id(SharedString::from(format!("pl-card-{i}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .w(px(280.))
+                                    .p_3p5()
+                                    .rounded(px(12.))
+                                    .bg(cx.theme().secondary.opacity(0.45))
+                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_playlist_view(pl_open.clone(), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(40.))
+                                            .h(px(40.))
+                                            .rounded(px(10.))
+                                            .bg(cx.theme().secondary)
+                                            .child(
+                                                Icon::new(LucideIcon::Bookmark)
+                                                    .size(px(18.))
+                                                    .text_color(cx.theme().foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(pl.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(count_txt),
+                                            ),
+                                    )
+                            })),
+                    )
+                })
+            })
+            .when_some(self.selected_playlist.clone(), |page, pl| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            Button::new("playlists-back")
+                                .outline()
+                                .xsmall()
+                                .icon(LucideIcon::ChevronLeft)
+                                .label("All Playlists")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selected_playlist = None;
+                                    this.playlist_videos.clear();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_bold()
+                                .text_color(cx.theme().foreground)
+                                .child(pl.title),
+                        ),
+                )
+                .when(self.playlist_videos_loading, |p| {
+                    p.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .py_8()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(gpui_kit::component::spinner::Spinner::new())
+                            .child("Loading playlist videos…"),
+                    )
+                })
+                .when_some(self.playlist_videos_error.clone(), |p, err| {
+                    p.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(err),
+                    )
+                })
+                .when(!self.playlist_videos_loading && self.playlist_videos_error.is_none(), |p| {
+                    p.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_4()
+                            .children(self.playlist_videos.iter().map(|video| {
+                                let thumb = video
+                                    .thumbnail_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u));
+                                let avatar = video
+                                    .avatar_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u))
+                                    .or_else(|| {
+                                        video
+                                            .channel_id
+                                            .as_ref()
+                                            .and_then(|id| self.channel_avatars.get(id))
+                                    });
+                                let v = video.clone();
+                                let v_rc = video.clone();
+                                render_grid_video_card(
+                                    video,
+                                    card_w,
+                                    thumb,
+                                    avatar,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_video(v.clone(), window, cx);
+                                    }),
+                                    Some(Box::new(cx.listener(
+                                        move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                            this.open_video_context_menu(
+                                                v_rc.clone(),
+                                                ev.position,
+                                                cx,
+                                            );
+                                        },
+                                    ))),
+                                    cx,
+                                )
+                            })),
+                    )
+                })
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .child(inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.playlists_scroll_handle))
             })
             .into_any_element()
     }
@@ -6605,6 +6961,52 @@ fn save_home_feed_cache(
     if let Ok(text) = serde_json::to_string(&json) {
         let _ = std::fs::write(path, text);
     }
+}
+
+fn playlists_cache_path(account_id: Option<&str>) -> Option<std::path::PathBuf> {
+    let key = account_id.unwrap_or("default");
+    let safe: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    settings_file_path().map(|p| p.with_file_name(format!("playlists_cache_{safe}.json")))
+}
+
+fn save_playlists_cache(account_id: Option<&str>, playlists: &[PlaylistSummary]) {
+    let Some(path) = playlists_cache_path(account_id) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::json!(playlists.iter().map(|p| serde_json::json!({
+        "id": p.id,
+        "title": p.title,
+        "video_count": p.video_count,
+    })).collect::<Vec<_>>());
+    if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_playlists_cache(account_id: Option<&str>) -> Option<Vec<PlaylistSummary>> {
+    let path = playlists_cache_path(account_id)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).ok()?;
+    Some(
+        arr.into_iter()
+            .filter_map(|p| {
+                Some(PlaylistSummary {
+                    id: p.get("id")?.as_str()?.to_string(),
+                    title: p.get("title")?.as_str()?.to_string(),
+                    video_count: p
+                        .get("video_count")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn load_home_feed_cache() -> Option<(u64, Vec<crate::youtube::CategoryChip>, Vec<VideoSummary>)> {

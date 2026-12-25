@@ -18,10 +18,13 @@ const MPV_RENDER_PARAM_SW_SIZE: mpv_render_param_type = 17;
 const MPV_RENDER_PARAM_SW_FORMAT: mpv_render_param_type = 18;
 const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
 const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_void};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -79,11 +82,148 @@ enum PlayerCommand {
     Shutdown,
 }
 
+struct StreamProxy {
+    port: u16,
+    urls: Arc<RwLock<HashMap<u64, String>>>,
+    next_id: AtomicU64,
+}
+
+impl StreamProxy {
+    fn start() -> Option<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let urls: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
+        let urls_bg = urls.clone();
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .ok()?,
+        );
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .build()
+            .ok()?;
+
+        thread::Builder::new()
+            .name("mpv-stream-proxy".to_string())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(stream) = conn else {
+                        continue;
+                    };
+                    let urls_c = urls_bg.clone();
+                    let rt_c = rt.clone();
+                    let http_c = http.clone();
+                    thread::spawn(move || {
+                        handle_proxy_conn(stream, &urls_c, &rt_c, &http_c);
+                    });
+                }
+            })
+            .ok()?;
+
+        Some(Self {
+            port,
+            urls,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    fn register(&self, url: String) -> String {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return url;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.urls.write() {
+            if map.len() > 32 {
+                let cutoff = id.saturating_sub(24);
+                map.retain(|k, _| *k >= cutoff);
+            }
+            map.insert(id, url);
+        }
+        format!("http://127.0.0.1:{}/{}", self.port, id)
+    }
+}
+
+fn handle_proxy_conn(
+    mut stream: TcpStream,
+    urls: &RwLock<HashMap<u64, String>>,
+    rt: &tokio::runtime::Runtime,
+    http: &reqwest::Client,
+) {
+    let _ = stream.set_nodelay(true);
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).is_err() {
+        return;
+    }
+    let id: Option<u64> = req_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|p| p.trim_start_matches('/').parse().ok());
+    let mut range_hdr: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range_hdr = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    let Some(real_url) = id.and_then(|i| urls.read().ok().and_then(|m| m.get(&i).cloned())) else {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        return;
+    };
+
+    let ua = user_agent_for_stream_url(&real_url);
+    rt.block_on(async {
+        let mut req = http.get(&real_url).header("User-Agent", ua);
+        if let Some(r) = &range_hdr {
+            req = req.header("Range", r);
+        }
+        let Ok(mut resp) = req.send().await else {
+            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+            return;
+        };
+
+        let status = resp.status();
+        let reason = status.canonical_reason().unwrap_or("OK");
+        let mut hdrs = format!("HTTP/1.1 {} {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n", status.as_u16(), reason);
+        for name in ["content-type", "content-length", "content-range"] {
+            if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
+                hdrs.push_str(&format!("{name}: {val}\r\n"));
+            }
+        }
+        hdrs.push_str("\r\n");
+        if stream.write_all(hdrs.as_bytes()).is_err() {
+            return;
+        }
+
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+}
+
 pub struct MpvPlayer {
     tx: mpsc::Sender<PlayerCommand>,
     snapshot: Arc<Mutex<PlayerSnapshot>>,
     playback_epoch: Arc<AtomicU64>,
     pending_pause: Arc<AtomicI8>,
+    proxy: Option<StreamProxy>,
     _worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -119,11 +259,14 @@ impl MpvPlayer {
             })
             .ok();
 
+        let proxy = StreamProxy::start();
+
         Self {
             tx,
             snapshot,
             playback_epoch,
             pending_pause,
+            proxy,
             _worker: worker,
         }
     }
@@ -145,10 +288,21 @@ impl MpvPlayer {
             guard.error = None;
             guard.position_secs = seek_secs.unwrap_or(0.0);
         }
+        let proxied_video = self
+            .proxy
+            .as_ref()
+            .map(|p| p.register(video_url.clone()))
+            .unwrap_or(video_url);
+        let proxied_audio = audio_url.map(|u| {
+            self.proxy
+                .as_ref()
+                .map(|p| p.register(u.clone()))
+                .unwrap_or(u)
+        });
         let _ = self.tx.send(PlayerCommand::Load {
             epoch,
-            video_url,
-            audio_url,
+            video_url: proxied_video,
+            audio_url: proxied_audio,
             seek_secs,
         });
     }
@@ -206,7 +360,12 @@ impl MpvPlayer {
     }
 
     pub fn set_audio_url(&self, url: String) {
-        let _ = self.tx.send(PlayerCommand::SetAudioUrl(url));
+        let proxied = self
+            .proxy
+            .as_ref()
+            .map(|p| p.register(url.clone()))
+            .unwrap_or(url);
+        let _ = self.tx.send(PlayerCommand::SetAudioUrl(proxied));
     }
 
     pub fn stop(&self) {
