@@ -3047,11 +3047,22 @@ impl YouTubeApp {
         };
 
         if show_mini {
-            let attached = self.collapsed_sidebar_style == "attached";
+            let attach_t = gpui_kit::base::spring(
+                "youtube-sidebar-attached-t",
+                if self.collapsed_sidebar_style == "attached" {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                },
+                cx.theme().motion_tokens().spring_control,
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
             return div()
                 .flex()
                 .flex_col()
-                .map(|d| if attached { d.items_start() } else { d.items_center() })
+                .items_start()
                 .w(px(anim_w))
                 .h_full()
                 .overflow_hidden()
@@ -3063,6 +3074,7 @@ impl YouTubeApp {
                     "Home",
                     LucideIcon::House,
                     is_home,
+                    attach_t,
                     None,
                     cx.listener(|this, _, _, cx| {
                         this.navigate_home(cx);
@@ -3074,6 +3086,7 @@ impl YouTubeApp {
                     "Playlists",
                     LucideIcon::Bookmark,
                     is_playlists,
+                    attach_t,
                     None,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
@@ -3090,6 +3103,7 @@ impl YouTubeApp {
                     "Downloads",
                     LucideIcon::Download,
                     is_downloads,
+                    attach_t,
                     dl_badge,
                     cx.listener(|this, _, _, cx| {
                         this.navigate_downloads(cx);
@@ -3101,6 +3115,7 @@ impl YouTubeApp {
                     "History",
                     LucideIcon::Clock,
                     is_history,
+                    attach_t,
                     None,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
@@ -3114,6 +3129,7 @@ impl YouTubeApp {
                     "Settings",
                     LucideIcon::Settings,
                     is_settings,
+                    attach_t,
                     None,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
@@ -3289,6 +3305,7 @@ impl YouTubeApp {
         label: &'static str,
         icon: LucideIcon,
         active: bool,
+        attach_t: f32,
         badge: Option<usize>,
         on_click: F,
         cx: &gpui_kit::App,
@@ -3298,7 +3315,11 @@ impl YouTubeApp {
     {
         use gpui_kit::component::tooltip::Tooltip;
 
-        let attached = self.collapsed_sidebar_style == "attached";
+        let ml_val = 8.0 * (1.0 - attach_t);
+        let w_val = 36.0 + 8.0 * attach_t;
+        let h_val = 36.0 + 2.0 * attach_t;
+        let left_r = 8.0 * (1.0 - attach_t);
+        let right_r = 8.0 + 2.0 * attach_t;
 
         div()
             .id(id)
@@ -3306,29 +3327,25 @@ impl YouTubeApp {
             .flex()
             .items_center()
             .justify_center()
-            .map(|d| {
-                if attached {
-                    d.w(px(44.))
-                        .h(px(38.))
-                        .rounded_l_none()
-                        .rounded_tr(px(10.))
-                        .rounded_br(px(10.))
-                } else {
-                    d.w(px(36.)).h(px(36.)).rounded(cx.theme().radius)
-                }
-            })
+            .ml(px(ml_val))
+            .w(px(w_val))
+            .h(px(h_val))
+            .rounded_tl(px(left_r))
+            .rounded_bl(px(left_r))
+            .rounded_tr(px(right_r))
+            .rounded_br(px(right_r))
             .cursor_pointer()
             .when(active, |s| {
-                s.bg(cx.theme().primary.opacity(0.16)).when(attached, |s| {
+                s.bg(cx.theme().primary.opacity(0.16)).when(attach_t > 0.02, |s| {
                     s.child(
                         div()
                             .absolute()
                             .left_0()
                             .top(px(8.))
                             .bottom(px(8.))
-                            .w(px(3.))
+                            .w(px(3.0 * attach_t))
                             .rounded_r_full()
-                            .bg(cx.theme().primary),
+                            .bg(cx.theme().primary.opacity(attach_t)),
                     )
                 })
             })
