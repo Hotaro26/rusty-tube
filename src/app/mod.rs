@@ -3565,18 +3565,16 @@ impl YouTubeApp {
             .id("miniplayer-card")
             .relative()
             .absolute()
-            .left(px(cur_x.clamp(8.0, (vp_w - card_w - 8.0).max(8.0))))
-            .top(px(cur_y.clamp(64.0, (vp_h - card_h - 8.0).max(64.0))))
+            .left(px(cur_x.clamp(12.0, (vp_w - card_w - 12.0).max(12.0))))
+            .top(px(cur_y.clamp(68.0, (vp_h - card_h - 12.0).max(68.0))))
             .w(px(card_w))
             .max_w(px(card_w))
             .flex()
             .flex_col()
-            .rounded(px(12.))
+            .rounded(px(14.))
             .overflow_hidden()
             .bg(cx.theme().popover)
             .shadow_xl()
-            .border_1()
-            .border_color(cx.theme().border)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
@@ -3595,6 +3593,7 @@ impl YouTubeApp {
                     .flex_shrink_0()
                     .w_full()
                     .h(px(preview_h))
+                    .rounded_t(px(14.))
                     .overflow_hidden()
                     .cursor_pointer()
                     .bg(rgb(0x0f0f0f))
@@ -3608,7 +3607,7 @@ impl YouTubeApp {
                         this.child(
                             img(frame)
                                 .size_full()
-                                .rounded_t(px(11.))
+                                .rounded_t(px(14.))
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
@@ -4350,6 +4349,171 @@ impl YouTubeApp {
                                 .description("Layout for separating active downloads from downloaded videos (drag the separator to resize)."),
                             ),
                     ),
+                SettingPage::new("About")
+                    .icon(LucideIcon::Info)
+                    .resettable(false)
+                    .description("About RustyTube, contributors, and open-source acknowledgments.")
+                    .group(
+                        SettingGroup::new()
+                            .item(SettingItem::render(|_, _, cx| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_4()
+                                    .py_1()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(64.))
+                                            .h(px(64.))
+                                            .rounded(px(16.))
+                                            .bg(cx.theme().secondary.opacity(0.65))
+                                            .child(
+                                                gpui_kit::svg()
+                                                    .path("rustytube-logo.svg")
+                                                    .size(px(44.)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_lg()
+                                                            .font_bold()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child("RustyTube"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(cx.theme().secondary)
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("v0.1.0"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Native GPU-accelerated YouTube desktop client built in Rust."),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Team")
+                            .item(SettingItem::render(|_, _, cx| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .w(px(36.))
+                                                    .h(px(36.))
+                                                    .rounded_full()
+                                                    .bg(rgb(0xff0033))
+                                                    .text_sm()
+                                                    .font_bold()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child("H"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child("Hotaro (Hotaro26)"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Lead Developer & Maintainer"),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("github.com/Hotaro26/rusty-tube"),
+                                    )
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Acknowledgments")
+                            .item(SettingItem::render(|_, _, cx| {
+                                let acks = [
+                                    ("gpui-kit & GPUI", "Native GPU UI framework & component library"),
+                                    ("Sonora (sonorahq/gpui)", "Backdrop blur shader, swipe cue & motion design"),
+                                    ("innertube-rs", "YouTube InnerTube API & stream extraction"),
+                                    ("libmpv & FFmpeg", "Hardware video/audio decoding & stream muxing"),
+                                    ("whisper-rs & whisper.cpp", "Offline on-device voice search transcription"),
+                                ];
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .w_full()
+                                    .children(acks.into_iter().map(|(name, desc)| {
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(desc),
+                                            )
+                                    }))
+                            })),
+                    ),
             ])
             .into_any_element()
     }
@@ -4456,8 +4620,34 @@ impl Render for YouTubeApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.miniplayer_drag_offset = None;
+                cx.listener(|this, _, window, cx| {
+                    if this.miniplayer_drag_offset.take().is_some() && this.miniplayer_dragged {
+                        if let Some(pos) = this.miniplayer_pos {
+                            let vp = window.viewport_size();
+                            let vp_w: f32 = vp.width.into();
+                            let vp_h: f32 = vp.height.into();
+                            let card_w = this.miniplayer_width.clamp(260.0, (vp_w - 32.0).max(260.0));
+                            let card_h = (card_w * (9.0 / 16.0)).round() + 52.0;
+
+                            let cur_x: f32 = pos.x.into();
+                            let cur_y: f32 = pos.y.into();
+                            let left_x = 16.0_f32;
+                            let right_x = (vp_w - card_w - 16.0).max(16.0);
+                            let top_y = 68.0_f32;
+                            let bottom_y = (vp_h - card_h - 16.0).max(68.0);
+
+                            // Snap horizontally to nearest edge so it never stays in the center
+                            let center_x = cur_x + card_w * 0.5;
+                            let snap_x = if center_x < vp_w * 0.5 {
+                                left_x
+                            } else {
+                                right_x
+                            };
+                            let snap_y = cur_y.clamp(top_y, bottom_y);
+                            this.miniplayer_pos = Some(point(px(snap_x), px(snap_y)));
+                            cx.notify();
+                        }
+                    }
                     this.miniplayer_drag_start = None;
                     if this.resizing_miniplayer {
                         this.resizing_miniplayer = false;
