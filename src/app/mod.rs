@@ -68,6 +68,12 @@ pub enum PlayerUiBg {
     None,
 }
 
+#[derive(Debug, Clone)]
+pub struct VideoContextMenu {
+    pub video: VideoSummary,
+    pub position: Point<Pixels>,
+}
+
 pub struct YouTubeApp {
     pub yt: Arc<YouTubeService>,
     pub player: Arc<MpvPlayer>,
@@ -122,8 +128,11 @@ pub struct YouTubeApp {
     pub show_create_button: bool,
     pub show_notifications_button: bool,
     pub show_scrollbars: bool,
+    pub menu_glass_effect: bool,
     pub player_ui_bg: PlayerUiBg,
     pub ui_scale: f32,
+    pub video_context_menu: Option<VideoContextMenu>,
+    pub play_next_queue: Vec<VideoSummary>,
     pub show_save_playlist_modal: bool,
     pub save_playlist_video_id: Option<String>,
     pub user_playlists: Vec<PlaylistSummary>,
@@ -360,8 +369,11 @@ impl YouTubeApp {
             show_create_button: false,
             show_notifications_button: true,
             show_scrollbars: load_saved_bool("show_scrollbars", true),
+            menu_glass_effect: load_saved_bool("menu_glass_effect", true),
             player_ui_bg: PlayerUiBg::Solid,
             ui_scale: 1.0,
+            video_context_menu: None,
+            play_next_queue: Vec::new(),
             show_save_playlist_modal: false,
             save_playlist_video_id: None,
             user_playlists: Vec::new(),
@@ -980,6 +992,7 @@ impl YouTubeApp {
         cx: &mut Context<Self>,
     ) {
         let video_id = summary.video_id.clone();
+        self.play_next_queue.retain(|v| v.video_id != video_id);
         self.miniplayer_active = false;
         self.miniplayer_drag_offset = None;
         self.miniplayer_video = Some(summary.clone());
@@ -1133,6 +1146,15 @@ impl YouTubeApp {
         if self.show_download_wip_modal {
             if key == "escape" {
                 self.show_download_wip_modal = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.video_context_menu.is_some() {
+            if key == "escape" {
+                self.video_context_menu = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
@@ -1965,6 +1987,7 @@ impl YouTubeApp {
                                         .and_then(|id| self.channel_avatars.get(id))
                                 });
                             let v = video.clone();
+                            let v_rc = video.clone();
                             render_grid_video_card(
                                 video,
                                 card_w,
@@ -1973,6 +1996,15 @@ impl YouTubeApp {
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_video(v.clone(), window, cx);
                                 }),
+                                Some(Box::new(cx.listener(
+                                    move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                        this.open_video_context_menu(
+                                            v_rc.clone(),
+                                            ev.position,
+                                            cx,
+                                        );
+                                    },
+                                ))),
                                 cx,
                             )
                         }))
@@ -2057,6 +2089,7 @@ impl YouTubeApp {
                                         .and_then(|id| self.channel_avatars.get(id))
                                 });
                             let v = video.clone();
+                            let v_rc = video.clone();
                             render_grid_video_card(
                                 video,
                                 card_w,
@@ -2065,6 +2098,15 @@ impl YouTubeApp {
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_video(v.clone(), window, cx);
                                 }),
+                                Some(Box::new(cx.listener(
+                                    move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                        this.open_video_context_menu(
+                                            v_rc.clone(),
+                                            ev.position,
+                                            cx,
+                                        );
+                                    },
+                                ))),
                                 cx,
                             )
                         })),
@@ -2124,6 +2166,7 @@ impl YouTubeApp {
                                 .as_ref()
                                 .and_then(|u| self.thumbnails.get(u));
                             let v = video.clone();
+                            let v_rc = video.clone();
                             render_compact_video_row(
                                 "search-row",
                                 video,
@@ -2132,6 +2175,15 @@ impl YouTubeApp {
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_video(v.clone(), window, cx);
                                 }),
+                                Some(Box::new(cx.listener(
+                                    move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                        this.open_video_context_menu(
+                                            v_rc.clone(),
+                                            ev.position,
+                                            cx,
+                                        );
+                                    },
+                                ))),
                                 cx,
                             )
                         })),
@@ -2491,6 +2543,7 @@ impl YouTubeApp {
                                             this.focus_handle.focus(window, cx);
                                             this.open_video(v.clone(), window, cx);
                                         }),
+                                        None,
                                         cx,
                                     )
                                 })),
@@ -2510,6 +2563,229 @@ impl YouTubeApp {
                         },
                     ),
             ),
+            )
+            .into_any_element()
+    }
+
+    pub fn open_video_context_menu(
+        &mut self,
+        video: VideoSummary,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.video_context_menu = Some(VideoContextMenu { video, position });
+        cx.notify();
+    }
+
+    pub fn add_to_play_next(
+        &mut self,
+        video: VideoSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.play_next_queue
+            .retain(|v| v.video_id != video.video_id);
+        self.play_next_queue.insert(0, video);
+        gpui_kit::component::WindowExt::push_notification(window, "Added to Play Next", cx);
+        cx.notify();
+    }
+
+    fn render_video_context_menu(
+        &self,
+        menu: &VideoContextMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let menu_w = 210.0_f32;
+        let menu_h = 176.0_f32;
+        let left = raw_x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top = raw_y.clamp(8.0, (vp_h - menu_h - 8.0).max(8.0));
+
+        let v_play_next = menu.video.clone();
+        let v_save = menu.video.clone();
+        let v_copy = menu.video.video_id.clone();
+        let glass = self.menu_glass_effect;
+        let card_bg = if glass {
+            cx.theme().popover.opacity(0.68)
+        } else {
+            cx.theme().popover
+        };
+        let hover_bg = if glass {
+            cx.theme().secondary.opacity(0.65)
+        } else {
+            cx.theme().secondary
+        };
+
+        div()
+            .id("video-context-backdrop")
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    this.video_context_menu = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.video_context_menu = None;
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("video-context-menu")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(menu_w))
+                    .p_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .rounded(px(14.))
+                    .when(glass, |d| d.backdrop_blur(px(26.)).backdrop_saturate(1.4))
+                    .bg(card_bg)
+                    .shadow_xl()
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(if glass { 0.35 } else { 0.8 }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("ctx-play-next")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.video_context_menu = None;
+                                this.add_to_play_next(v_play_next.clone(), window, cx);
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::SkipForward)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Play next"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-save-playlist")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.video_context_menu = None;
+                                this.open_save_playlist_modal(
+                                    v_save.video_id.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::Bookmark)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Save to playlist"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-download")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.video_context_menu = None;
+                                this.show_download_wip_modal = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::Download)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Download"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-copy-link")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.video_context_menu = None;
+                                let url = format!("https://www.youtube.com/watch?v={v_copy}");
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
+                                gpui_kit::component::WindowExt::push_notification(
+                                    window,
+                                    "Video link copied",
+                                    cx,
+                                );
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::Share2)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Copy link"),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -3227,6 +3503,8 @@ impl YouTubeApp {
         let notif_write = app_entity.clone();
         let scroll_read = app_entity.clone();
         let scroll_write = app_entity.clone();
+        let menu_glass_read = app_entity.clone();
+        let menu_glass_write = app_entity.clone();
 
         Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
@@ -3569,6 +3847,23 @@ impl YouTubeApp {
                                     .default_value(true),
                                 )
                                 .description("Show gpui-kit scrollbars along scrollable pages."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Glass Context Menu",
+                                    SettingField::switch(
+                                        move |cx| menu_glass_read.read(cx).menu_glass_effect,
+                                        move |val, cx| {
+                                            save_bool_setting("menu_glass_effect", val);
+                                            menu_glass_write.update(cx, |this, cx| {
+                                                this.menu_glass_effect = val;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Use frosted backdrop blur and theme glass on right-click menus."),
                             ),
                     ),
             ])
@@ -3719,6 +4014,9 @@ impl Render for YouTubeApp {
             })
             .when(self.show_download_wip_modal, |this| {
                 this.child(self.render_download_wip_modal(cx))
+            })
+            .when_some(self.video_context_menu.clone(), |this, menu| {
+                this.child(self.render_video_context_menu(&menu, window, cx))
             })
             .when(
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),

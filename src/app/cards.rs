@@ -10,12 +10,16 @@ use gpui_kit::{
 };
 use std::sync::Arc;
 
+pub type RightClickHandler =
+    Box<dyn Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut gpui_kit::App) + 'static>;
+
 pub fn render_grid_video_card<F>(
     video: &VideoSummary,
     card_width: f32,
     thumbnail: Option<&Arc<RenderImage>>,
     avatar: Option<&Arc<RenderImage>>,
     on_open: F,
+    on_right_click: Option<RightClickHandler>,
     cx: &gpui_kit::App,
 ) -> AnyElement
 where
@@ -45,6 +49,12 @@ where
         .p_1()
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
         .on_click(on_open)
+        .when_some(on_right_click, |d, cb| {
+            d.on_mouse_down(gpui_kit::MouseButton::Right, move |ev, w, cx| {
+                cb(ev, w, cx);
+                cx.stop_propagation();
+            })
+        })
         .child(
             div()
                 .relative()
@@ -225,6 +235,7 @@ pub fn render_compact_video_row<F>(
     thumbnail: Option<&Arc<RenderImage>>,
     large: bool,
     on_open: F,
+    on_right_click: Option<RightClickHandler>,
     cx: &gpui_kit::App,
 ) -> AnyElement
 where
@@ -247,6 +258,12 @@ where
         .cursor_pointer()
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
         .on_click(on_open)
+        .when_some(on_right_click, |d, cb| {
+            d.on_mouse_down(gpui_kit::MouseButton::Right, move |ev, w, cx| {
+                cb(ev, w, cx);
+                cx.stop_propagation();
+            })
+        })
         .child(
             div()
                 .relative()

@@ -280,7 +280,11 @@ impl YouTubeApp {
         let is_muted = snapshot.muted;
         let speed_label = format!("{}x", snapshot.speed);
         let quality_label = self.selected_quality.clone();
-        let next_video = watch.related_videos.first().cloned();
+        let next_video = self
+            .play_next_queue
+            .first()
+            .cloned()
+            .or_else(|| watch.related_videos.first().cloned());
         let progress = if dur_secs > 0.0 {
             (snapshot.position_secs / dur_secs).clamp(0.0, 1.0) as f32
         } else {
@@ -340,8 +344,7 @@ impl YouTubeApp {
                             img(frame)
                                 .size_full()
                                 .when(!is_fullscreen, |i| i.rounded(px(12.)))
-                                .when(is_fullscreen, |i| i.object_fit(ObjectFit::Contain))
-                                .when(!is_fullscreen, |i| i.object_fit(ObjectFit::Cover)),
+                                .object_fit(ObjectFit::Cover),
                         )
                     })
                     .when(snapshot.frame.is_none(), |this| {
@@ -1591,6 +1594,7 @@ impl YouTubeApp {
                     .as_ref()
                     .and_then(|u| self.thumbnails.get(u));
                 let v = video.clone();
+                let v_rc = video.clone();
                 render_compact_video_row(
                     "up-next",
                     video,
@@ -1599,6 +1603,11 @@ impl YouTubeApp {
                     cx.listener(move |this, _, window, cx| {
                         this.open_video(v.clone(), window, cx);
                     }),
+                    Some(Box::new(cx.listener(
+                        move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.open_video_context_menu(v_rc.clone(), ev.position, cx);
+                        },
+                    ))),
                     cx,
                 )
             }))
