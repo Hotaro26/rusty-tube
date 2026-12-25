@@ -273,7 +273,7 @@ fn run_mpv_worker(
         set_opt(
             mpv,
             "user-agent",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            innertube_rs::constants::clients::VISIONOS_USER_AGENT,
         );
 
         if mpv_initialize(mpv) < 0 {
@@ -336,7 +336,9 @@ fn run_mpv_worker(
                         file_loaded = false;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
-                        set_prop_str(mpv, "user-agent", user_agent_for_stream_url(&video_url));
+                        let ua = user_agent_for_stream_url(&video_url);
+                        set_opt(mpv, "user-agent", ua);
+                        set_prop_str(mpv, "user-agent", ua);
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
                         set_prop_flag(mpv, "pause", false);
                     }

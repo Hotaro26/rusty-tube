@@ -1669,24 +1669,21 @@ mod tests {
     #[ignore]
     fn inspect_watch_streams() {
         let svc = YouTubeService::new(None).unwrap();
-        let vid = "230HkWgr4xc";
+        let vid = "3FQRDW3IaZ4";
         let watch = svc.load_watch_blocking(vid.to_string()).unwrap();
         println!("{vid} OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
-        let http = svc.http_client();
-        svc.runtime().block_on(async {
-            for opt in watch.stream_options.iter().take(4) {
-                let ua = if opt.url.contains("c=VISIONOS") {
-                    innertube_rs::constants::clients::VISIONOS_USER_AGENT
-                } else if opt.url.contains("c=ANDROID_VR") {
-                    innertube_rs::constants::clients::ANDROID_VR_USER_AGENT
-                } else if opt.url.contains("c=IOS") {
-                    innertube_rs::constants::clients::IOS_USER_AGENT
-                } else {
-                    "Mozilla/5.0"
-                };
-                let status = http.get(&opt.url).header("User-Agent", ua).header("Range", "bytes=0-1023").send().await.map(|r| r.status().as_u16());
-                println!("  {} (c={:?}): HTTP {:?}", opt.label, opt.url.split("&c=").nth(1).and_then(|s| s.split('&').next()), status);
+        if let Some(opt) = watch.stream_options.first() {
+            let player = crate::player::MpvPlayer::new_with_volume(0.0, true);
+            player.load(opt.url.clone(), watch.audio_url.clone(), None);
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let snap = player.snapshot();
+                if snap.error.is_some() || (!snap.is_loading && snap.duration_secs > 0.0) {
+                    println!("LIBMPV RESULT: playing={} dur={} err={:?}", snap.is_playing, snap.duration_secs, snap.error);
+                    assert!(snap.error.is_none(), "libmpv failed: {:?}", snap.error);
+                    break;
+                }
             }
-        });
+        }
     }
 }
