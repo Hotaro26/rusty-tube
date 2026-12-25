@@ -144,6 +144,7 @@ pub struct YouTubeApp {
     pub watch_data: Option<WatchData>,
     pub watch_loading: bool,
     pub watch_error: Option<String>,
+    pub watch_thumbnail_url: Option<String>,
     pub description_expanded: bool,
     pub theater_mode: bool,
     pub captions_enabled: bool,
@@ -152,6 +153,9 @@ pub struct YouTubeApp {
     pub show_player_settings: bool,
     pub player_settings_tab: PlayerSettingsTab,
     pub selected_quality: String,
+    pub default_quality_pref: String,
+    pub manual_quality_override: bool,
+    buffering_since: Option<std::time::Instant>,
     pub selected_audio_label: String,
     pub selected_caption_lang: Option<String>,
     pub show_create_button: bool,
@@ -332,6 +336,25 @@ impl YouTubeApp {
                             });
                         }
 
+                        // Auto quality adaptive step-down if buffering/stalling persists
+                        if app.default_quality_pref == "auto"
+                            && !app.manual_quality_override
+                            && matches!(app.route, Route::Watch(_))
+                            && !app.watch_loading
+                        {
+                            if snap.is_loading && snap.is_playing {
+                                let since = *app.buffering_since.get_or_insert_with(std::time::Instant::now);
+                                if since.elapsed() >= Duration::from_secs(3) {
+                                    app.buffering_since = None;
+                                    app.step_down_auto_quality(cx);
+                                }
+                            } else {
+                                app.buffering_since = None;
+                            }
+                        } else {
+                            app.buffering_since = None;
+                        }
+
                         if changed {
                             app.last_frame_seq = snap.frame_seq;
                             app.last_pos_tenths = pos_tenths;
@@ -405,6 +428,7 @@ impl YouTubeApp {
             watch_data: None,
             watch_loading: false,
             watch_error: None,
+            watch_thumbnail_url: None,
             description_expanded: false,
             theater_mode: false,
             captions_enabled: load_saved_bool("captions_enabled", false),
@@ -413,6 +437,9 @@ impl YouTubeApp {
             show_player_settings: false,
             player_settings_tab: PlayerSettingsTab::Root,
             selected_quality: "Auto".to_string(),
+            default_quality_pref: load_saved_string("default_quality_pref", "auto"),
+            manual_quality_override: false,
+            buffering_since: None,
             selected_audio_label: "Original".to_string(),
             selected_caption_lang: None,
             show_create_button: load_saved_bool("show_create_button", false),
@@ -1189,14 +1216,29 @@ impl YouTubeApp {
 
     fn open_video_without_history_push(
         &mut self,
-        summary: VideoSummary,
+        mut summary: VideoSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let video_id = summary.video_id.clone();
+        self.player.stop();
         self.play_next_queue.retain(|v| v.video_id != video_id);
         self.miniplayer_active = false;
         self.miniplayer_drag_offset = None;
+        self.manual_quality_override = false;
+        self.buffering_since = None;
+
+        if summary.thumbnail_url.is_none() && !video_id.is_empty() {
+            summary.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+        }
+        self.watch_thumbnail_url = summary.thumbnail_url.clone();
+        if let Some(t) = &self.watch_thumbnail_url {
+            self.enqueue_image(t.clone(), cx);
+        }
+        if let Some(av) = &summary.avatar_url {
+            self.enqueue_image(av.clone(), cx);
+        }
+
         self.miniplayer_video = Some(summary.clone());
         self.history.retain(|v| v.video_id != video_id);
         self.history.insert(0, summary);
@@ -1214,12 +1256,16 @@ impl YouTubeApp {
         cx.notify();
 
         let yt = self.yt.clone();
+        let expected_id = video_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move { yt.load_watch_blocking(video_id) })
                 .await;
 
             this.update(cx, |app, cx| {
+                if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
+                    return;
+                }
                 app.watch_loading = false;
                 match res {
                     Ok(watch) => {
@@ -1233,14 +1279,19 @@ impl YouTubeApp {
                             }
                         }
 
-                        if let Some(url) = &watch.selected_video_url {
-                            let label = watch
-                                .stream_options
-                                .iter()
-                                .find(|o| &o.url == url)
-                                .map(|o| o.label.clone())
-                                .unwrap_or_else(|| "Auto".to_string());
-                            app.selected_quality = label;
+                        if let Some(opt) =
+                            pick_stream_for_pref(&watch.stream_options, &app.default_quality_pref)
+                                .cloned()
+                        {
+                            app.selected_quality = opt.label.clone();
+                            let audio = if opt.is_muxed {
+                                None
+                            } else {
+                                watch.audio_url.clone()
+                            };
+                            app.player.load(opt.url, audio, None);
+                        } else if let Some(url) = &watch.selected_video_url {
+                            app.selected_quality = "Auto".to_string();
                             app.player.load(url.clone(), watch.audio_url.clone(), None);
                         }
                         app.selected_audio_label = watch
@@ -1265,10 +1316,40 @@ impl YouTubeApp {
         .detach();
     }
 
+    fn step_down_auto_quality(&mut self, cx: &mut Context<Self>) {
+        let Some(watch) = &self.watch_data else {
+            return;
+        };
+        let Some(cur_idx) = watch
+            .stream_options
+            .iter()
+            .position(|o| o.label == self.selected_quality)
+        else {
+            return;
+        };
+        if cur_idx + 1 >= watch.stream_options.len() {
+            return;
+        }
+        let next = watch.stream_options[cur_idx + 1].clone();
+        self.selected_quality = next.label.clone();
+        let audio = if next.is_muxed {
+            None
+        } else {
+            watch.audio_url.clone()
+        };
+        let pos = self.player.snapshot().position_secs;
+        self.player.load(next.url, audio, Some(pos));
+        self.show_toast(
+            format!("Auto quality adjusted to {}", next.label),
+            cx,
+        );
+    }
+
     pub fn select_quality(&mut self, option: &crate::youtube::StreamOption, cx: &mut Context<Self>) {
         let Some(watch) = &self.watch_data else {
             return;
         };
+        self.manual_quality_override = true;
         self.selected_quality = option.label.clone();
         self.show_quality_menu = false;
         let audio = if option.is_muxed {
@@ -3728,6 +3809,8 @@ impl YouTubeApp {
         let scale_app = app_entity.clone();
         let player_bg_read = app_entity.clone();
         let player_bg_write = app_entity.clone();
+        let qual_pref_read = app_entity.clone();
+        let qual_pref_write = app_entity.clone();
         let cc_read = app_entity.clone();
         let cc_write = app_entity.clone();
         let sb_read = app_entity.clone();
@@ -3972,6 +4055,30 @@ impl YouTubeApp {
                     .group(
                         SettingGroup::new()
                             .title("Player Controls")
+                            .item(
+                                SettingItem::new(
+                                    "Playback Quality",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("auto".into(), "Auto (Adaptive)".into()),
+                                            ("1080".into(), "1080p".into()),
+                                            ("720".into(), "720p".into()),
+                                            ("480".into(), "480p".into()),
+                                            ("360".into(), "360p".into()),
+                                        ],
+                                        move |cx| qual_pref_read.read(cx).default_quality_pref.clone().into(),
+                                        move |val, cx| {
+                                            save_string_setting("default_quality_pref", val.as_ref());
+                                            qual_pref_write.update(cx, |this, cx| {
+                                                this.default_quality_pref = val.to_string();
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("auto"),
+                                )
+                                .description("Auto adjusts quality based on buffering/network for smooth playback."),
+                            )
                             .item(
                                 SettingItem::new(
                                     "Player UI Background",
@@ -4484,6 +4591,27 @@ fn transcribe_voice_file(
     }
 
     transcribe_with_whisper_rs(wav_path, &rt)
+}
+
+fn pick_stream_for_pref<'a>(
+    options: &'a [crate::youtube::StreamOption],
+    pref: &str,
+) -> Option<&'a crate::youtube::StreamOption> {
+    if options.is_empty() {
+        return None;
+    }
+    let target_h: u32 = match pref {
+        "1080" => 1080,
+        "480" => 480,
+        "360" => 360,
+        // "auto" or "720": start at 720p (or best <= 720p) for fast smooth start
+        _ => 720,
+    };
+    options
+        .iter()
+        .filter(|o| o.height <= target_h)
+        .max_by_key(|o| o.height)
+        .or_else(|| options.last())
 }
 
 fn ensure_whisper_model(rt: &tokio::runtime::Runtime) -> Result<std::path::PathBuf, String> {

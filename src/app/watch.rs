@@ -21,6 +21,11 @@ impl YouTubeApp {
             let sidebar_w: f32 = if self.sidebar_collapsed { 56.0 } else { 220.0 };
             let player_w = (viewport_w - sidebar_w - 408.0 - 40.0).max(480.0);
             let player_h = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
+            let loading_thumb = self
+                .watch_thumbnail_url
+                .as_ref()
+                .and_then(|u| self.thumbnails.get(u))
+                .cloned();
 
             return div()
                 .flex()
@@ -36,7 +41,37 @@ impl YouTubeApp {
                         .flex_1()
                         .min_w_0()
                         .gap_4()
-                        .child(Skeleton::new().w_full().h(player_h).rounded(px(12.)))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(player_h)
+                                .rounded(px(12.))
+                                .overflow_hidden()
+                                .bg(rgb(0x0f0f0f))
+                                .when_some(loading_thumb, |box_div, frame| {
+                                    box_div.child(
+                                        img(frame)
+                                            .size_full()
+                                            .rounded(px(12.))
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .bg(rgb(0x000000).opacity(0.45))
+                                        .text_color(rgb(0xffffff))
+                                        .child(Spinner::new())
+                                        .child(div().text_sm().child("Loading video…")),
+                                ),
+                        )
                         .child(Skeleton::new().w(px(460.)).h(px(24.)).rounded(cx.theme().radius))
                         .child(
                             div()
@@ -398,12 +433,29 @@ impl YouTubeApp {
                         )
                     })
                     .when(snapshot.frame.is_none(), |this| {
-                        this.child(
+                        let thumb_frame = self
+                            .watch_thumbnail_url
+                            .as_ref()
+                            .and_then(|u| self.thumbnails.get(u))
+                            .cloned();
+                        this.when_some(thumb_frame, |box_div, frame| {
+                            box_div.child(
+                                img(frame)
+                                    .size_full()
+                                    .when(!is_fullscreen, |i| i.rounded(px(12.)))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        })
+                        .child(
                             div()
+                                .absolute()
+                                .inset_0()
                                 .flex()
                                 .flex_col()
                                 .items_center()
+                                .justify_center()
                                 .gap_2()
+                                .bg(rgb(0x000000).opacity(0.45))
                                 .text_color(rgb(0xffffff))
                                 .child(Spinner::new())
                                 .child(
