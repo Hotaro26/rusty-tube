@@ -280,6 +280,13 @@ impl MpvPlayer {
             .unwrap_or_default()
     }
 
+    pub fn clear_error_for_retry(&self) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.error = None;
+            guard.is_loading = true;
+        }
+    }
+
     pub fn load(&self, video_url: String, audio_url: Option<String>, seek_secs: Option<f64>) {
         let epoch = self.playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.pending_pause.store(-1, Ordering::Release);
@@ -418,7 +425,9 @@ fn run_mpv_worker(
 
         set_opt(mpv, "vo", "libmpv");
         set_opt(mpv, "ao", "pipewire,pulse,alsa,auto");
-        set_opt(mpv, "hwdec", "no");
+        set_opt(mpv, "profile", "fast");
+        set_opt(mpv, "hwdec", "auto-copy");
+        set_opt(mpv, "framedrop", "vo");
         set_opt(mpv, "ytdl", "no");
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");

@@ -2149,6 +2149,7 @@ impl YouTubeApp {
     }
 
     fn retry_with_fallback_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
+        self.player.clear_error_for_retry();
         let yt = self.yt.clone();
         let expected_id = video_id.clone();
         let pref = self.default_quality_pref.clone();
