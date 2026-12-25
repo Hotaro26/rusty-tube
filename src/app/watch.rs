@@ -588,6 +588,9 @@ impl YouTubeApp {
             })
             // Live captions overlay
             .when_some(active_caption, |this, text| {
+                let sub_size = self.subtitle_font_size;
+                let sub_bg_on = self.subtitle_bg_enabled;
+                let sub_bg_op = self.subtitle_bg_opacity;
                 this.child(
                     div()
                         .absolute()
@@ -602,9 +605,9 @@ impl YouTubeApp {
                                 .px_3()
                                 .py_1p5()
                                 .rounded(px(6.))
-                                .bg(rgb(0x000000).opacity(0.78))
+                                .when(sub_bg_on, |d| d.bg(rgb(0x000000).opacity(sub_bg_op)))
                                 .text_color(rgb(0xffffff))
-                                .text_sm()
+                                .text_size(px(sub_size))
                                 .font_medium()
                                 .child(text),
                         ),

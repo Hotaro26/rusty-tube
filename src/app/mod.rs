@@ -161,6 +161,11 @@ pub struct YouTubeApp {
     pub comments_expanded: bool,
     pub theater_mode: bool,
     pub captions_enabled: bool,
+    pub subtitle_font_size: f32,
+    pub subtitle_bg_enabled: bool,
+    pub subtitle_bg_opacity: f32,
+    pub subtitle_size_slider: Entity<SliderState>,
+    pub subtitle_opacity_slider: Entity<SliderState>,
     pub show_quality_menu: bool,
     pub show_speed_menu: bool,
     pub show_player_settings: bool,
@@ -262,6 +267,9 @@ impl YouTubeApp {
         let saved_muted = load_saved_bool("player_muted", false);
         let saved_auto_hide = load_saved_bool("auto_hide_controls", true);
         let saved_auto_hide_delay = load_saved_f32("auto_hide_delay_secs", 2.0).clamp(1.0, 10.0);
+        let saved_sub_size = load_saved_f32("subtitle_font_size", 15.0).clamp(12.0, 36.0);
+        let saved_sub_bg = load_saved_bool("subtitle_bg_enabled", true);
+        let saved_sub_opacity = load_saved_f32("subtitle_bg_opacity", 0.78).clamp(0.0, 1.0);
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
@@ -283,6 +291,20 @@ impl YouTubeApp {
                 .max(10.0)
                 .step(0.5)
                 .default_value(saved_auto_hide_delay)
+        });
+        let subtitle_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(12.0)
+                .max(36.0)
+                .step(1.0)
+                .default_value(saved_sub_size)
+        });
+        let subtitle_opacity_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(1.0)
+                .step(0.05)
+                .default_value(saved_sub_opacity)
         });
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
@@ -350,6 +372,20 @@ impl YouTubeApp {
             let secs = val.start().clamp(1.0, 10.0);
             this.auto_hide_delay_secs = secs;
             save_f32_setting("auto_hide_delay_secs", secs);
+            cx.notify();
+        });
+        let sub_size_sub = cx.subscribe_in(&subtitle_size_slider, window, |this, _, event, _, cx| {
+            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+            let sz = val.start().clamp(12.0, 36.0);
+            this.subtitle_font_size = sz;
+            save_f32_setting("subtitle_font_size", sz);
+            cx.notify();
+        });
+        let sub_opacity_sub = cx.subscribe_in(&subtitle_opacity_slider, window, |this, _, event, _, cx| {
+            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+            let op = val.start().clamp(0.0, 1.0);
+            this.subtitle_bg_opacity = op;
+            save_f32_setting("subtitle_bg_opacity", op);
             cx.notify();
         });
 
@@ -492,6 +528,11 @@ impl YouTubeApp {
             comments_expanded: false,
             theater_mode: false,
             captions_enabled: load_saved_bool("captions_enabled", false),
+            subtitle_font_size: saved_sub_size,
+            subtitle_bg_enabled: saved_sub_bg,
+            subtitle_bg_opacity: saved_sub_opacity,
+            subtitle_size_slider,
+            subtitle_opacity_slider,
             show_quality_menu: false,
             show_speed_menu: false,
             show_player_settings: false,
@@ -598,6 +639,8 @@ impl YouTubeApp {
                 seek_sub,
                 vol_sub,
                 auto_hide_sub,
+                sub_size_sub,
+                sub_opacity_sub,
                 swipe_sub,
             ],
         };
@@ -1120,6 +1163,7 @@ impl YouTubeApp {
     ) {
         let Some(t) = track else {
             self.captions_enabled = false;
+            save_bool_setting("captions_enabled", false);
             self.selected_caption_lang = None;
             self.show_player_settings = false;
             self.player_settings_tab = PlayerSettingsTab::Root;
@@ -1128,6 +1172,7 @@ impl YouTubeApp {
         };
 
         self.captions_enabled = true;
+        save_bool_setting("captions_enabled", true);
         self.selected_caption_lang = Some(t.name.clone());
         self.show_player_settings = false;
         self.player_settings_tab = PlayerSettingsTab::Root;
@@ -1756,6 +1801,7 @@ impl YouTubeApp {
             }
             "c" => {
                 self.captions_enabled = !self.captions_enabled;
+                save_bool_setting("captions_enabled", self.captions_enabled);
                 cx.notify();
             }
             "i" => {
@@ -4492,7 +4538,11 @@ impl YouTubeApp {
                                                 .child(gpui_kit::component::slider::Slider::new(&slider)),
                                         )
                                 }
-                            }))
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Subtitles")
                             .item(
                                 SettingItem::new(
                                     "Captions Enabled",
@@ -4509,7 +4559,107 @@ impl YouTubeApp {
                                     .default_value(false),
                                 )
                                 .description("Show timed subtitles/captions when available."),
-                            ),
+                            )
+                            .item(SettingItem::render({
+                                let sz_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let cur_sz = sz_app.read(cx).subtitle_font_size;
+                                    let slider = sz_app.read(cx).subtitle_size_slider.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Subtitle Size"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("Font size: {:.0}px", cur_sz)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(180.))
+                                                .child(gpui_kit::component::slider::Slider::new(&slider)),
+                                        )
+                                }
+                            }))
+                            .item(
+                                SettingItem::new(
+                                    "Subtitle Background",
+                                    SettingField::switch(
+                                        {
+                                            let app_r = app_entity.clone();
+                                            move |cx| app_r.read(cx).subtitle_bg_enabled
+                                        },
+                                        {
+                                            let app_w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("subtitle_bg_enabled", val);
+                                                app_w.update(cx, |this, cx| {
+                                                    this.subtitle_bg_enabled = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show a dark backdrop box behind subtitle text."),
+                            )
+                            .item(SettingItem::render({
+                                let op_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let cur_op = op_app.read(cx).subtitle_bg_opacity;
+                                    let slider = op_app.read(cx).subtitle_opacity_slider.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Background Opacity"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!(
+                                                            "Opacity: {}%",
+                                                            (cur_op * 100.0).round() as i32
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(180.))
+                                                .child(gpui_kit::component::slider::Slider::new(&slider)),
+                                        )
+                                }
+                            })),
                     ),
                 SettingPage::new("Interface")
                     .icon(LucideIcon::Settings)
