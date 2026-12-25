@@ -3720,72 +3720,80 @@ impl YouTubeApp {
             .id("search-scroll")
             .flex()
             .flex_col()
+            .items_center()
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.search_scroll_handle)
             .p_5()
-            .gap_4()
             .child(
                 div()
-                    .text_base()
-                    .font_semibold()
-                    .text_color(cx.theme().foreground)
-                    .child(format!("Results for \"{query}\"")),
-            )
-            .when(self.search_loading, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .max_w(px(960.))
-                        .children((0..6).map(|i| render_compact_skeleton_row(i, true, cx))),
-                )
-            })
-            .when_some(self.search_error.clone(), |this, err| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(err),
-                )
-            })
-            .when(!self.search_loading && self.search_error.is_none(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .max_w(px(960.))
-                        .children(self.search_videos.iter().map(|video| {
-                            let thumb = video
-                                .thumbnail_url
-                                .as_ref()
-                                .and_then(|u| self.thumbnails.get(u));
-                            let v = video.clone();
-                            let v_rc = video.clone();
-                            render_compact_video_row(
-                                "search-row",
-                                video,
-                                thumb,
-                                true,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.open_video(v.clone(), window, cx);
-                                }),
-                                Some(Box::new(cx.listener(
-                                    move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                                        this.open_video_context_menu(
-                                            v_rc.clone(),
-                                            ev.position,
-                                            cx,
-                                        );
-                                    },
-                                ))),
-                                cx,
-                            )
-                        })),
-                )
-            });
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(960.))
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(format!("Results for \"{query}\"")),
+                    )
+                    .when(self.search_loading, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .w_full()
+                                .children((0..6).map(|i| render_compact_skeleton_row(i, true, cx))),
+                        )
+                    })
+                    .when_some(self.search_error.clone(), |this, err| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
+                    })
+                    .when(!self.search_loading && self.search_error.is_none(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .w_full()
+                                .children(self.search_videos.iter().map(|video| {
+                                    let thumb = video
+                                        .thumbnail_url
+                                        .as_ref()
+                                        .and_then(|u| self.thumbnails.get(u));
+                                    let v = video.clone();
+                                    let v_rc = video.clone();
+                                    render_compact_video_row(
+                                        "search-row",
+                                        video,
+                                        thumb,
+                                        true,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_video(v.clone(), window, cx);
+                                        }),
+                                        Some(Box::new(cx.listener(
+                                            move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                this.open_video_context_menu(
+                                                    v_rc.clone(),
+                                                    ev.position,
+                                                    cx,
+                                                );
+                                            },
+                                        ))),
+                                        cx,
+                                    )
+                                })),
+                        )
+                    }),
+            );
 
         div()
             .relative()
