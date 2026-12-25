@@ -62,7 +62,12 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          brew install mpv cmake pkg-config
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install mpv cmake pkg-config
+          MPV_PREFIX="$(brew --prefix mpv)"
+          HB_PREFIX="$(brew --prefix)"
+          echo "LIBRARY_PATH=${MPV_PREFIX}/lib:${HB_PREFIX}/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "CPATH=${MPV_PREFIX}/include:${HB_PREFIX}/include:${CPATH:-}" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L ${MPV_PREFIX}/lib -L ${HB_PREFIX}/lib" >> "$GITHUB_ENV"
 
       - name: Install Windows dependencies (libmpv)
         if: runner.os == 'Windows'
