@@ -442,8 +442,8 @@ fn run_mpv_worker(
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");
         set_opt(mpv, "cache-pause", "yes");
-        set_opt(mpv, "cache-pause-initial", "yes");
-        set_opt(mpv, "cache-pause-wait", "1");
+        set_opt(mpv, "cache-pause-initial", "no");
+        set_opt(mpv, "cache-pause-wait", "0.3");
         set_opt(mpv, "initial-audio-sync", "yes");
         set_opt(mpv, "demuxer-max-bytes", "64M");
         set_opt(mpv, "demuxer-readahead-secs", "5");
@@ -728,8 +728,8 @@ fn run_mpv_worker(
                 && !paused_for_cache
                 && !seeking
                 && !paused
-                && (is_live_stream || pos > 0.15)
-                && (is_live_stream || buffer_ahead >= 0.8 || (dur > 0.0 && pos + 0.6 >= dur))
+                && (is_live_stream || pos > 0.1)
+                && (is_live_stream || buffer_ahead >= 0.4 || (dur > 0.0 && pos + 0.6 >= dur))
             {
                 tracing::info!(
                     pos,
