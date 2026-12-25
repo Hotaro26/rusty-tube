@@ -769,7 +769,7 @@ impl YouTubeService {
             if stream_options.iter().all(|o| o.height <= 360) {
                 if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
                     let vr_opts = GetVideoInfoOptions {
-                        client: Some("ANDROID_VR".to_string()),
+                        client: Some("VISIONOS".to_string()),
                         ..Default::default()
                     };
                     let ios_opts = GetVideoInfoOptions {
@@ -1308,7 +1308,7 @@ impl YouTubeService {
             let mut stream_options = Vec::new();
             let mut audio_url = None;
 
-            for client_name in ["ANDROID_VR", "IOS", "ANDROID"] {
+            for client_name in ["VISIONOS", "IOS", "ANDROID", "ANDROID_VR"] {
                 let opts = GetVideoInfoOptions {
                     client: Some(client_name.to_string()),
                     ..Default::default()
@@ -1669,12 +1669,24 @@ mod tests {
     #[ignore]
     fn inspect_watch_streams() {
         let svc = YouTubeService::new(None).unwrap();
-        for vid in ["dQw4w9WgXcQ", "7XT-UtA38QU"] {
-            let watch = svc.load_watch_blocking(vid.to_string()).unwrap();
-            println!("{vid} OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
-            println!("{vid} CAPTION_TRACKS: {:?}", watch.caption_tracks.iter().map(|t| (&t.language_code, &t.name)).collect::<Vec<_>>());
-            println!("{vid} CAPTIONS_COUNT: {}", watch.captions.len());
-            println!("{vid} FIRST_CUES: {:?}", watch.captions.iter().take(5).map(|c| (c.start_ms, c.end_ms, &c.text)).collect::<Vec<_>>());
-        }
+        let vid = "230HkWgr4xc";
+        let watch = svc.load_watch_blocking(vid.to_string()).unwrap();
+        println!("{vid} OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
+        let http = svc.http_client();
+        svc.runtime().block_on(async {
+            for opt in watch.stream_options.iter().take(4) {
+                let ua = if opt.url.contains("c=VISIONOS") {
+                    innertube_rs::constants::clients::VISIONOS_USER_AGENT
+                } else if opt.url.contains("c=ANDROID_VR") {
+                    innertube_rs::constants::clients::ANDROID_VR_USER_AGENT
+                } else if opt.url.contains("c=IOS") {
+                    innertube_rs::constants::clients::IOS_USER_AGENT
+                } else {
+                    "Mozilla/5.0"
+                };
+                let status = http.get(&opt.url).header("User-Agent", ua).header("Range", "bytes=0-1023").send().await.map(|r| r.status().as_u16());
+                println!("  {} (c={:?}): HTTP {:?}", opt.label, opt.url.split("&c=").nth(1).and_then(|s| s.split('&').next()), status);
+            }
+        });
     }
 }
