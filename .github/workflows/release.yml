@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libmpv-dev \
+            mpv \
+            libssl-dev \
+            pkg-config \
+            cmake \
+            clang \
+            libclang-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libpipewire-0.3-dev
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install mpv cmake pkg-config
+
+      - name: Install Windows dependencies (libmpv + cmake)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install -y cmake llvm mpv
+          # Download libmpv dev archive for linking
+          $mpvUrl = "https://sourceforge.net/projects/mpv-player-windows/files/libmpv/mpv-dev-x86_64-20240922-git-36c1330.7z/download"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\libmpv" | Out-Null
+          curl.exe -L -o "$env:RUNNER_TEMP\libmpv.7z" $mpvUrl
+          7z x "$env:RUNNER_TEMP\libmpv.7z" "-o$env:RUNNER_TEMP\libmpv" -y
+          echo "LIBMPV_DIR=$env:RUNNER_TEMP\libmpv" >> $env:GITHUB_ENV
+          echo "LIB=$env:RUNNER_TEMP\libmpv\lib;$env:LIB" >> $env:GITHUB_ENV
+          echo "INCLUDE=$env:RUNNER_TEMP\libmpv\include;$env:INCLUDE" >> $env:GITHUB_ENV
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package Linux artifact
+        if: runner.os == 'Linux'
+        run: |
+          STAGE="rustytube-${{ matrix.platform }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/youtube-gpui" "$STAGE/"
+          cp assets/rustytube-512.png "$STAGE/"
+          cp assets/rustytube-app-icon.svg "$STAGE/"
+          cp packaging/linux/com.hotaro26.rustytube.desktop "$STAGE/"
+          cp packaging/linux/install.sh "$STAGE/"
+          chmod +x "$STAGE/install.sh" "$STAGE/youtube-gpui"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Package Windows artifact
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "rustytube-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/youtube-gpui.exe" "$stage/"
+          if (Test-Path "$env:RUNNER_TEMP\libmpv\libmpv-2.dll") {
+            Copy-Item "$env:RUNNER_TEMP\libmpv\libmpv-2.dll" "$stage/"
+          }
+          Copy-Item "assets/rustytube.ico" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
+
+      - name: Package macOS artifact
+        if: runner.os == 'macOS'
+        run: |
+          APP="RustyTube.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/youtube-gpui" "$APP/Contents/MacOS/youtube-gpui"
+          cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          mkdir -p rustytube.iconset
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz assets/rustytube-512.png --out "rustytube.iconset/icon_${sz}x${sz}.png"
+          done
+          cp assets/rustytube-512.png "rustytube.iconset/icon_256x256@2x.png"
+          iconutil -c icns rustytube.iconset -o "$APP/Contents/Resources/rustytube.icns"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "rustytube-${{ matrix.platform }}.zip"
+
+      - name: Upload release artifacts
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            rustytube-*.tar.gz
+            rustytube-*.zip
+          generate_release_notes: true
+
+      - name: Upload workflow artifacts (manual dispatch)
+        uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        with:
+          name: rustytube-${{ matrix.platform }}
+          path: |
+            rustytube-*.tar.gz
+            rustytube-*.zip

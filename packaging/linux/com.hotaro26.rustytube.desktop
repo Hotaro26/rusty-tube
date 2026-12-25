@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=RustyTube
+Comment=Native GPU-accelerated YouTube desktop client built in Rust
+Exec=youtube-gpui
+Icon=com.hotaro26.rustytube
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Player;Network;
+StartupNotify=true
+StartupWMClass=com.hotaro26.rustytube

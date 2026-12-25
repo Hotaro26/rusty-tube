@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#121216"/>
+  <rect x="4.5" y="4.5" width="119" height="119" rx="27.5" stroke="#FFFFFF" stroke-opacity="0.10"/>
+  <g transform="translate(4, 22)">
+    <!-- Left curly brace -->
+    <path d="M26 10 C18 10 15 14 15 21 L15 33 C15 38 12 41 7 42 C12 43 15 46 15 51 L15 63 C15 70 18 74 26 74"
+          stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Right curly brace -->
+    <path d="M94 10 C102 10 105 14 105 21 L105 33 C105 38 108 41 113 42 C108 43 105 46 105 51 L105 63 C105 70 102 74 94 74"
+          stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Red rounded play triangle -->
+    <path d="M38 17 C38 12 43 9 47.5 11.5 L83.5 34.5 C87.5 37 87.5 47 83.5 49.5 L47.5 72.5 C43 75 38 72 38 67 Z"
+          fill="#E62117"/>
+    <!-- Gear ring -->
+    <circle cx="56" cy="42" r="14" stroke="#111111" stroke-width="3.5" stroke-dasharray="3 2.2"/>
+    <!-- Bold R inside gear -->
+    <path d="M50 50 L50 34 L57 34 C60.5 34 62.5 35.8 62.5 38.8 C62.5 41.2 61 42.8 58.6 43.3 L63 50 L58.8 50 L55 43.8 L53.5 43.8 L53.5 50 Z M53.5 40.8 L56.6 40.8 C58.2 40.8 59 40 59 38.8 C59 37.6 58.2 36.9 56.6 36.9 L53.5 36.9 Z"
+          fill="#111111"/>
+  </g>
+</svg>

@@ -10,6 +10,14 @@ use gpui_kit::{
     WindowOptions, px,
 };
 use std::borrow::Cow;
+use std::sync::Arc;
+
+fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
+    let bytes = include_bytes!("../assets/rustytube-128.png");
+    image::load_from_memory(bytes)
+        .ok()
+        .map(|img| Arc::new(img.into_rgba8()))
+}
 
 struct AppAssets;
 
@@ -45,6 +53,8 @@ fn main() {
             let bounds = Bounds::centered(None, Size::new(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("com.hotaro26.rustytube".to_string()),
+                icon: load_window_icon(),
                 ..Default::default()
             };
 
