@@ -354,19 +354,43 @@ pub fn render_youtube_logo(cx: &gpui_kit::App) -> impl IntoElement {
         .flex()
         .flex_row()
         .items_center()
-        .gap_1p5()
+        .gap_2()
         .child(
             div()
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(30.))
-                .h(px(22.))
-                .rounded(cx.theme().radius)
+                .w(px(34.))
+                .h(px(24.))
+                .mt(px(2.))
+                .rounded(px(7.))
                 .bg(rgb(0xff0033))
+                // Left cat ear
                 .child(
-                    Icon::new(LucideIcon::Play)
-                        .size(px(12.))
+                    div()
+                        .absolute()
+                        .top(px(-4.))
+                        .left(px(3.))
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .bg(rgb(0xff0033)),
+                )
+                // Right cat ear
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-4.))
+                        .right(px(3.))
+                        .w(px(8.))
+                        .h(px(8.))
+                        .rounded(px(2.))
+                        .bg(rgb(0xff0033)),
+                )
+                .child(
+                    Icon::new(LucideIcon::Cat)
+                        .size(px(15.))
                         .text_color(rgb(0xffffff)),
                 ),
         )

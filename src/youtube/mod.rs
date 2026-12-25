@@ -3,8 +3,8 @@ use gpui_kit::RenderImage;
 use smallvec::smallvec;
 use image::Frame;
 use innertube_rs::{
-    FormatFilter, FormatType, HomeFeed, Innertube, QualityPreference, SearchResultItem,
-    SessionOptions,
+    FormatFilter, FormatType, GetVideoInfoOptions, HomeFeed, Innertube, QualityPreference,
+    SearchResultItem, SessionOptions,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -66,6 +66,24 @@ pub struct CommentItem {
 pub struct HomeData {
     pub chips: Vec<CategoryChip>,
     pub videos: Vec<VideoSummary>,
+    pub continuation_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationItem {
+    pub id: String,
+    pub title: String,
+    pub sent_time: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub video_id: Option<String>,
+    pub is_read: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptionCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +95,7 @@ pub struct WatchData {
     pub related_videos: Vec<VideoSummary>,
     pub comments: Vec<CommentItem>,
     pub total_comments_text: Option<String>,
+    pub captions: Vec<CaptionCue>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +185,11 @@ impl YouTubeService {
                 return Ok(None);
             }
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            match yt.account().get_active_account().await {
+            let accounts_res = match yt.account().get_accounts().await {
+                Ok(list) if !list.is_empty() => Ok(list),
+                _ => yt.account().get_active_account().await,
+            };
+            match accounts_res {
                 Ok(accounts) => {
                     let chosen = accounts
                         .iter()
@@ -193,11 +216,14 @@ impl YouTubeService {
                 return Ok(None);
             }
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let accounts = yt
-                .account()
-                .get_active_account()
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to fetch account: {e}"))?;
+            let accounts = match yt.account().get_accounts().await {
+                Ok(list) if !list.is_empty() => list,
+                _ => yt
+                    .account()
+                    .get_active_account()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to fetch account: {e}"))?,
+            };
             let chosen = accounts
                 .iter()
                 .find(|a| a.is_selected)
@@ -228,6 +254,8 @@ impl YouTubeService {
                     is_selected: c.is_selected,
                 })
                 .collect();
+
+            let continuation_token = feed.continuation_token;
 
             let mut videos: Vec<VideoSummary> = feed
                 .videos
@@ -336,7 +364,90 @@ impl YouTubeService {
                 }
             }
 
-            Ok(HomeData { chips, videos })
+            Ok(HomeData {
+                chips,
+                videos,
+                continuation_token,
+            })
+        })
+    }
+
+    pub fn fetch_home_continuation_blocking(&self, token: String) -> Result<HomeData> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let feed = yt
+                .get_home_feed_continuation(&token)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load more home videos: {e}"))?;
+
+            let videos = feed
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty())
+                .map(|v| VideoSummary {
+                    video_id: v.id,
+                    title: v.title,
+                    author: v
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                    duration: v.duration,
+                    view_count: v.view_count,
+                    published_time: v.published_time,
+                    thumbnail_url: v
+                        .thumbnails
+                        .thumbnails
+                        .last()
+                        .or_else(|| v.thumbnails.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: v
+                        .author
+                        .as_ref()
+                        .and_then(|a| a.thumbnails.thumbnails.last())
+                        .map(|t| normalize_url(&t.url)),
+                    is_live: v.is_live,
+                })
+                .collect();
+
+            Ok(HomeData {
+                chips: Vec::new(),
+                videos,
+                continuation_token: feed.continuation_token,
+            })
+        })
+    }
+
+    pub fn fetch_notifications_blocking(&self) -> Result<(u64, Vec<NotificationItem>)> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            if cookie_lock.read().await.is_none() {
+                return Ok((0, Vec::new()));
+            }
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let (count_res, list_res) =
+                tokio::join!(yt.get_unseen_notifications_count(), yt.get_notifications());
+            let unseen = count_res.unwrap_or(0);
+            let items = list_res
+                .map(|r| {
+                    r.notifications
+                        .into_iter()
+                        .map(|n| NotificationItem {
+                            id: n.id,
+                            title: n.title,
+                            sent_time: n.sent_time,
+                            thumbnail_url: n.thumbnail.map(|u| normalize_url(&u)),
+                            video_id: n.video_id,
+                            is_read: n.is_read,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok((unseen, items))
         })
     }
 
@@ -391,7 +502,11 @@ impl YouTubeService {
                 })
                 .collect();
 
-            Ok(HomeData { chips, videos })
+            Ok(HomeData {
+                chips,
+                videos,
+                continuation_token: None,
+            })
         })
     }
 
@@ -538,10 +653,11 @@ impl YouTubeService {
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
 
-            let (info_res, next_res, comments_res) = tokio::join!(
+            let (info_res, next_res, comments_res, transcript_res) = tokio::join!(
                 yt.get_video_info(&video_id),
                 yt.get_watch_next(&video_id),
-                yt.get_comments(&video_id)
+                yt.get_comments(&video_id),
+                yt.get_transcript(&video_id, None)
             );
 
             let player = info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
@@ -633,6 +749,72 @@ impl YouTubeService {
                     }
                 }
             }
+
+            if stream_options.iter().all(|o| o.height <= 360) {
+                for client_name in ["IOS", "ANDROID_VR", "MWEB", "WEB"] {
+                    let opts = GetVideoInfoOptions {
+                        client: Some(client_name.to_string()),
+                        ..Default::default()
+                    };
+                    if let Ok(extra) = yt.get_basic_info(&video_id, Some(&opts)).await {
+                        if let Some(streaming) = &extra.player_response.streaming_data {
+                            let mut adaptive = streaming.adaptive_formats.clone();
+                            adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
+                            for fmt in &adaptive {
+                                if fmt.is_video_only() {
+                                    if let Ok(url) =
+                                        innertube_rs::endpoints::player::resolve_stream_url_full(
+                                            fmt,
+                                            &yt.player.decipherer,
+                                            yt.session.po_token.as_deref(),
+                                            None,
+                                        )
+                                    {
+                                        let height = fmt.height.unwrap_or(0);
+                                        let label = fmt
+                                            .quality_label
+                                            .clone()
+                                            .unwrap_or_else(|| format!("{height}p"));
+                                        if !stream_options
+                                            .iter()
+                                            .any(|o: &StreamOption| o.label == label)
+                                        {
+                                            stream_options.push(StreamOption {
+                                                label,
+                                                url,
+                                                height,
+                                                is_muxed: false,
+                                            });
+                                        }
+                                    }
+                                } else if fmt.is_audio_only() && audio_url.is_none() {
+                                    if let Ok(url) =
+                                        innertube_rs::endpoints::player::resolve_stream_url_full(
+                                            fmt,
+                                            &yt.player.decipherer,
+                                            yt.session.po_token.as_deref(),
+                                            None,
+                                        )
+                                    {
+                                        audio_url = Some(url);
+                                    }
+                                }
+                            }
+                        }
+                        if stream_options.iter().any(|o| o.height >= 720) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
+            tracing::info!(
+                video_id = %video_id,
+                qualities = ?stream_options.iter().map(|s| &s.label).collect::<Vec<_>>(),
+                has_audio = audio_url.is_some(),
+                "Resolved watch stream options"
+            );
 
             if stream_options.is_empty() {
                 let filter = FormatFilter {
@@ -727,6 +909,24 @@ impl YouTubeService {
                 Err(_) => (Vec::new(), None),
             };
 
+            let captions = match transcript_res {
+                Ok(t) => t
+                    .segments
+                    .into_iter()
+                    .filter(|s| !s.text.trim().is_empty())
+                    .map(|s| CaptionCue {
+                        start_ms: s.start_ms,
+                        end_ms: if s.end_ms > s.start_ms {
+                            s.end_ms
+                        } else {
+                            s.start_ms + s.duration_ms.max(2000)
+                        },
+                        text: s.text,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+
             Ok(WatchData {
                 detail: VideoDetail {
                     video_id,
@@ -744,6 +944,7 @@ impl YouTubeService {
                 related_videos,
                 comments,
                 total_comments_text,
+                captions,
             })
         })
     }

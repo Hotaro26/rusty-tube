@@ -65,6 +65,24 @@ class YouTubeLoginWindow:
             return
         pairs = [f'{c.get_name()}={c.get_value()}' for c in cookies]
         self.extracted = '; '.join(pairs)
+        self.webview.run_javascript(
+            "(function(){var img=document.querySelector('#avatar-btn img, yt-img-shadow#avatar img'); return img ? img.src : '';})()",
+            None,
+            self.on_avatar_js,
+            None,
+        )
+
+    def on_avatar_js(self, webview, res, _user_data):
+        avatar_url = ''
+        try:
+            js_res = webview.run_javascript_finish(res)
+            val = js_res.get_js_value()
+            if val and val.is_string():
+                avatar_url = val.to_string() or ''
+        except Exception:
+            pass
+        if avatar_url:
+            print('AVATAR:' + avatar_url, flush=True)
         print('COOKIES:' + self.extracted, flush=True)
         self.win.destroy()
 
@@ -100,15 +118,45 @@ pub fn save_cookie(cookie: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn avatar_file_path() -> PathBuf {
+    cookie_file_path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("avatar.txt")
+}
+
+pub fn load_saved_avatar() -> Option<String> {
+    let content = fs::read_to_string(avatar_file_path()).ok()?;
+    let trimmed = content.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn save_avatar(url: &str) -> Result<()> {
+    let path = avatar_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("Failed to create config directory")?;
+    }
+    fs::write(&path, url.trim()).context("Failed to save avatar URL")?;
+    Ok(())
+}
+
 pub fn clear_cookie() -> Result<()> {
     let path = cookie_file_path();
     if path.exists() {
         fs::remove_file(&path).context("Failed to remove saved cookies")?;
     }
+    let av_path = avatar_file_path();
+    if av_path.exists() {
+        let _ = fs::remove_file(&av_path);
+    }
     Ok(())
 }
 
-pub fn launch_webview_login_blocking() -> Result<String> {
+pub fn launch_webview_login_blocking() -> Result<(String, Option<String>)> {
     let output = Command::new("python3")
         .arg("-c")
         .arg(LOGIN_WEBVIEW_PY)
@@ -116,14 +164,26 @@ pub fn launch_webview_login_blocking() -> Result<String> {
         .context("Failed to launch WebKit2 login window (requires python3 + PyGObject WebKit2)")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut avatar_url = None;
+    let mut cookie_str = None;
     for line in stdout.lines() {
-        if let Some(cookies) = line.strip_prefix("COOKIES:") {
+        if let Some(av) = line.strip_prefix("AVATAR:") {
+            let trimmed = av.trim();
+            if !trimmed.is_empty() {
+                let _ = save_avatar(trimmed);
+                avatar_url = Some(trimmed.to_string());
+            }
+        } else if let Some(cookies) = line.strip_prefix("COOKIES:") {
             let trimmed = cookies.trim();
             if !trimmed.is_empty() {
                 save_cookie(trimmed)?;
-                return Ok(trimmed.to_string());
+                cookie_str = Some(trimmed.to_string());
             }
         }
+    }
+
+    if let Some(c) = cookie_str {
+        return Ok((c, avatar_url));
     }
 
     if !output.status.success() {

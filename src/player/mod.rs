@@ -63,6 +63,7 @@ enum PlayerCommand {
     Load {
         video_url: String,
         audio_url: Option<String>,
+        seek_secs: Option<f64>,
     },
     TogglePlay,
     SetPaused(bool),
@@ -70,6 +71,7 @@ enum PlayerCommand {
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
+    Stop,
     Shutdown,
 }
 
@@ -104,19 +106,23 @@ impl MpvPlayer {
             .unwrap_or_default()
     }
 
-    pub fn load(&self, video_url: String, audio_url: Option<String>) {
+    pub fn load(&self, video_url: String, audio_url: Option<String>, seek_secs: Option<f64>) {
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.is_loading = true;
             guard.error = None;
-            guard.position_secs = 0.0;
+            guard.position_secs = seek_secs.unwrap_or(0.0);
         }
         let _ = self.tx.send(PlayerCommand::Load {
             video_url,
             audio_url,
+            seek_secs,
         });
     }
 
     pub fn toggle_play(&self) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.is_playing = !guard.is_playing;
+        }
         let _ = self.tx.send(PlayerCommand::TogglePlay);
     }
 
@@ -125,19 +131,46 @@ impl MpvPlayer {
     }
 
     pub fn seek(&self, seconds: f64) {
-        let _ = self.tx.send(PlayerCommand::Seek(seconds.max(0.0)));
+        let target = seconds.max(0.0);
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.position_secs = target;
+        }
+        let _ = self.tx.send(PlayerCommand::Seek(target));
     }
 
     pub fn set_volume(&self, volume: f64) {
-        let _ = self.tx.send(PlayerCommand::SetVolume(volume.clamp(0.0, 100.0)));
+        let clamped = volume.clamp(0.0, 100.0);
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.volume = clamped;
+        }
+        let _ = self.tx.send(PlayerCommand::SetVolume(clamped));
     }
 
     pub fn set_mute(&self, muted: bool) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.muted = muted;
+        }
         let _ = self.tx.send(PlayerCommand::SetMute(muted));
     }
 
     pub fn set_speed(&self, speed: f64) {
-        let _ = self.tx.send(PlayerCommand::SetSpeed(speed.clamp(0.25, 2.0)));
+        let clamped = speed.clamp(0.25, 2.0);
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.speed = clamped;
+        }
+        let _ = self.tx.send(PlayerCommand::SetSpeed(clamped));
+    }
+
+    pub fn stop(&self) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.frame = None;
+            guard.is_playing = false;
+            guard.is_loading = false;
+            guard.position_secs = 0.0;
+            guard.duration_secs = 0.0;
+            guard.error = None;
+        }
+        let _ = self.tx.send(PlayerCommand::Stop);
     }
 }
 
@@ -221,6 +254,7 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
         let stride: usize = (RENDER_WIDTH * 4) as usize;
         let mut size_arr: [c_int; 2] = [RENDER_WIDTH as c_int, RENDER_HEIGHT as c_int];
         let mut pending_audio_url: Option<String> = None;
+        let mut pending_seek_secs: Option<f64> = None;
 
         'main: loop {
             while let Ok(cmd) = rx.try_recv() {
@@ -228,8 +262,10 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                     PlayerCommand::Load {
                         video_url,
                         audio_url,
+                        seek_secs,
                     } => {
                         pending_audio_url = audio_url;
+                        pending_seek_secs = seek_secs;
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
                         set_prop_flag(mpv, "pause", false);
                     }
@@ -253,6 +289,11 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                     PlayerCommand::SetSpeed(speed) => {
                         set_prop_double(mpv, "speed", speed);
                     }
+                    PlayerCommand::Stop => {
+                        pending_audio_url = None;
+                        pending_seek_secs = None;
+                        run_cmd(mpv, &["stop"]);
+                    }
                     PlayerCommand::Shutdown => break 'main,
                 }
             }
@@ -269,6 +310,12 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                 if ev_ref.event_id == mpv_event_id_MPV_EVENT_FILE_LOADED {
                     if let Some(audio) = pending_audio_url.take() {
                         run_cmd(mpv, &["audio-add", &audio, "select"]);
+                    }
+                    if let Some(secs) = pending_seek_secs.take() {
+                        if secs > 0.5 {
+                            let target = format!("{secs:.3}");
+                            run_cmd(mpv, &["seek", &target, "absolute"]);
+                        }
                     }
                     if let Ok(mut g) = snapshot.lock() {
                         g.is_loading = false;

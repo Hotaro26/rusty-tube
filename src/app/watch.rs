@@ -8,9 +8,9 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
-    img, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 
 impl YouTubeApp {
@@ -107,6 +107,22 @@ impl YouTubeApp {
         };
 
         let snapshot = self.player.snapshot();
+        let is_fullscreen = window.is_fullscreen();
+
+        if is_fullscreen {
+            return div()
+                .size_full()
+                .bg(rgb(0x000000))
+                .child(self.render_player_viewport(
+                    &snapshot,
+                    &watch,
+                    None,
+                    true,
+                    cx,
+                ))
+                .into_any_element();
+        }
+
         let theater = self.theater_mode;
 
         // Compute natural 16:9 video height from available viewport width.
@@ -117,7 +133,8 @@ impl YouTubeApp {
         let player_w = (viewport_w - sidebar_w - up_next_w - padding_w).max(480.0);
         let player_height = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
 
-        let player_viewport = self.render_player_viewport(&snapshot, &watch, player_height, cx);
+        let player_viewport =
+            self.render_player_viewport(&snapshot, &watch, Some(player_height), false, cx);
         let metadata_and_comments = self.render_watch_metadata(&watch, cx);
         let related_column = self.render_up_next(&watch, cx);
 
@@ -157,7 +174,8 @@ impl YouTubeApp {
         &self,
         snapshot: &crate::player::PlayerSnapshot,
         watch: &crate::youtube::WatchData,
-        height: gpui_kit::Pixels,
+        height: Option<gpui_kit::Pixels>,
+        is_fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pos_str = format_duration(snapshot.position_secs);
@@ -172,13 +190,25 @@ impl YouTubeApp {
         let speed_label = format!("{}x", snapshot.speed);
         let quality_label = self.selected_quality.clone();
         let next_video = watch.related_videos.first().cloned();
+        let pos_ms = (snapshot.position_secs * 1000.0) as u64;
+        let active_caption = if self.captions_enabled {
+            watch
+                .captions
+                .iter()
+                .find(|c| pos_ms >= c.start_ms && pos_ms <= c.end_ms)
+                .map(|c| c.text.clone())
+        } else {
+            None
+        };
+        let has_captions = !watch.captions.is_empty();
 
         div()
             .id("youtube-player-box")
             .relative()
             .w_full()
-            .h(height)
-            .rounded(px(12.))
+            .when_some(height, |s, h| s.h(h))
+            .when(height.is_none(), |s| s.h_full())
+            .when(!is_fullscreen, |s| s.rounded(px(12.)))
             .overflow_hidden()
             .bg(rgb(0x0f0f0f))
             .child(
@@ -190,6 +220,8 @@ impl YouTubeApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_quality_menu = false;
+                        this.show_speed_menu = false;
                         this.player.toggle_play();
                         cx.notify();
                     }))
@@ -197,8 +229,9 @@ impl YouTubeApp {
                         this.child(
                             img(frame)
                                 .size_full()
-                                .rounded(px(12.))
-                                .object_fit(ObjectFit::Cover),
+                                .when(!is_fullscreen, |i| i.rounded(px(12.)))
+                                .when(is_fullscreen, |i| i.object_fit(ObjectFit::Contain))
+                                .when(!is_fullscreen, |i| i.object_fit(ObjectFit::Cover)),
                         )
                     })
                     .when(snapshot.frame.is_none(), |this| {
@@ -257,9 +290,150 @@ impl YouTubeApp {
                         ),
                 )
             })
+            // Live captions overlay
+            .when_some(active_caption, |this, text| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(82.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .px_6()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .bg(rgb(0x000000).opacity(0.78))
+                                .text_color(rgb(0xffffff))
+                                .text_sm()
+                                .font_medium()
+                                .child(text),
+                        ),
+                )
+            })
+            // Speed selector popover menu
+            .when(self.show_speed_menu, |this| {
+                let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                let cur_speed = snapshot.speed;
+                this.child(
+                    div()
+                        .id("speed-menu-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right(px(120.))
+                        .flex()
+                        .flex_col()
+                        .min_w(px(110.))
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(10.))
+                        .bg(rgb(0x181818).opacity(0.95))
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(speeds.into_iter().enumerate().map(|(idx, spd)| {
+                            let is_active = (spd - cur_speed).abs() < 0.05;
+                            let label = if (spd - 1.0).abs() < 0.01 {
+                                "Normal".to_string()
+                            } else {
+                                format!("{spd}x")
+                            };
+                            div()
+                                .id(SharedString::from(format!("speed-opt-{idx}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
+                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.player.set_speed(spd);
+                                    this.show_speed_menu = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(rgb(0xffffff))
+                                        .child(label),
+                                )
+                                .when(is_active, |s| {
+                                    s.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xff0033))
+                                            .child("●"),
+                                    )
+                                })
+                        })),
+                )
+            })
+            // Quality selector popover menu
+            .when(self.show_quality_menu && !watch.stream_options.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("quality-menu-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right_4()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(120.))
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(10.))
+                        .bg(rgb(0x181818).opacity(0.95))
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(watch.stream_options.iter().enumerate().map(|(idx, opt)| {
+                            let is_active = opt.label == self.selected_quality;
+                            let opt_clone = opt.clone();
+                            div()
+                                .id(SharedString::from(format!("quality-opt-{idx}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
+                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_quality(&opt_clone, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(rgb(0xffffff))
+                                        .child(opt.label.clone()),
+                                )
+                                .when(is_active, |s| {
+                                    s.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xff0033))
+                                            .child("●"),
+                                    )
+                                })
+                        })),
+                )
+            })
             // Bottom YouTube-style floating pill controls (no solid black box)
             .child(
                 div()
+                    .id("player-controls-bar")
                     .absolute()
                     .bottom_0()
                     .left_0()
@@ -270,6 +444,7 @@ impl YouTubeApp {
                     .px_3p5()
                     .pb_3()
                     .pt_4()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Seek bar
                     .child(Slider::new(&self.seek_slider).w_full())
                     // Left & Right frosted pill clusters
@@ -391,6 +566,41 @@ impl YouTubeApp {
                                     .bg(rgb(0x000000).opacity(0.55))
                                     .child(
                                         div()
+                                            .id("player-captions")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(32.))
+                                            .h(px(32.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .when(self.captions_enabled, |s| {
+                                                s.bg(rgb(0xffffff).opacity(0.22))
+                                            })
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.captions_enabled = !this.captions_enabled;
+                                                if this.captions_enabled && !has_captions {
+                                                    gpui_kit::component::WindowExt::push_notification(
+                                                        window,
+                                                        "No captions available for this video",
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::Captions)
+                                                    .size(px(17.))
+                                                    .text_color(if self.captions_enabled {
+                                                        rgb(0xff4e45)
+                                                    } else {
+                                                        rgb(0xffffff)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
                                             .id("player-speed")
                                             .px_2p5()
                                             .py_1()
@@ -401,14 +611,8 @@ impl YouTubeApp {
                                             .text_color(rgb(0xffffff))
                                             .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let speeds = [1.0, 1.25, 1.5, 2.0, 0.5, 0.75];
-                                                let cur = this.player.snapshot().speed;
-                                                let idx = speeds
-                                                    .iter()
-                                                    .position(|&s| (s - cur).abs() < 0.05)
-                                                    .unwrap_or(0);
-                                                let next = speeds[(idx + 1) % speeds.len()];
-                                                this.player.set_speed(next);
+                                                this.show_speed_menu = !this.show_speed_menu;
+                                                this.show_quality_menu = false;
                                                 cx.notify();
                                             }))
                                             .child(speed_label),
@@ -425,7 +629,9 @@ impl YouTubeApp {
                                             .text_color(rgb(0xffffff))
                                             .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cycle_quality(cx);
+                                                this.show_quality_menu = !this.show_quality_menu;
+                                                this.show_speed_menu = false;
+                                                cx.notify();
                                             }))
                                             .child(quality_label),
                                     )
@@ -445,7 +651,28 @@ impl YouTubeApp {
                                                 cx.notify();
                                             }))
                                             .child(
-                                                Icon::new(if self.theater_mode {
+                                                Icon::new(LucideIcon::Tv)
+                                                    .size(px(15.))
+                                                    .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("player-fullscreen")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(32.))
+                                            .h(px(32.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|_, _, window, cx| {
+                                                window.toggle_fullscreen();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(if is_fullscreen {
                                                     LucideIcon::Minimize
                                                 } else {
                                                     LucideIcon::Maximize
@@ -531,6 +758,7 @@ impl YouTubeApp {
                             )
                             .child(
                                 Button::new("watch-subscribe")
+                                    .rounded_full()
                                     .when(!is_subscribed, |b| b.primary())
                                     .when(is_subscribed, |b| b.outline())
                                     .small()
@@ -557,6 +785,7 @@ impl YouTubeApp {
                             .gap_2()
                             .child(
                                 Button::new("watch-like")
+                                    .rounded_full()
                                     .when(is_liked, |b| b.primary())
                                     .when(!is_liked, |b| b.outline())
                                     .small()
@@ -573,6 +802,7 @@ impl YouTubeApp {
                             )
                             .child(
                                 Button::new("watch-copy-url")
+                                    .rounded_full()
                                     .outline()
                                     .small()
                                     .icon(LucideIcon::Share2)
@@ -596,42 +826,90 @@ impl YouTubeApp {
                             ),
                     ),
             )
-            // Expandable description card
+            // Collapsible description card (collapsed by default)
             .child(
                 div()
+                    .id("description-card")
                     .flex()
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.6))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .when(!self.description_expanded, |s| s.line_clamp(3))
-                            .child(if detail.description.is_empty() {
-                                "No description available.".to_string()
-                            } else {
-                                detail.description.clone()
-                            }),
-                    )
-                    .child(
-                        div().flex().justify_start().child(
-                            Button::new("toggle-description")
-                                .ghost()
-                                .xsmall()
-                                .label(if self.description_expanded {
-                                    "Show less"
+                    .rounded(px(12.))
+                    .bg(cx.theme().secondary.opacity(0.55))
+                    .when(!self.description_expanded, |this| {
+                        this.cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.description_expanded = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .when_some(detail.view_count.clone(), |s, views| {
+                                                s.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child(format!("{views} views")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Description"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("Show more")
+                                            .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
+                                    ),
+                            )
+                    })
+                    .when(self.description_expanded, |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(if detail.description.is_empty() {
+                                    "No description available.".to_string()
                                 } else {
-                                    "Show more"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.description_expanded = !this.description_expanded;
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
+                                    detail.description.clone()
+                                }),
+                        )
+                        .child(
+                            div().flex().justify_start().child(
+                                Button::new("toggle-description")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(LucideIcon::ChevronUp)
+                                    .label("Show less")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.description_expanded = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    }),
             )
             // Comments section
             .child(
