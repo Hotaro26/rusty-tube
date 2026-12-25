@@ -199,6 +199,19 @@ impl YouTubeApp {
 
         let (stacked, up_next_col_w, player_w, player_height) = self.watch_layout_metrics(window);
 
+        if !self.watch_loading && !self.up_next_loading_more {
+            let handle = if stacked {
+                &self.watch_left_scroll_handle
+            } else {
+                &self.watch_right_scroll_handle
+            };
+            let offset_y: f32 = (-handle.offset().y).into();
+            let max_y: f32 = handle.max_offset().y.into();
+            if max_y > 0.0 && offset_y >= (max_y - 350.0) {
+                self.load_more_up_next(cx);
+            }
+        }
+
         let player_viewport =
             self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);
         let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
@@ -1973,6 +1986,16 @@ impl YouTubeApp {
                     cx,
                 )
             }))
+            .when(self.up_next_loading_more, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py_3()
+                        .child(Spinner::new().with_size(px(20.))),
+                )
+            })
             .into_any_element()
     }
 }

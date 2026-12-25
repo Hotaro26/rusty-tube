@@ -945,6 +945,7 @@ impl YouTubeApp {
             audio_url: None,
             audio_tracks: Vec::new(),
             related_videos: Vec::new(),
+            up_next_continuation: None,
             comments: Vec::new(),
             total_comments_text: None,
             caption_tracks: Vec::new(),

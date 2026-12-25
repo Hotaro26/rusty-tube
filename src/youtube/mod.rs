@@ -108,6 +108,7 @@ pub struct WatchData {
     pub audio_url: Option<String>,
     pub audio_tracks: Vec<AudioTrackOption>,
     pub related_videos: Vec<VideoSummary>,
+    pub up_next_continuation: Option<String>,
     pub comments: Vec<CommentItem>,
     pub total_comments_text: Option<String>,
     pub caption_tracks: Vec<CaptionTrackOption>,
@@ -895,7 +896,7 @@ impl YouTubeService {
                                             });
                                         }
                                     }
-                                } else if fmt.is_audio_only() && audio_url.is_none() {
+                                } else if fmt.is_audio_only() {
                                     if let Ok(url) =
                                         innertube_rs::endpoints::player::resolve_stream_url_full(
                                             fmt,
@@ -904,7 +905,20 @@ impl YouTubeService {
                                             None,
                                         )
                                     {
-                                        audio_url = Some(url);
+                                        let (label, is_default) = match &fmt.audio_track {
+                                            Some(t) => (t.display_name.clone(), t.audio_is_default),
+                                            None => ("Original".to_string(), true),
+                                        };
+                                        if !audio_tracks.iter().any(|a| a.label == label) {
+                                            audio_tracks.push(AudioTrackOption {
+                                                label,
+                                                url: url.clone(),
+                                                is_default,
+                                            });
+                                        }
+                                        if audio_url.is_none() || is_default {
+                                            audio_url = Some(url);
+                                        }
                                     }
                                 }
                             }
@@ -1301,6 +1315,10 @@ impl YouTubeService {
                 Err(_) => (None, Vec::new()),
             };
 
+            let up_next_continuation = home_rec_res
+                .as_ref()
+                .and_then(|h| h.continuation_token.clone());
+
             if let Some(home_feed) = home_rec_res {
                 let account_recs: Vec<VideoSummary> = home_feed
                     .videos
@@ -1336,28 +1354,15 @@ impl YouTubeService {
                 if !account_recs.is_empty() {
                     let mut merged = Vec::with_capacity(related_videos.len() + account_recs.len());
                     let mut seen = std::collections::HashSet::new();
-                    let mut rel_iter = related_videos.into_iter();
-                    let mut rec_iter = account_recs.into_iter();
-                    loop {
-                        let rel_next = rel_iter.next();
-                        let rec_next = rec_iter.next();
-                        if rel_next.is_none() && rec_next.is_none() {
-                            break;
-                        }
-                        if let Some(v) = rel_next {
-                            if seen.insert(v.video_id.clone()) {
-                                merged.push(v);
-                            }
-                        }
-                        if let Some(v) = rec_next {
-                            if seen.insert(v.video_id.clone()) {
-                                merged.push(v);
-                            }
+                    for v in related_videos.into_iter().chain(account_recs.into_iter()) {
+                        if seen.insert(v.video_id.clone()) {
+                            merged.push(v);
                         }
                     }
                     related_videos = merged;
                 }
             }
+            shuffle_videos(&mut related_videos);
 
             let (comments, total_comments_text) = match comments_res {
                 Ok(c) => {
@@ -1477,12 +1482,31 @@ impl YouTubeService {
                 audio_url,
                 audio_tracks,
                 related_videos,
+                up_next_continuation,
                 comments,
                 total_comments_text,
                 caption_tracks,
                 captions,
             })
         })
+    }
+
+    pub fn fetch_up_next_more_blocking(
+        &self,
+        video_id: String,
+        home_token: Option<String>,
+    ) -> Result<(Vec<VideoSummary>, Option<String>)> {
+        let mut data = if let Some(tok) = home_token {
+            match self.fetch_home_continuation_blocking(tok) {
+                Ok(d) if !d.videos.is_empty() => d,
+                _ => self.fetch_home_fresh_blocking(None)?,
+            }
+        } else {
+            self.fetch_home_fresh_blocking(None)?
+        };
+        data.videos.retain(|v| !v.video_id.is_empty() && v.video_id != video_id);
+        shuffle_videos(&mut data.videos);
+        Ok((data.videos, data.continuation_token))
     }
 
     pub fn fetch_captions_track_blocking(&self, base_url: String) -> Result<Vec<CaptionCue>> {
@@ -1885,6 +1909,7 @@ async fn resolve_fallback_streams_async(
 
     for client_name in ["VISIONOS", "IOS", "ANDROID_VR", "ANDROID", "MWEB", "WEB"] {
         let mut stream_options = Vec::new();
+        let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
         let mut audio_url = None;
         let opts = GetVideoInfoOptions {
             client: Some(client_name.to_string()),
@@ -1921,7 +1946,7 @@ async fn resolve_fallback_streams_async(
                                 });
                             }
                         }
-                    } else if fmt.is_audio_only() && audio_url.is_none() {
+                    } else if fmt.is_audio_only() {
                         if let Ok(url) =
                             innertube_rs::endpoints::player::resolve_stream_url_full(
                                 fmt,
@@ -1930,9 +1955,27 @@ async fn resolve_fallback_streams_async(
                                 None,
                             )
                         {
-                            audio_url = Some(url);
+                            let (label, is_default) = match &fmt.audio_track {
+                                Some(t) => (t.display_name.clone(), t.audio_is_default),
+                                None => ("Original".to_string(), true),
+                            };
+                            if !audio_tracks.iter().any(|a| a.label == label) {
+                                audio_tracks.push(AudioTrackOption {
+                                    label,
+                                    url: url.clone(),
+                                    is_default,
+                                });
+                            }
+                            if audio_url.is_none() || is_default {
+                                audio_url = Some(url);
+                            }
                         }
                     }
+                }
+                if let Some(preferred) =
+                    pick_preferred_audio_track(&audio_tracks, &detect_app_language())
+                {
+                    audio_url = Some(preferred.url.clone());
                 }
                 if stream_options.is_empty() {
                     for fmt in &streaming.formats {
@@ -2112,6 +2155,27 @@ async fn fetch_json3_captions(
     }
 
     Ok(cues)
+}
+
+pub fn shuffle_videos(videos: &mut [VideoSummary]) {
+    let len = videos.len();
+    if len <= 1 {
+        return;
+    }
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    if state == 0 {
+        state = 0x9e37_79b9_7f4a_7c15;
+    }
+    for i in (1..len).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        videos.swap(i, j);
+    }
 }
 
 pub fn detect_app_language() -> String {
