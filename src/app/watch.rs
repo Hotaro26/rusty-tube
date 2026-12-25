@@ -52,65 +52,81 @@ impl YouTubeApp {
             let (stacked, up_next_col_w, player_w, player_h) = self.watch_layout_metrics(window);
             let zen_centered = self.is_zen_up_next_hidden() && !self.theater_mode;
             let snapshot = self.player.snapshot();
-            let loading_thumb = self
-                .watch_thumbnail_url
-                .as_ref()
-                .and_then(|u| self.thumbnails.get(u))
-                .cloned();
-            let show_spinner = snapshot.frame.is_none() || snapshot.is_buffering;
-
-            let player_skeleton = div()
-                .relative()
-                .map(|d| {
-                    if is_fullscreen {
-                        d.size_full()
-                    } else {
-                        d.w_full().h(player_h).rounded(px(12.))
-                    }
-                })
-                .overflow_hidden()
-                .bg(rgb(0x0f0f0f))
-                .when_some(snapshot.frame.clone(), |box_div, frame| {
-                    box_div.child(
-                        img(frame)
-                            .size_full()
-                            .when(!is_fullscreen, |i| i.rounded(px(12.)))
-                            .object_fit(if is_fullscreen {
-                                ObjectFit::Contain
-                            } else {
-                                ObjectFit::Cover
-                            }),
-                    )
-                })
-                .when(snapshot.frame.is_none(), |box_div| {
-                    box_div.when_some(loading_thumb, |inner, frame| {
-                        inner.child(
-                            img(frame)
-                                .size_full()
-                                .when(!is_fullscreen, |i| i.rounded(px(12.)))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                    })
-                })
-                .when(show_spinner, |box_div| {
-                    box_div.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .bg(rgb(0x000000).opacity(0.45))
-                            .text_color(rgb(0xffffff))
-                            .child(youtube_loading_ring("yt-watch-skeleton-loader", 46.0)),
-                    )
-                });
+            let fallback_watch = crate::youtube::WatchData {
+                detail: crate::youtube::VideoDetail {
+                    video_id: self
+                        .miniplayer_video
+                        .as_ref()
+                        .map(|v| v.video_id.clone())
+                        .unwrap_or_default(),
+                    title: self
+                        .miniplayer_video
+                        .as_ref()
+                        .map(|v| v.title.clone())
+                        .unwrap_or_default(),
+                    author: self
+                        .miniplayer_video
+                        .as_ref()
+                        .map(|v| v.author.clone())
+                        .unwrap_or_default(),
+                    channel_id: self
+                        .miniplayer_video
+                        .as_ref()
+                        .and_then(|v| v.channel_id.clone())
+                        .unwrap_or_default(),
+                    author_avatar: self
+                        .miniplayer_video
+                        .as_ref()
+                        .and_then(|v| v.avatar_url.clone()),
+                    view_count: self
+                        .miniplayer_video
+                        .as_ref()
+                        .and_then(|v| v.view_count.clone()),
+                    description: String::new(),
+                    duration_seconds: 0,
+                    is_live: self
+                        .miniplayer_video
+                        .as_ref()
+                        .is_some_and(|v| v.is_live),
+                },
+                stream_options: Vec::new(),
+                selected_video_url: None,
+                audio_url: None,
+                audio_tracks: Vec::new(),
+                related_videos: Vec::new(),
+                up_next_continuation: None,
+                comments: Vec::new(),
+                total_comments_text: None,
+                caption_tracks: Vec::new(),
+                captions: Vec::new(),
+            };
 
             if is_fullscreen {
-                return player_skeleton.into_any_element();
+                let vp_w: f32 = window.viewport_size().width.into();
+                return div()
+                    .size_full()
+                    .bg(rgb(0x000000))
+                    .child(self.render_player_viewport(
+                        &snapshot,
+                        &fallback_watch,
+                        vp_w,
+                        None,
+                        true,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element();
             }
+
+            let player_viewport = self.render_player_viewport(
+                &snapshot,
+                &fallback_watch,
+                player_w,
+                Some(player_h),
+                false,
+                window,
+                cx,
+            );
 
             let left_col = div()
                 .flex()
@@ -123,7 +139,7 @@ impl YouTubeApp {
                     }
                 })
                 .gap_4()
-                .child(player_skeleton)
+                .child(player_viewport)
                 .child(Skeleton::new().w(px(460.)).h(px(24.)).rounded(cx.theme().radius))
                 .child(
                     div()

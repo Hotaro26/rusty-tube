@@ -7941,15 +7941,6 @@ impl Render for YouTubeApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .when(!is_fullscreen_watch, |this| this.child(self.render_header(window, cx)))
-            .when(!is_fullscreen_watch, |this| {
-                this.child(
-                    div()
-                        .mx_3()
-                        .h(px(1.))
-                        .rounded_full()
-                        .bg(cx.theme().border.opacity(0.45)),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -7957,15 +7948,6 @@ impl Render for YouTubeApp {
                     .flex_1()
                     .min_h_0()
                     .when(!is_fullscreen_watch, |this| this.child(self.render_sidebar(window, cx)))
-            .when(!is_fullscreen_watch, |this| {
-                this.child(
-                    div()
-                        .my_3()
-                        .w(px(1.))
-                        .rounded_full()
-                        .bg(cx.theme().border.opacity(0.45)),
-                )
-            })
             .child(
                 div()
                     .relative()
@@ -7973,6 +7955,15 @@ impl Render for YouTubeApp {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
+                    .when(!is_fullscreen_watch, |this| {
+                        this.rounded_tl(px(14.))
+                            .border_t_1()
+                            .border_l_1()
+                            .when(self.show_notifications_button, |d| {
+                                d.rounded_tr(px(14.)).border_r_1()
+                            })
+                            .border_color(cx.theme().border.opacity(0.45))
+                    })
                     .child({
                         let hidden = if let Some(started) = self.route_entrance {
                             let span = 0.16_f32;
@@ -7997,14 +7988,7 @@ impl Render for YouTubeApp {
                     .child(self.swipe_cue.clone()),
             )
             .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
-                this.child(
-                    div()
-                        .my_3()
-                        .w(px(1.))
-                        .rounded_full()
-                        .bg(cx.theme().border.opacity(0.45)),
-                )
-                .child(self.render_notifications_sidebar(window, cx))
+                this.child(self.render_notifications_sidebar(window, cx))
             }),
             )
             .child(self.render_quick_search_modal(window, cx))
