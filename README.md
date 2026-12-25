@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/preview.jpg" alt="RustyTube Home Feed Preview" width="100%" />
+  <img src="assets/preview.png" alt="RustyTube Home Feed Preview" width="100%" />
 </p>
 
 ---
