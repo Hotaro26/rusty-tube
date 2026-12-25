@@ -2004,7 +2004,7 @@ impl YouTubeApp {
     pub fn build_diagnostics_report(&self) -> String {
         let logs = crate::captured_logs();
         format!(
-            "RustyTube Diagnostics Report\nVersion: v0.1.2\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\n\n--- Logs ---\n{}\n",
+            "RustyTube Diagnostics Report\nVersion: v0.1.3\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\n\n--- Logs ---\n{}\n",
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.default_quality_pref,
@@ -6258,7 +6258,7 @@ impl YouTubeApp {
                                                             .text_xs()
                                                             .font_medium()
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child("v0.1.2"),
+                                                            .child("v0.1.3"),
                                                     ),
                                             )
                                             .child(

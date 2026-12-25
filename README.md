@@ -9,10 +9,32 @@
 </p>
 
 <p align="center">
-  <img src="assets/preview.png" alt="RustyTube Home Feed Preview" width="100%" />
+  <img src="assets/preview.jpg" alt="RustyTube Home Feed Preview" width="100%" />
 </p>
 
 ---
+
+## Get Started
+
+Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** from [GitHub Releases](https://github.com/Hotaro26/rusty-tube/releases/latest):
+
+### Linux (`x86_64`)
+1. Download `rustytube-linux-x86_64.tar.gz` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
+2. Ensure `libmpv` (`mpv` / `libmpv2`) is installed on your system.
+3. Extract and install (or run `./youtube-gpui` directly):
+   ```bash
+   tar -xzf rustytube-linux-x86_64.tar.gz
+   cd rustytube-linux-x86_64
+   ./install.sh
+   ```
+
+### Windows (`x86_64`)
+1. Download `rustytube-windows-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
+2. Extract the archive (it already bundles `libmpv-2.dll`) and launch `youtube-gpui.exe`.
+
+### macOS (`Apple Silicon / arm64`)
+1. Download `rustytube-macos-arm64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
+2. Install `mpv` via Homebrew (`brew install mpv`), unzip, and move `RustyTube.app` to `/Applications`.
 
 ## Overview
 
@@ -63,6 +85,7 @@ src/
 | Input | Action |
 | :--- | :--- |
 | `Ctrl+K` | Open / close Quick Search |
+| `Ctrl+R` | Refresh homepage feed |
 | `Esc` | Close Quick Search or exit fullscreen |
 | `Alt+Left` / `Alt+Right` | Navigate back / forward |
 | Two-finger horizontal swipe | Navigate back / forward with edge cue |
