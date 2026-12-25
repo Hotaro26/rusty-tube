@@ -547,12 +547,18 @@ impl YouTubeApp {
                 let _ = child.kill();
                 let _ = child.wait();
             }
+            gpui_kit::component::WindowExt::push_notification(
+                window,
+                "Transcribing speech…",
+                cx,
+            );
             cx.notify();
 
             let search_input = self.search_input.clone();
+            let rt = self.yt.runtime();
             cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
                 let transcript = cx
-                    .background_spawn(async move { transcribe_voice_file(wav_path) })
+                    .background_spawn(async move { transcribe_voice_file(wav_path, rt) })
                     .await;
 
                 this.update_in(cx, |app, window, cx| match transcript {
@@ -2356,7 +2362,9 @@ impl YouTubeApp {
                     .w(px(620.))
                     .max_h(px(500.))
                     .rounded(px(18.))
-                    .bg(rgb(0x16161a).opacity(0.96 * anim_p))
+                    .backdrop_blur(px(28.0 * anim_p))
+                    .backdrop_saturate(1.4)
+                    .bg(rgb(0x16161a).opacity(0.66 * anim_p))
                     .shadow_xl()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3644,7 +3652,10 @@ impl Render for YouTubeApp {
     }
 }
 
-fn transcribe_voice_file(wav_path: &str) -> Result<String, String> {
+fn transcribe_voice_file(
+    wav_path: &str,
+    rt: Arc<tokio::runtime::Runtime>,
+) -> Result<String, String> {
     if !std::path::Path::new(wav_path).exists() {
         return Err("No audio captured from microphone".to_string());
     }
@@ -3667,7 +3678,113 @@ fn transcribe_voice_file(wav_path: &str) -> Result<String, String> {
         }
     }
 
-    Err("Voice recorded, but no local STT engine (whisper-cli / vosk-transcriber) found on PATH".to_string())
+    transcribe_with_whisper_rs(wav_path, &rt)
+}
+
+fn ensure_whisper_model(rt: &tokio::runtime::Runtime) -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+    let models_dir = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("youtube-gpui")
+        .join("models");
+    let model_path = models_dir.join("ggml-tiny.en.bin");
+    if model_path.exists() && std::fs::metadata(&model_path).is_ok_and(|m| m.len() > 1_000_000) {
+        return Ok(model_path);
+    }
+
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Failed to create models dir: {e}"))?;
+
+    let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin";
+    let bytes = rt
+        .block_on(async {
+            let resp = reqwest::get(url).await?.error_for_status()?;
+            resp.bytes().await
+        })
+        .map_err(|e| format!("Failed to download Whisper model: {e}"))?;
+
+    let tmp_path = models_dir.join("ggml-tiny.en.bin.part");
+    std::fs::write(&tmp_path, &bytes)
+        .map_err(|e| format!("Failed to write Whisper model: {e}"))?;
+    std::fs::rename(&tmp_path, &model_path)
+        .map_err(|e| format!("Failed to finalize Whisper model: {e}"))?;
+    Ok(model_path)
+}
+
+fn read_wav_16k_mono_f32(wav_path: &str) -> Result<Vec<f32>, String> {
+    let data = std::fs::read(wav_path).map_err(|e| format!("Failed to read WAV: {e}"))?;
+    if data.len() < 44 {
+        return Err("Recorded audio is empty".to_string());
+    }
+    // Locate the "data" RIFF chunk rather than assuming fixed 44-byte header
+    let mut pos = 12usize;
+    let mut pcm_start = 44usize;
+    let mut pcm_len = data.len().saturating_sub(44);
+    while pos + 8 <= data.len() {
+        let chunk_id = &data[pos..pos + 4];
+        let chunk_size = u32::from_le_bytes([
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ]) as usize;
+        if chunk_id == b"data" {
+            pcm_start = pos + 8;
+            pcm_len = chunk_size.min(data.len().saturating_sub(pcm_start));
+            break;
+        }
+        pos = pos.saturating_add(8).saturating_add(chunk_size);
+    }
+
+    let pcm = &data[pcm_start..pcm_start + pcm_len];
+    let samples: Vec<f32> = pcm
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    if samples.is_empty() {
+        return Err("No audio samples captured".to_string());
+    }
+    Ok(samples)
+}
+
+fn transcribe_with_whisper_rs(
+    wav_path: &str,
+    rt: &tokio::runtime::Runtime,
+) -> Result<String, String> {
+    let model_path = ensure_whisper_model(rt)?;
+    let samples = read_wav_16k_mono_f32(wav_path)?;
+
+    let ctx = whisper_rs::WhisperContext::new_with_params(
+        model_path
+            .to_str()
+            .ok_or_else(|| "Invalid model path".to_string())?,
+        whisper_rs::WhisperContextParameters::default(),
+    )
+    .map_err(|e| format!("Failed to load Whisper model: {e}"))?;
+
+    let mut state = ctx
+        .create_state()
+        .map_err(|e| format!("Failed to create Whisper state: {e}"))?;
+    let mut params =
+        whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some("en"));
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+
+    state
+        .full(params, &samples)
+        .map_err(|e| format!("Whisper transcription failed: {e}"))?;
+
+    let mut out = String::new();
+    for seg in state.as_iter() {
+        if let Ok(text) = seg.to_str_lossy() {
+            out.push_str(&text);
+        }
+    }
+    Ok(out.trim().to_string())
 }
 
 fn settings_file_path() -> Option<std::path::PathBuf> {

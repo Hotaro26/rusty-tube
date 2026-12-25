@@ -199,7 +199,7 @@ impl YouTubeApp {
         };
         let popup_bg = match ui_bg {
             PlayerUiBg::Solid => cx.theme().popover,
-            PlayerUiBg::Glass => Hsla::from(rgb(0x16161a)).opacity(0.84),
+            PlayerUiBg::Glass => Hsla::from(rgb(0x16161a)).opacity(0.65),
             PlayerUiBg::None => Hsla::from(rgb(0x16161a)).opacity(0.92),
         };
         let ctrl_fg = match ui_bg {
@@ -453,6 +453,9 @@ impl YouTubeApp {
                                     .h(px(38.))
                                     .rounded_full()
                                     .bg(pill_bg)
+                                    .when(ui_bg == PlayerUiBg::Glass, |s| {
+                                        s.backdrop_blur(px(22.)).backdrop_saturate(1.35)
+                                    })
                                     .when(!is_no_pill, |s| s.shadow_md())
                                     .child(
                                         div()
@@ -608,6 +611,9 @@ impl YouTubeApp {
                                     .h(px(38.))
                                     .rounded_full()
                                     .bg(pill_bg)
+                                    .when(ui_bg == PlayerUiBg::Glass, |s| {
+                                        s.backdrop_blur(px(22.)).backdrop_saturate(1.35)
+                                    })
                                     .when(!is_no_pill, |s| s.shadow_md())
                                     .child(
                                         div()
@@ -795,6 +801,9 @@ impl YouTubeApp {
                         .gap_0p5()
                         .rounded(px(10.))
                         .bg(popup_bg)
+                        .when(ui_bg == PlayerUiBg::Glass, |s| {
+                            s.backdrop_blur(px(26.)).backdrop_saturate(1.35)
+                        })
                         .shadow_xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(speeds.into_iter().enumerate().map(|(idx, spd)| {
@@ -854,6 +863,9 @@ impl YouTubeApp {
                         .gap_0p5()
                         .rounded(px(10.))
                         .bg(popup_bg)
+                        .when(ui_bg == PlayerUiBg::Glass, |s| {
+                            s.backdrop_blur(px(26.)).backdrop_saturate(1.35)
+                        })
                         .shadow_xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(watch.stream_options.iter().enumerate().map(|(idx, opt)| {
@@ -926,6 +938,9 @@ impl YouTubeApp {
                         .gap_0p5()
                         .rounded(px(12.))
                         .bg(popup_bg)
+                        .when(ui_bg == PlayerUiBg::Glass, |s| {
+                            s.backdrop_blur(px(26.)).backdrop_saturate(1.35)
+                        })
                         .shadow_xl()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when(tab == PlayerSettingsTab::Root, |menu| {

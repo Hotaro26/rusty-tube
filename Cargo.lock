@@ -696,7 +696,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "log",
- "nom",
+ "nom 8.0.0",
  "num-rational",
  "v_frame",
 ]
@@ -764,6 +764,26 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bindgen"
+version = "0.72.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+dependencies = [
+ "bitflags 2.13.2",
+ "cexpr",
+ "clang-sys",
+ "itertools 0.13.0",
+ "log",
+ "prettyplease 0.2.37",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.5",
+ "shlex 1.3.0",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "bit-set"
@@ -1057,7 +1077,16 @@ dependencies = [
  "find-msvc-tools",
  "jobserver",
  "libc",
- "shlex",
+ "shlex 2.0.1",
+]
+
+[[package]]
+name = "cexpr"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
+dependencies = [
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -1120,6 +1149,17 @@ dependencies = [
  "crypto-common",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "clang-sys"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
+dependencies = [
+ "glob",
+ "libc",
+ "libloading",
 ]
 
 [[package]]
@@ -2101,6 +2141,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
+
+[[package]]
 name = "futf"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2370,8 +2416,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "accesskit 0.24.1",
  "anyhow",
@@ -2386,13 +2431,13 @@ dependencies = [
  "futures-concurrency",
  "getrandom 0.3.4",
  "gpui-macros",
- "gpui_bench_metrics",
- "gpui_http_client",
- "gpui_refineable",
- "gpui_scheduler",
- "gpui_shared_string",
- "gpui_sum_tree",
- "gpui_util",
+ "gpui_bench_metrics 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_http_client 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_refineable 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_scheduler 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_shared_string 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_sum_tree 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
  "heapless",
  "icu_segmenter",
  "image",
@@ -2402,6 +2447,7 @@ dependencies = [
  "libc",
  "log",
  "lyon_path",
+ "naga",
  "num_cpus",
  "objc2-core-foundation",
  "objc2-core-video",
@@ -2453,7 +2499,7 @@ dependencies = [
  "gpui",
  "gpui-fast",
  "gpui-pre-macros",
- "gpui_sum_tree",
+ "gpui_sum_tree 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "html5ever",
  "image",
  "itertools 0.14.0",
@@ -2486,8 +2532,6 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc086c257e6fe82d2b71bcd895ed95fe45439878b3bc4978ed1f5498188c7920"
 dependencies = [
  "anyhow",
  "core-text",
@@ -2498,7 +2542,7 @@ dependencies = [
  "gpui-fast",
  "gpui-kit-assets",
  "gpui-pre-macros",
- "gpui_sum_tree",
+ "gpui_sum_tree 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "itertools 0.14.0",
  "jiff 1.1.1",
  "log",
@@ -2564,12 +2608,12 @@ dependencies = [
  "getrandom 0.3.4",
  "gpui-fast-macros",
  "gpui-fast-scheduler",
- "gpui_bench_metrics",
- "gpui_http_client",
- "gpui_refineable",
- "gpui_shared_string",
- "gpui_sum_tree",
- "gpui_util",
+ "gpui_bench_metrics 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_http_client 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_refineable 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_shared_string 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_sum_tree 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "heapless",
  "icu_properties",
  "icu_segmenter",
@@ -2632,7 +2676,7 @@ dependencies = [
  "etagere 0.3.1",
  "futures",
  "gpui-fast",
- "gpui_util",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "image",
  "libc",
  "log",
@@ -2663,7 +2707,7 @@ dependencies = [
  "etagere 0.3.1",
  "find-msvc-tools",
  "gpui-fast",
- "gpui_util",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "image",
  "itertools 0.14.0",
  "log",
@@ -2713,8 +2757,8 @@ dependencies = [
  "futures",
  "gpui-fast",
  "gpui-fast-wgpu",
- "gpui_http_client",
- "gpui_util",
+ "gpui_http_client 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",
  "log",
  "memmap2",
@@ -2758,7 +2802,7 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-apple",
  "gpui-fast-scheduler",
- "gpui_util",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "image",
  "itertools 0.14.0",
  "log",
@@ -2819,7 +2863,6 @@ dependencies = [
  "futures",
  "parking_lot",
  "rand 0.9.5",
- "wasm_thread",
  "web-time",
 ]
 
@@ -2836,8 +2879,8 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-scheduler",
  "gpui-fast-wgpu",
- "gpui_http_client",
- "gpui_util",
+ "gpui_http_client 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "js-sys",
  "log",
  "parking_lot",
@@ -2849,7 +2892,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm_thread",
  "web-sys",
  "web-time",
 ]
@@ -2865,7 +2907,7 @@ dependencies = [
  "cosmic-text",
  "etagere 0.3.1",
  "gpui-fast",
- "gpui_util",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "image",
  "itertools 0.14.0",
  "js-sys",
@@ -2899,7 +2941,7 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-d3d11",
  "gpui-fast-scheduler",
- "gpui_util",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "image",
  "itertools 0.14.0",
  "log",
@@ -2927,7 +2969,6 @@ dependencies = [
  "gpui-component",
  "gpui-fast",
  "gpui-fast-platform",
- "gpui-fast-web",
  "gpui-kit-assets",
  "gpui-pre-macros",
  "gpui_platform",
@@ -2958,8 +2999,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "162fc413a9240af4af03d54e03eb4d0f27854334243891dbcb53bf4a50662dfe"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -2993,10 +3033,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_bench_metrics"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
+dependencies = [
+ "anyhow",
+ "criterion",
+ "libc",
+ "perf-event2",
+]
+
+[[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0b133cb9d3240776386a31856e5d91c719bad71decc729a76a5ff71082aa902"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "gpui_derive_refineable"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3023,27 +3084,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_platform"
+name = "gpui_http_client"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7efcdfacb024cdf0e542353fb81900d74208ccf616cae844d9e7442a106d42d1"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "anyhow",
- "console_error_panic_hook",
+ "bytes",
+ "futures",
+ "http",
+ "http-body",
+ "log",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "url",
+]
+
+[[package]]
+name = "gpui_platform"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
+dependencies = [
+ "anyhow",
  "gpui",
- "gpui_platform_ios",
  "gpui_platform_linux",
  "gpui_platform_macos",
- "gpui_platform_web",
  "gpui_platform_windows",
- "gpui_renderer_wgpu",
+ "gpui_renderer_wgpu 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
 ]
 
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3055,9 +3129,10 @@ dependencies = [
  "core-text",
  "dispatch2",
  "etagere 0.2.15",
+ "foreign-types",
  "futures",
  "gpui",
- "gpui_util",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
  "image",
  "libc",
  "log",
@@ -3080,32 +3155,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "gpui_platform_ios"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68f752d40996a598e51779e512495de347f1e7320c496da2e203b7fc663e5bfd"
-dependencies = [
- "anyhow",
- "block2 0.6.2",
- "futures",
- "gpui",
- "gpui_platform_apple",
- "log",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "objc2-ui-kit",
- "parking_lot",
- "raw-window-handle",
- "uuid",
-]
-
-[[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_unix 0.22.1",
@@ -3118,9 +3170,9 @@ dependencies = [
  "filedescriptor",
  "futures",
  "gpui",
- "gpui_http_client",
- "gpui_renderer_wgpu",
- "gpui_util",
+ "gpui_http_client 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_renderer_wgpu 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
  "libc",
  "log",
  "notify-rust",
@@ -3148,8 +3200,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c824aeadb7d718d6407c7cb61912844a89e948085419446b641af737657d3afd"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_macos 0.26.3",
@@ -3164,8 +3215,8 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform_apple",
- "gpui_scheduler",
- "gpui_util",
+ "gpui_scheduler 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
  "image",
  "itertools 0.14.0",
  "log",
@@ -3196,10 +3247,10 @@ dependencies = [
  "console_error_panic_hook",
  "futures",
  "gpui",
- "gpui_http_client",
- "gpui_renderer_wgpu",
- "gpui_scheduler",
- "gpui_util",
+ "gpui_http_client 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_renderer_wgpu 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_scheduler 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "js-sys",
  "log",
  "parking_lot",
@@ -3211,7 +3262,6 @@ dependencies = [
  "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasm_thread",
  "web-sys",
  "web-time",
 ]
@@ -3219,8 +3269,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "accesskit 0.24.1",
  "accesskit_windows 0.34.0",
@@ -3229,8 +3278,8 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_renderer_d3d11",
- "gpui_scheduler",
- "gpui_util",
+ "gpui_scheduler 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
  "image",
  "itertools 0.14.0",
  "log",
@@ -3238,6 +3287,7 @@ dependencies = [
  "rand 0.9.5",
  "raw-window-handle",
  "smallvec",
+ "unicode-bidi",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -3251,20 +3301,27 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "924741e3deba138f55e8801224f068d6a9c9c5241f05b641d29e1a5589f9c40f"
 dependencies = [
- "gpui_derive_refineable",
+ "gpui_derive_refineable 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "gpui_refineable"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
+dependencies = [
+ "gpui_derive_refineable 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
 ]
 
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "anyhow",
  "etagere 0.2.15",
  "find-msvc-tools",
  "gpui",
- "gpui_util",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
  "image",
  "itertools 0.14.0",
  "log",
@@ -3283,8 +3340,7 @@ dependencies = [
  "cosmic-text",
  "etagere 0.2.15",
  "gpui",
- "gpui_util",
- "image",
+ "gpui_util 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "itertools 0.14.0",
  "js-sys",
  "log",
@@ -3298,6 +3354,37 @@ dependencies = [
  "unicode-segmentation",
  "web-sys",
  "wgpu",
+]
+
+[[package]]
+name = "gpui_renderer_wgpu"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "cosmic-text",
+ "etagere 0.2.15",
+ "gpui",
+ "gpui_util 0.3.0 (git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35)",
+ "image",
+ "itertools 0.14.0",
+ "js-sys",
+ "log",
+ "parking_lot",
+ "profiling",
+ "raw-window-handle",
+ "skrifa 0.44.0",
+ "smallvec",
+ "swash",
+ "tiny-skia",
+ "ttf-parser",
+ "unicode-bidi",
+ "unicode-segmentation",
+ "web-sys",
+ "web-time",
+ "wgpu",
+ "yeslogic-fontconfig-sys",
  "zed-font-kit 0.3.0",
 ]
 
@@ -3313,7 +3400,20 @@ dependencies = [
  "futures",
  "parking_lot",
  "rand 0.9.5",
- "wasm_thread",
+ "web-time",
+]
+
+[[package]]
+name = "gpui_scheduler"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
+dependencies = [
+ "async-task",
+ "backtrace",
+ "flume",
+ "futures",
+ "parking_lot",
+ "rand 0.9.5",
  "web-time",
 ]
 
@@ -3322,6 +3422,16 @@ name = "gpui_shared_string"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c978d41b4790e369ce7b8162a99d4a37eca58e289058caeef73f3d5fe1a2d4c"
+dependencies = [
+ "schemars",
+ "serde",
+ "smol_str",
+]
+
+[[package]]
+name = "gpui_shared_string"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "schemars",
  "serde",
@@ -3339,10 +3449,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_sum_tree"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
+dependencies = [
+ "heapless",
+ "rayon",
+]
+
+[[package]]
 name = "gpui_util"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a095d367b36e56d5923ca5fbae008dc35a9b59d18469e00b5847a1a1ca5d90aa"
+dependencies = [
+ "anyhow",
+ "log",
+ "rustc-hash 2.1.5",
+ "which",
+]
+
+[[package]]
+name = "gpui_util"
+version = "0.3.0"
+source = "git+https://github.com/sonorahq/gpui?rev=db57a0a9606b454484316940813be1b80ab10b35#db57a0a9606b454484316940813be1b80ab10b35"
 dependencies = [
  "anyhow",
  "log",
@@ -4553,6 +4683,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4695,6 +4831,16 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
+]
 
 [[package]]
 name = "nom"
@@ -5782,6 +5928,16 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prettyplease"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
@@ -5881,7 +6037,7 @@ dependencies = [
  "log",
  "multimap",
  "petgraph",
- "prettyplease",
+ "prettyplease 0.3.0",
  "prost",
  "prost-types",
  "regex",
@@ -7092,6 +7248,12 @@ checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
  "dirs 6.0.0",
 ]
+
+[[package]]
+name = "shlex"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "shlex"
@@ -8327,18 +8489,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasm_thread"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7516db7f32decdadb1c3b8deb1b7d78b9df7606c5cc2f6241737c2ab3a0258e"
-dependencies = [
- "futures",
- "js-sys",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "wayland-backend"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8694,6 +8844,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02dcfab1bfc27ac683a5d3575510a6790986484b7ff56ccfc0aece0ec490f7db"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "whisper-rs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2088172d00f936c348d6a72f488dc2660ab3f507263a195df308a3c2383229f6"
+dependencies = [
+ "whisper-rs-sys",
+]
+
+[[package]]
+name = "whisper-rs-sys"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6986c0fe081241d391f09b9a071fbcbb59720c3563628c3c829057cf69f2a56f"
+dependencies = [
+ "bindgen",
+ "cfg-if",
+ "cmake",
+ "fs_extra",
+ "semver",
 ]
 
 [[package]]
@@ -9426,6 +9598,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "whisper-rs",
 ]
 
 [[package]]
