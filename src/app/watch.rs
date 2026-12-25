@@ -1,0 +1,734 @@
+use crate::app::YouTubeApp;
+use crate::app::cards::{render_avatar, render_compact_video_row};
+use crate::player::format_duration;
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::slider::Slider;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
+    img, prelude::FluentBuilder as _, px, rgb,
+};
+
+impl YouTubeApp {
+    pub fn render_watch_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.watch_loading && self.watch_data.is_none() {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .p_6()
+                .gap_4()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(460.))
+                        .rounded(cx.theme().radius_lg)
+                        .overflow_hidden()
+                        .child(Skeleton::new().w_full().h_full()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Spinner::new())
+                        .child("Loading video and streams from InnerTube…"),
+                )
+                .into_any_element();
+        }
+
+        if let Some(err) = &self.watch_error {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .gap_3()
+                .p_8()
+                .child(
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .text_color(cx.theme().danger)
+                        .child("Could not load video"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(err.clone()),
+                )
+                .child(
+                    Button::new("watch-back-home")
+                        .label("Back to Home")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.navigate_home(cx);
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let Some(watch) = self.watch_data.clone() else {
+            return div().into_any_element();
+        };
+
+        let snapshot = self.player.snapshot();
+        let theater = self.theater_mode;
+
+        // Compute natural 16:9 video height from available viewport width.
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let sidebar_w: f32 = if self.sidebar_collapsed { 56.0 } else { 220.0 };
+        let up_next_w: f32 = if theater { 0.0 } else { 384.0 + 24.0 };
+        let padding_w: f32 = 40.0;
+        let player_w = (viewport_w - sidebar_w - up_next_w - padding_w).max(480.0);
+        let player_height = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
+
+        let player_viewport = self.render_player_viewport(&snapshot, &watch, player_height, cx);
+        let metadata_and_comments = self.render_watch_metadata(&watch, cx);
+        let related_column = self.render_up_next(&watch, cx);
+
+        div()
+            .id("watch-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .when(theater, |s| s.flex_col())
+                    .when(!theater, |s| s.flex_row().items_start())
+                    .gap_6()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_4()
+                            .child(player_viewport)
+                            .child(metadata_and_comments),
+                    )
+                    .child(
+                        div()
+                            .when(theater, |s| s.w_full())
+                            .when(!theater, |s| s.w(px(380.)).flex_shrink_0())
+                            .child(related_column),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_player_viewport(
+        &self,
+        snapshot: &crate::player::PlayerSnapshot,
+        watch: &crate::youtube::WatchData,
+        height: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pos_str = format_duration(snapshot.position_secs);
+        let dur_secs = if snapshot.duration_secs > 0.0 {
+            snapshot.duration_secs
+        } else {
+            watch.detail.duration_seconds as f64
+        };
+        let dur_str = format_duration(dur_secs);
+        let is_playing = snapshot.is_playing;
+        let is_muted = snapshot.muted;
+        let speed_label = format!("{}x", snapshot.speed);
+        let quality_label = self.selected_quality.clone();
+        let next_video = watch.related_videos.first().cloned();
+
+        div()
+            .id("youtube-player-box")
+            .relative()
+            .w_full()
+            .h(height)
+            .rounded(cx.theme().radius_lg)
+            .overflow_hidden()
+            .bg(rgb(0x000000))
+            .child(
+                div()
+                    .id("video-surface-click")
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.player.toggle_play();
+                        cx.notify();
+                    }))
+                    .when_some(snapshot.frame.clone(), |this, frame| {
+                        this.child(
+                            img(frame)
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .when(snapshot.frame.is_none(), |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_2()
+                                .text_color(rgb(0xffffff))
+                                .child(Spinner::new())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .child(if snapshot.is_loading {
+                                            "Buffering stream…".to_string()
+                                        } else if let Some(err) = &snapshot.error {
+                                            err.clone()
+                                        } else {
+                                            "Starting player…".to_string()
+                                        }),
+                                ),
+                        )
+                    }),
+            )
+            // Center play badge when paused
+            .when(!is_playing && !snapshot.is_loading && snapshot.frame.is_some(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("player-center-play")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(64.))
+                                .h(px(64.))
+                                .rounded_full()
+                                .bg(rgb(0x000000).opacity(0.65))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(0xff0033).opacity(0.9)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.player.toggle_play();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(LucideIcon::Play)
+                                        .size(px(28.))
+                                        .text_color(rgb(0xffffff)),
+                                ),
+                        ),
+                )
+            })
+            // Bottom YouTube-style overlay control bar
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3p5()
+                    .pb_2p5()
+                    .pt_5()
+                    .bg(rgb(0x000000).opacity(0.75))
+                    // Seek bar
+                    .child(Slider::new(&self.seek_slider).w_full())
+                    // Control buttons row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("player-play-pause")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(34.))
+                                            .h(px(34.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.player.toggle_play();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(if is_playing {
+                                                    LucideIcon::Pause
+                                                } else {
+                                                    LucideIcon::Play
+                                                })
+                                                .size(px(18.))
+                                                .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .when_some(next_video, |this, next| {
+                                        this.child(
+                                            div()
+                                                .id("player-next")
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(34.))
+                                                .h(px(34.))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.open_video(next.clone(), window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(LucideIcon::SkipForward)
+                                                        .size(px(18.))
+                                                        .text_color(rgb(0xffffff)),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("player-mute")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(34.))
+                                            .h(px(34.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let muted = this.player.snapshot().muted;
+                                                this.player.set_mute(!muted);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(if is_muted {
+                                                    LucideIcon::VolumeX
+                                                } else {
+                                                    LucideIcon::Volume2
+                                                })
+                                                .size(px(18.))
+                                                .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(82.))
+                                            .px_1()
+                                            .child(Slider::new(&self.volume_slider).w_full()),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_2()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(rgb(0xffffff))
+                                            .child(format!("{pos_str} / {dur_str}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("player-speed")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(cx.theme().radius)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(rgb(0xffffff))
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let speeds = [1.0, 1.25, 1.5, 2.0, 0.5, 0.75];
+                                                let cur = this.player.snapshot().speed;
+                                                let idx = speeds
+                                                    .iter()
+                                                    .position(|&s| (s - cur).abs() < 0.05)
+                                                    .unwrap_or(0);
+                                                let next = speeds[(idx + 1) % speeds.len()];
+                                                this.player.set_speed(next);
+                                                cx.notify();
+                                            }))
+                                            .child(speed_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("player-quality")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(cx.theme().radius)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(rgb(0xffffff))
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_quality(cx);
+                                            }))
+                                            .child(quality_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("player-theater")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(34.))
+                                            .h(px(34.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.theater_mode = !this.theater_mode;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(if self.theater_mode {
+                                                    LucideIcon::Minimize
+                                                } else {
+                                                    LucideIcon::Maximize
+                                                })
+                                                .size(px(17.))
+                                                .text_color(rgb(0xffffff)),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_watch_metadata(
+        &self,
+        watch: &crate::youtube::WatchData,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let detail = &watch.detail;
+        let avatar = detail
+            .author_avatar
+            .as_ref()
+            .and_then(|u| self.thumbnails.get(u));
+        let initial = detail
+            .author
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "C".to_string());
+        let is_subscribed = self.subscribed_channels.contains(&detail.channel_id);
+        let is_liked = self.liked_videos.contains(&detail.video_id);
+        let video_id = detail.video_id.clone();
+        let channel_id = detail.channel_id.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            // Title
+            .child(
+                div()
+                    .text_xl()
+                    .font_bold()
+                    .text_color(cx.theme().foreground)
+                    .child(detail.title.clone()),
+            )
+            // Channel & actions bar
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(render_avatar(avatar, &initial, 40.0, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child(detail.author.clone()),
+                                    )
+                                    .when_some(detail.view_count.clone(), |this, views| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!("{views} views")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new("watch-subscribe")
+                                    .when(!is_subscribed, |b| b.primary())
+                                    .when(is_subscribed, |b| b.outline())
+                                    .small()
+                                    .label(if is_subscribed {
+                                        "Subscribed"
+                                    } else {
+                                        "Subscribe"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.subscribed_channels.contains(&channel_id) {
+                                            this.subscribed_channels.remove(&channel_id);
+                                        } else {
+                                            this.subscribed_channels.insert(channel_id.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("watch-like")
+                                    .when(is_liked, |b| b.primary())
+                                    .when(!is_liked, |b| b.outline())
+                                    .small()
+                                    .icon(LucideIcon::ThumbsUp)
+                                    .label(if is_liked { "Liked" } else { "Like" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.liked_videos.contains(&video_id) {
+                                            this.liked_videos.remove(&video_id);
+                                        } else {
+                                            this.liked_videos.insert(video_id.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("watch-copy-url")
+                                    .outline()
+                                    .small()
+                                    .icon(LucideIcon::Share2)
+                                    .label("Copy Link")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(w) = &this.watch_data {
+                                            let url = format!(
+                                                "https://www.youtube.com/watch?v={}",
+                                                w.detail.video_id
+                                            );
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(url),
+                                            );
+                                            gpui_kit::component::WindowExt::push_notification(
+                                                window,
+                                                "Video link copied to clipboard",
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            // Expandable description card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(cx.theme().radius_lg)
+                    .bg(cx.theme().secondary.opacity(0.6))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().foreground)
+                            .when(!self.description_expanded, |s| s.line_clamp(3))
+                            .child(if detail.description.is_empty() {
+                                "No description available.".to_string()
+                            } else {
+                                detail.description.clone()
+                            }),
+                    )
+                    .child(
+                        div().flex().justify_start().child(
+                            Button::new("toggle-description")
+                                .ghost()
+                                .xsmall()
+                                .label(if self.description_expanded {
+                                    "Show less"
+                                } else {
+                                    "Show more"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.description_expanded = !this.description_expanded;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            // Comments section
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child(
+                                watch
+                                    .total_comments_text
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{} Comments", watch.comments.len())),
+                            ),
+                    )
+                    .children(watch.comments.iter().map(|comment| {
+                        let c_avatar = comment
+                            .avatar_url
+                            .as_ref()
+                            .and_then(|u| self.thumbnails.get(u));
+                        let c_init = comment
+                            .author
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "U".to_string());
+
+                        div()
+                            .id(SharedString::from(format!("comment-{}", comment.id)))
+                            .flex()
+                            .flex_row()
+                            .gap_3()
+                            .items_start()
+                            .child(render_avatar(c_avatar, &c_init, 32.0, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(comment.author.clone()),
+                                            )
+                                            .when_some(
+                                                comment.published_time.clone(),
+                                                |this, t| {
+                                                    this.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(t),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(cx.theme().foreground)
+                                            .child(comment.text.clone()),
+                                    )
+                                    .when_some(comment.like_count.clone(), |this, likes| {
+                                        this.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(
+                                                    Icon::new(LucideIcon::ThumbsUp)
+                                                        .size(px(12.)),
+                                                )
+                                                .child(likes),
+                                        )
+                                    }),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_up_next(
+        &self,
+        watch: &crate::youtube::WatchData,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(cx.theme().foreground)
+                    .px_1p5()
+                    .child("Up next"),
+            )
+            .children(watch.related_videos.iter().map(|video| {
+                let thumb = video
+                    .thumbnail_url
+                    .as_ref()
+                    .and_then(|u| self.thumbnails.get(u));
+                let v = video.clone();
+                render_compact_video_row(
+                    "up-next",
+                    video,
+                    thumb,
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_video(v.clone(), window, cx);
+                    }),
+                    cx,
+                )
+            }))
+            .into_any_element()
+    }
+}

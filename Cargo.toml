@@ -1,0 +1,20 @@
+[package]
+name = "youtube-gpui"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+gpui-kit = "1.1.0"
+innertube-rs = "0.14.1"
+libmpv-sys = "3.1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+anyhow = "1"
+smallvec = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"

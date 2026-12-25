@@ -1,0 +1,462 @@
+use gpui_kit::RenderImage;
+use smallvec::smallvec;
+use image::{Frame, RgbaImage};
+use libmpv_sys::{
+    mpv_command, mpv_create, mpv_destroy, mpv_event_id_MPV_EVENT_END_FILE,
+    mpv_event_id_MPV_EVENT_FILE_LOADED, mpv_event_id_MPV_EVENT_NONE, mpv_format_MPV_FORMAT_DOUBLE,
+    mpv_format_MPV_FORMAT_FLAG, mpv_get_property, mpv_handle, mpv_initialize, mpv_render_context,
+    mpv_render_context_create, mpv_render_context_free, mpv_render_context_render,
+    mpv_render_context_set_update_callback, mpv_render_context_update, mpv_render_param,
+    mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+    mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+    mpv_render_param_type,
+    mpv_set_option_string,
+    mpv_set_property, mpv_set_property_string, mpv_wait_event,
+};
+
+const MPV_RENDER_PARAM_SW_SIZE: mpv_render_param_type = 17;
+const MPV_RENDER_PARAM_SW_FORMAT: mpv_render_param_type = 18;
+const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
+const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
+use std::ffi::{CStr, CString, c_int, c_void};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+const RENDER_WIDTH: u32 = 1280;
+const RENDER_HEIGHT: u32 = 720;
+
+#[derive(Debug, Clone)]
+pub struct PlayerSnapshot {
+    pub frame: Option<Arc<RenderImage>>,
+    pub frame_seq: u64,
+    pub is_playing: bool,
+    pub is_loading: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub error: Option<String>,
+}
+
+impl Default for PlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            frame_seq: 0,
+            is_playing: false,
+            is_loading: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 85.0,
+            muted: false,
+            speed: 1.0,
+            error: None,
+        }
+    }
+}
+
+enum PlayerCommand {
+    Load {
+        video_url: String,
+        audio_url: Option<String>,
+    },
+    TogglePlay,
+    SetPaused(bool),
+    Seek(f64),
+    SetVolume(f64),
+    SetMute(bool),
+    SetSpeed(f64),
+    Shutdown,
+}
+
+pub struct MpvPlayer {
+    tx: mpsc::Sender<PlayerCommand>,
+    snapshot: Arc<Mutex<PlayerSnapshot>>,
+    _worker: Option<thread::JoinHandle<()>>,
+}
+
+impl MpvPlayer {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let snapshot = Arc::new(Mutex::new(PlayerSnapshot::default()));
+        let snapshot_clone = snapshot.clone();
+
+        let worker = thread::Builder::new()
+            .name("mpv-worker".to_string())
+            .spawn(move || run_mpv_worker(rx, snapshot_clone))
+            .ok();
+
+        Self {
+            tx,
+            snapshot,
+            _worker: worker,
+        }
+    }
+
+    pub fn snapshot(&self) -> PlayerSnapshot {
+        self.snapshot
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn load(&self, video_url: String, audio_url: Option<String>) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.is_loading = true;
+            guard.error = None;
+            guard.position_secs = 0.0;
+        }
+        let _ = self.tx.send(PlayerCommand::Load {
+            video_url,
+            audio_url,
+        });
+    }
+
+    pub fn toggle_play(&self) {
+        let _ = self.tx.send(PlayerCommand::TogglePlay);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.tx.send(PlayerCommand::SetPaused(paused));
+    }
+
+    pub fn seek(&self, seconds: f64) {
+        let _ = self.tx.send(PlayerCommand::Seek(seconds.max(0.0)));
+    }
+
+    pub fn set_volume(&self, volume: f64) {
+        let _ = self.tx.send(PlayerCommand::SetVolume(volume.clamp(0.0, 100.0)));
+    }
+
+    pub fn set_mute(&self, muted: bool) {
+        let _ = self.tx.send(PlayerCommand::SetMute(muted));
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        let _ = self.tx.send(PlayerCommand::SetSpeed(speed.clamp(0.25, 2.0)));
+    }
+}
+
+impl Drop for MpvPlayer {
+    fn drop(&mut self) {
+        let _ = self.tx.send(PlayerCommand::Shutdown);
+    }
+}
+
+unsafe extern "C" fn on_mpv_render_update(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let flag = unsafe { &*(ctx as *const AtomicBool) };
+        flag.store(true, Ordering::Release);
+    }
+}
+
+fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerSnapshot>>) {
+    unsafe {
+        let mpv = mpv_create();
+        if mpv.is_null() {
+            if let Ok(mut g) = snapshot.lock() {
+                g.error = Some("Failed to create libmpv handle".to_string());
+            }
+            return;
+        }
+
+        set_opt(mpv, "vo", "libmpv");
+        set_opt(mpv, "ao", "pipewire,pulse,alsa,auto");
+        set_opt(mpv, "hwdec", "auto-safe");
+        set_opt(mpv, "ytdl", "no");
+        set_opt(mpv, "keep-open", "yes");
+        set_opt(mpv, "cache", "yes");
+        set_opt(mpv, "demuxer-max-bytes", "64M");
+        set_opt(mpv, "volume", "85");
+        set_opt(mpv, "mute", "no");
+        set_opt(
+            mpv,
+            "user-agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        );
+
+        if mpv_initialize(mpv) < 0 {
+            if let Ok(mut g) = snapshot.lock() {
+                g.error = Some("Failed to initialize libmpv".to_string());
+            }
+            mpv_destroy(mpv);
+            return;
+        }
+
+        let api_type = CString::new("sw").unwrap();
+        let mut render_params = [
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                data: api_type.as_ptr() as *mut c_void,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+
+        let mut render_ctx: *mut mpv_render_context = ptr::null_mut();
+        let rc = mpv_render_context_create(&mut render_ctx, mpv, render_params.as_mut_ptr());
+        if rc < 0 || render_ctx.is_null() {
+            if let Ok(mut g) = snapshot.lock() {
+                g.error = Some(format!("Failed to create mpv software render context ({rc})"));
+            }
+            mpv_destroy(mpv);
+            return;
+        }
+
+        let needs_render = Arc::new(AtomicBool::new(false));
+        let callback_ctx = Arc::as_ptr(&needs_render) as *mut c_void;
+        mpv_render_context_set_update_callback(
+            render_ctx,
+            Some(on_mpv_render_update),
+            callback_ctx,
+        );
+
+        let sw_format = CString::new("bgra").unwrap();
+        let stride: usize = (RENDER_WIDTH * 4) as usize;
+        let mut size_arr: [c_int; 2] = [RENDER_WIDTH as c_int, RENDER_HEIGHT as c_int];
+        let mut pending_audio_url: Option<String> = None;
+
+        'main: loop {
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    PlayerCommand::Load {
+                        video_url,
+                        audio_url,
+                    } => {
+                        pending_audio_url = audio_url;
+                        run_cmd(mpv, &["loadfile", &video_url, "replace"]);
+                        set_prop_flag(mpv, "pause", false);
+                    }
+                    PlayerCommand::TogglePlay => {
+                        let paused = get_prop_flag(mpv, "pause").unwrap_or(false);
+                        set_prop_flag(mpv, "pause", !paused);
+                    }
+                    PlayerCommand::SetPaused(paused) => {
+                        set_prop_flag(mpv, "pause", paused);
+                    }
+                    PlayerCommand::Seek(secs) => {
+                        let target = format!("{secs:.3}");
+                        run_cmd(mpv, &["seek", &target, "absolute"]);
+                    }
+                    PlayerCommand::SetVolume(vol) => {
+                        set_prop_double(mpv, "volume", vol);
+                    }
+                    PlayerCommand::SetMute(muted) => {
+                        set_prop_flag(mpv, "mute", muted);
+                    }
+                    PlayerCommand::SetSpeed(speed) => {
+                        set_prop_double(mpv, "speed", speed);
+                    }
+                    PlayerCommand::Shutdown => break 'main,
+                }
+            }
+
+            loop {
+                let ev = mpv_wait_event(mpv, 0.0);
+                if ev.is_null() {
+                    break;
+                }
+                let ev_ref = &*ev;
+                if ev_ref.event_id == mpv_event_id_MPV_EVENT_NONE {
+                    break;
+                }
+                if ev_ref.event_id == mpv_event_id_MPV_EVENT_FILE_LOADED {
+                    if let Some(audio) = pending_audio_url.take() {
+                        run_cmd(mpv, &["audio-add", &audio, "select"]);
+                    }
+                    if let Ok(mut g) = snapshot.lock() {
+                        g.is_loading = false;
+                        g.is_playing = true;
+                        g.error = None;
+                    }
+                } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_END_FILE {
+                    if let Ok(mut g) = snapshot.lock() {
+                        g.is_loading = false;
+                        g.is_playing = false;
+                    }
+                }
+            }
+
+            if needs_render.swap(false, Ordering::AcqRel) {
+                let flags = mpv_render_context_update(render_ctx);
+                if flags != 0 {
+                    let mut buf = vec![0u8; (RENDER_WIDTH * RENDER_HEIGHT * 4) as usize];
+                    let mut params = [
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_SW_SIZE,
+                            data: size_arr.as_mut_ptr() as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_SW_FORMAT,
+                            data: sw_format.as_ptr() as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_SW_STRIDE,
+                            data: (&stride as *const usize) as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: MPV_RENDER_PARAM_SW_POINTER,
+                            data: buf.as_mut_ptr() as *mut c_void,
+                        },
+                        mpv_render_param {
+                            type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                            data: ptr::null_mut(),
+                        },
+                    ];
+
+                    if mpv_render_context_render(render_ctx, params.as_mut_ptr()) >= 0 {
+                        if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, buf) {
+                            let img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+                            if let Ok(mut g) = snapshot.lock() {
+                                g.frame = Some(img);
+                                g.frame_seq = g.frame_seq.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let paused = get_prop_flag(mpv, "pause").unwrap_or(true);
+            let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
+            let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
+            let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
+            let muted = get_prop_flag(mpv, "mute").unwrap_or(false);
+            let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
+
+            if let Ok(mut g) = snapshot.lock() {
+                g.is_playing = !paused && dur > 0.0;
+                g.position_secs = pos;
+                g.duration_secs = dur;
+                g.volume = vol;
+                g.muted = muted;
+                g.speed = speed;
+            }
+
+            thread::sleep(Duration::from_millis(16));
+        }
+
+        mpv_render_context_set_update_callback(render_ctx, None, ptr::null_mut());
+        mpv_render_context_free(render_ctx);
+        mpv_destroy(mpv);
+    }
+}
+
+unsafe fn set_opt(mpv: *mut mpv_handle, key: &str, val: &str) {
+    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
+        unsafe {
+            mpv_set_option_string(mpv, k.as_ptr(), v.as_ptr());
+        }
+    }
+}
+
+unsafe fn set_prop_str(mpv: *mut mpv_handle, key: &str, val: &str) {
+    if let (Ok(k), Ok(v)) = (CString::new(key), CString::new(val)) {
+        unsafe {
+            mpv_set_property_string(mpv, k.as_ptr(), v.as_ptr());
+        }
+    }
+}
+
+unsafe fn set_prop_flag(mpv: *mut mpv_handle, key: &str, val: bool) {
+    if let Ok(k) = CString::new(key) {
+        let mut flag: c_int = if val { 1 } else { 0 };
+        unsafe {
+            mpv_set_property(
+                mpv,
+                k.as_ptr(),
+                mpv_format_MPV_FORMAT_FLAG,
+                (&mut flag as *mut c_int) as *mut c_void,
+            );
+        }
+    }
+}
+
+unsafe fn set_prop_double(mpv: *mut mpv_handle, key: &str, mut val: f64) {
+    if let Ok(k) = CString::new(key) {
+        unsafe {
+            mpv_set_property(
+                mpv,
+                k.as_ptr(),
+                mpv_format_MPV_FORMAT_DOUBLE,
+                (&mut val as *mut f64) as *mut c_void,
+            );
+        }
+    }
+}
+
+unsafe fn get_prop_flag(mpv: *mut mpv_handle, key: &str) -> Option<bool> {
+    let k = CString::new(key).ok()?;
+    let mut flag: c_int = 0;
+    let rc = unsafe {
+        mpv_get_property(
+            mpv,
+            k.as_ptr(),
+            mpv_format_MPV_FORMAT_FLAG,
+            (&mut flag as *mut c_int) as *mut c_void,
+        )
+    };
+    if rc >= 0 { Some(flag != 0) } else { None }
+}
+
+unsafe fn get_prop_double(mpv: *mut mpv_handle, key: &str) -> Option<f64> {
+    let k = CString::new(key).ok()?;
+    let mut val: f64 = 0.0;
+    let rc = unsafe {
+        mpv_get_property(
+            mpv,
+            k.as_ptr(),
+            mpv_format_MPV_FORMAT_DOUBLE,
+            (&mut val as *mut f64) as *mut c_void,
+        )
+    };
+    if rc >= 0 { Some(val) } else { None }
+}
+
+unsafe fn run_cmd(mpv: *mut mpv_handle, args: &[&str]) {
+    let cstrings: Vec<CString> = args
+        .iter()
+        .filter_map(|s| CString::new(*s).ok())
+        .collect();
+    if cstrings.len() != args.len() {
+        return;
+    }
+    let mut ptrs: Vec<*const std::os::raw::c_char> =
+        cstrings.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(ptr::null());
+    unsafe {
+        mpv_command(mpv, ptrs.as_mut_ptr());
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+#[allow(dead_code)]
+fn _cstr_unused(_c: &CStr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::format_duration;
+
+    #[test]
+    fn formats_seconds_and_hours() {
+        assert_eq!(format_duration(0.0), "0:00");
+        assert_eq!(format_duration(65.0), "1:05");
+        assert_eq!(format_duration(3661.0), "1:01:01");
+    }
+}

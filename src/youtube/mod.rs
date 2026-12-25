@@ -1,0 +1,599 @@
+use anyhow::{Context as _, Result};
+use gpui_kit::RenderImage;
+use smallvec::smallvec;
+use image::Frame;
+use innertube_rs::{
+    FormatFilter, FormatType, HomeFeed, Innertube, QualityPreference, SearchResultItem,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OnceCell};
+
+#[derive(Debug, Clone)]
+pub struct CategoryChip {
+    pub text: String,
+    pub params: Option<String>,
+    pub is_selected: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoSummary {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub channel_id: Option<String>,
+    pub duration: Option<String>,
+    pub view_count: Option<String>,
+    pub published_time: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_live: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamOption {
+    pub label: String,
+    pub url: String,
+    pub height: u32,
+    pub is_muxed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoDetail {
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub channel_id: String,
+    pub author_avatar: Option<String>,
+    pub view_count: Option<String>,
+    pub description: String,
+    pub duration_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommentItem {
+    pub id: String,
+    pub author: String,
+    pub avatar_url: Option<String>,
+    pub text: String,
+    pub published_time: Option<String>,
+    pub like_count: Option<String>,
+    pub is_pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HomeData {
+    pub chips: Vec<CategoryChip>,
+    pub videos: Vec<VideoSummary>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchData {
+    pub detail: VideoDetail,
+    pub stream_options: Vec<StreamOption>,
+    pub selected_video_url: Option<String>,
+    pub audio_url: Option<String>,
+    pub related_videos: Vec<VideoSummary>,
+    pub comments: Vec<CommentItem>,
+    pub total_comments_text: Option<String>,
+}
+
+pub struct YouTubeService {
+    runtime: Arc<tokio::runtime::Runtime>,
+    client: Arc<OnceCell<Arc<Innertube>>>,
+    http: reqwest::Client,
+    image_cache: Arc<Mutex<HashMap<String, Arc<RenderImage>>>>,
+}
+
+impl YouTubeService {
+    pub fn new() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(4)
+            .build()
+            .context("Failed to create tokio runtime")?;
+
+        let http = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+            .build()
+            .context("Failed to create HTTP client")?;
+
+        Ok(Self {
+            runtime: Arc::new(runtime),
+            client: Arc::new(OnceCell::new()),
+            http,
+            image_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn runtime(&self) -> Arc<tokio::runtime::Runtime> {
+        self.runtime.clone()
+    }
+
+    async fn innertube(cell: &OnceCell<Arc<Innertube>>) -> Result<Arc<Innertube>> {
+        let yt = cell
+            .get_or_try_init(|| async {
+                let client = Innertube::new()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to initialize InnerTube: {e}"))?;
+                Ok::<_, anyhow::Error>(Arc::new(client))
+            })
+            .await?;
+        Ok(yt.clone())
+    }
+
+    pub fn fetch_home_blocking(&self, params: Option<String>) -> Result<HomeData> {
+        let cell = self.client.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&cell).await?;
+            let feed: HomeFeed = yt
+                .get_home_feed(params.as_deref())
+                .await
+                .unwrap_or_default();
+
+            let mut chips: Vec<CategoryChip> = feed
+                .filter_chips
+                .into_iter()
+                .map(|c| CategoryChip {
+                    text: c.text,
+                    params: c.params,
+                    is_selected: c.is_selected,
+                })
+                .collect();
+
+            let mut videos: Vec<VideoSummary> = feed
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty())
+                .map(|v| VideoSummary {
+                    video_id: v.id,
+                    title: v.title,
+                    author: v
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                    duration: v.duration,
+                    view_count: v.view_count,
+                    published_time: v.published_time,
+                    thumbnail_url: v
+                        .thumbnails
+                        .thumbnails
+                        .last()
+                        .or_else(|| v.thumbnails.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: v
+                        .author
+                        .as_ref()
+                        .and_then(|a| a.thumbnails.thumbnails.last())
+                        .map(|t| normalize_url(&t.url)),
+                    is_live: v.is_live,
+                })
+                .collect();
+
+            // Unauthenticated YouTube home feed often returns 0 videos;
+            // fall back to Trending (and then a discovery search) so Home is populated.
+            if videos.is_empty() && params.is_none() {
+                if let Ok(trending) = yt.get_trending(None).await {
+                    videos = trending
+                        .videos
+                        .into_iter()
+                        .filter(|v| !v.id.is_empty())
+                        .map(|v| VideoSummary {
+                            video_id: v.id,
+                            title: v.title,
+                            author: v
+                                .author
+                                .as_ref()
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| "Unknown".to_string()),
+                            channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                            duration: v.duration,
+                            view_count: v.view_count,
+                            published_time: v.published_time,
+                            thumbnail_url: v
+                                .thumbnails
+                                .thumbnails
+                                .last()
+                                .or_else(|| v.thumbnails.thumbnails.first())
+                                .map(|t| normalize_url(&t.url)),
+                            avatar_url: v
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.thumbnails.thumbnails.last())
+                                .map(|t| normalize_url(&t.url)),
+                            is_live: v.is_live,
+                        })
+                        .collect();
+                }
+            }
+
+            if videos.is_empty() && params.is_none() {
+                if let Ok(results) = yt.search("popular videos", None).await {
+                    videos = results
+                        .items
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            SearchResultItem::Video(v) => Some(VideoSummary {
+                                video_id: v.video_id,
+                                title: v.title,
+                                author: v.author,
+                                channel_id: Some(v.channel_id),
+                                duration: v.duration,
+                                view_count: v.view_count,
+                                published_time: v.published_time,
+                                thumbnail_url: v
+                                    .thumbnails
+                                    .last()
+                                    .or_else(|| v.thumbnails.first())
+                                    .map(|t| normalize_url(&t.url)),
+                                avatar_url: None,
+                                is_live: false,
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                }
+            }
+
+            if chips.is_empty() {
+                chips = [
+                    "All", "Music", "Gaming", "Tech", "News", "Live", "Podcasts", "Science",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| CategoryChip {
+                    text: label.to_string(),
+                    params: if i == 0 {
+                        None
+                    } else {
+                        Some(format!("search:{label}"))
+                    },
+                    is_selected: i == 0,
+                })
+                .collect();
+            }
+
+            Ok(HomeData { chips, videos })
+        })
+    }
+
+    pub fn fetch_trending_blocking(&self) -> Result<Vec<VideoSummary>> {
+        let cell = self.client.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&cell).await?;
+            let feed = yt
+                .get_trending(None)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load trending feed: {e}"))?;
+
+            let videos = feed
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty())
+                .map(|v| VideoSummary {
+                    video_id: v.id,
+                    title: v.title,
+                    author: v
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                    duration: v.duration,
+                    view_count: v.view_count,
+                    published_time: v.published_time,
+                    thumbnail_url: v
+                        .thumbnails
+                        .thumbnails
+                        .last()
+                        .or_else(|| v.thumbnails.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: v
+                        .author
+                        .as_ref()
+                        .and_then(|a| a.thumbnails.thumbnails.last())
+                        .map(|t| normalize_url(&t.url)),
+                    is_live: v.is_live,
+                })
+                .collect();
+
+            Ok(videos)
+        })
+    }
+
+    pub fn search_blocking(&self, query: String) -> Result<Vec<VideoSummary>> {
+        let cell = self.client.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&cell).await?;
+            let results = yt
+                .search(&query, None)
+                .await
+                .map_err(|e| anyhow::anyhow!("Search failed: {e}"))?;
+
+            let videos = results
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    SearchResultItem::Video(v) => Some(VideoSummary {
+                        video_id: v.video_id,
+                        title: v.title,
+                        author: v.author,
+                        channel_id: Some(v.channel_id),
+                        duration: v.duration,
+                        view_count: v.view_count,
+                        published_time: v.published_time,
+                        thumbnail_url: v
+                            .thumbnails
+                            .last()
+                            .or_else(|| v.thumbnails.first())
+                            .map(|t| normalize_url(&t.url)),
+                        avatar_url: None,
+                        is_live: false,
+                    }),
+                    _ => None,
+                })
+                .collect();
+
+            Ok(videos)
+        })
+    }
+
+    pub fn load_watch_blocking(&self, video_id: String) -> Result<WatchData> {
+        let cell = self.client.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&cell).await?;
+
+            let (info_res, next_res, comments_res) = tokio::join!(
+                yt.get_video_info(&video_id),
+                yt.get_watch_next(&video_id),
+                yt.get_comments(&video_id)
+            );
+
+            let player = info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
+            let details = player.video_details.clone();
+
+            let title = details
+                .as_ref()
+                .map(|d| d.title.clone())
+                .unwrap_or_else(|| "Untitled video".to_string());
+            let author = details
+                .as_ref()
+                .map(|d| d.author.clone())
+                .unwrap_or_else(|| "Unknown channel".to_string());
+            let channel_id = details
+                .as_ref()
+                .map(|d| d.channel_id.clone())
+                .unwrap_or_default();
+            let description = details
+                .as_ref()
+                .and_then(|d| d.short_description.clone())
+                .unwrap_or_default();
+            let view_count = details.as_ref().and_then(|d| d.view_count.clone());
+            let duration_seconds = details
+                .as_ref()
+                .and_then(|d| d.length_seconds.parse::<u64>().ok())
+                .unwrap_or(0);
+
+            let mut stream_options = Vec::new();
+            let mut audio_url = None;
+
+            if let Some(streaming) = &player.streaming_data {
+                let mut adaptive = streaming.adaptive_formats.clone();
+                adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
+
+                for fmt in &adaptive {
+                    if fmt.is_video_only() {
+                        if let Ok(url) = innertube_rs::endpoints::player::resolve_stream_url_full(
+                            fmt,
+                            &yt.player.decipherer,
+                            yt.session.po_token.as_deref(),
+                            None,
+                        ) {
+                            let height = fmt.height.unwrap_or(0);
+                            let label = fmt
+                                .quality_label
+                                .clone()
+                                .unwrap_or_else(|| format!("{height}p"));
+                            if !stream_options.iter().any(|o: &StreamOption| o.label == label) {
+                                stream_options.push(StreamOption {
+                                    label,
+                                    url,
+                                    height,
+                                    is_muxed: false,
+                                });
+                            }
+                        }
+                    } else if fmt.is_audio_only() && audio_url.is_none() {
+                        if let Ok(url) = innertube_rs::endpoints::player::resolve_stream_url_full(
+                            fmt,
+                            &yt.player.decipherer,
+                            yt.session.po_token.as_deref(),
+                            None,
+                        ) {
+                            audio_url = Some(url);
+                        }
+                    }
+                }
+
+                for fmt in &streaming.formats {
+                    if let Ok(url) = innertube_rs::endpoints::player::resolve_stream_url_full(
+                        fmt,
+                        &yt.player.decipherer,
+                        yt.session.po_token.as_deref(),
+                        None,
+                    ) {
+                        let height = fmt.height.unwrap_or(0);
+                        let label = fmt
+                            .quality_label
+                            .clone()
+                            .unwrap_or_else(|| format!("{height}p"));
+                        if !stream_options.iter().any(|o| o.label == label) {
+                            stream_options.push(StreamOption {
+                                label,
+                                url,
+                                height,
+                                is_muxed: true,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if stream_options.is_empty() {
+                let filter = FormatFilter {
+                    format_type: FormatType::AudioVideo,
+                    quality: QualityPreference::Highest,
+                    container: None,
+                };
+                if let Ok(url) = yt.get_stream_url(&video_id, &filter).await {
+                    stream_options.push(StreamOption {
+                        label: "Auto".to_string(),
+                        url,
+                        height: 720,
+                        is_muxed: true,
+                    });
+                }
+            }
+
+            if audio_url.is_none() {
+                let audio_filter = FormatFilter {
+                    format_type: FormatType::AudioOnly,
+                    quality: QualityPreference::Highest,
+                    container: None,
+                };
+                audio_url = yt.get_stream_url(&video_id, &audio_filter).await.ok();
+            }
+
+            // Prefer muxed AudioVideo if no separate audio_url could be resolved,
+            // otherwise prefer crisp 720p/1080p stream + separate audio-add.
+            let selected_video_url = if audio_url.is_some() {
+                stream_options
+                    .iter()
+                    .find(|s| s.height <= 1080 && s.height >= 480)
+                    .or_else(|| stream_options.first())
+                    .map(|s| s.url.clone())
+            } else {
+                stream_options
+                    .iter()
+                    .find(|s| s.is_muxed)
+                    .or_else(|| stream_options.first())
+                    .map(|s| s.url.clone())
+            };
+
+            let (author_avatar, related_videos) = match next_res {
+                Ok(next) => {
+                    let avatar = next.current_author_avatar.map(|u| normalize_url(&u));
+                    let related = next
+                        .related_videos
+                        .into_iter()
+                        .map(|r| VideoSummary {
+                            video_id: r.video_id,
+                            title: r.title,
+                            author: r.author,
+                            channel_id: r.author_id,
+                            duration: r.duration_text,
+                            view_count: r.view_count_text,
+                            published_time: r.published_time_text,
+                            thumbnail_url: r
+                                .thumbnails
+                                .last()
+                                .or_else(|| r.thumbnails.first())
+                                .map(|t| normalize_url(&t.url)),
+                            avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
+                            is_live: r.is_live,
+                        })
+                        .collect();
+                    (avatar, related)
+                }
+                Err(_) => (None, Vec::new()),
+            };
+
+            let (comments, total_comments_text) = match comments_res {
+                Ok(c) => {
+                    let items = c
+                        .comments
+                        .into_iter()
+                        .take(30)
+                        .map(|thread| CommentItem {
+                            id: thread.comment.comment_id,
+                            author: thread.comment.author_name,
+                            avatar_url: thread
+                                .comment
+                                .author_thumbnail
+                                .map(|u| normalize_url(&u)),
+                            text: thread.comment.text,
+                            published_time: thread.comment.published_time,
+                            like_count: thread.comment.like_count_text,
+                            is_pinned: thread.comment.is_pinned,
+                        })
+                        .collect();
+                    (items, c.total_comments_text)
+                }
+                Err(_) => (Vec::new(), None),
+            };
+
+            Ok(WatchData {
+                detail: VideoDetail {
+                    video_id,
+                    title,
+                    author,
+                    channel_id,
+                    author_avatar,
+                    view_count,
+                    description,
+                    duration_seconds,
+                },
+                stream_options,
+                selected_video_url,
+                audio_url,
+                related_videos,
+                comments,
+                total_comments_text,
+            })
+        })
+    }
+
+    pub fn fetch_image_blocking(&self, url: String) -> Result<Arc<RenderImage>> {
+        let cache = self.image_cache.clone();
+        let http = self.http.clone();
+        self.runtime.block_on(async move {
+            {
+                let guard = cache.lock().await;
+                if let Some(existing) = guard.get(&url) {
+                    return Ok(existing.clone());
+                }
+            }
+
+            let resp = http
+                .get(&url)
+                .send()
+                .await
+                .context("Failed to request image")?
+                .error_for_status()
+                .context("Image HTTP error")?;
+            let bytes = resp.bytes().await.context("Failed to read image bytes")?;
+
+            let decoded = image::load_from_memory(&bytes).context("Failed to decode image")?;
+            let mut rgba = decoded.to_rgba8();
+            // GPUI RenderImage expects BGRA pixel layout.
+            for px in rgba.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+
+            let mut guard = cache.lock().await;
+            guard.insert(url, render_img.clone());
+            Ok(render_img)
+        })
+    }
+}
+
+fn normalize_url(url: &str) -> String {
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url.to_string()
+    }
+}
