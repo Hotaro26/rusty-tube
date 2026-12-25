@@ -1613,101 +1613,198 @@ impl YouTubeApp {
                         )
                     }),
             )
-            // Comments section
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pt_2()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child(
-                                watch
-                                    .total_comments_text
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{} Comments", watch.comments.len())),
-                            ),
-                    )
-                    .children(watch.comments.iter().map(|comment| {
-                        let c_avatar = comment
-                            .avatar_url
-                            .as_ref()
-                            .and_then(|u| self.thumbnails.get(u));
-                        let c_init = comment
-                            .author
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().to_string())
-                            .unwrap_or_else(|| "U".to_string());
+            // Comments section (collapsible on smaller viewports just like description)
+            .child({
+                let is_small_view = f32::from(window.viewport_size().width) < 1020.0;
+                let comments_title = watch
+                    .total_comments_text
+                    .clone()
+                    .unwrap_or_else(|| format!("{} Comments", watch.comments.len()));
 
-                        div()
-                            .id(SharedString::from(format!("comment-{}", comment.id)))
-                            .flex()
-                            .flex_row()
-                            .gap_3()
-                            .items_start()
-                            .child(render_avatar(c_avatar, &c_init, 32.0, cx))
-                            .child(
+                if is_small_view && !self.comments_expanded {
+                    let preview_comment = watch.comments.first().cloned();
+                    div()
+                        .id("comments-card")
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .p_3()
+                        .rounded(px(12.))
+                        .bg(cx.theme().secondary.opacity(0.55))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.comments_expanded = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(comments_title),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child("Show more")
+                                        .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
+                                ),
+                        )
+                        .when_some(preview_comment, |card, first| {
+                            let c_avatar = first
+                                .avatar_url
+                                .as_ref()
+                                .and_then(|u| self.thumbnails.get(u));
+                            let c_init = first
+                                .author
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "U".to_string());
+                            card.child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .flex_1()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
                                     .min_w_0()
-                                    .gap_0p5()
+                                    .child(render_avatar(c_avatar, &c_init, 22.0, cx))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(comment.author.clone()),
-                                            )
-                                            .when_some(
-                                                comment.published_time.clone(),
-                                                |this, t| {
-                                                    this.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child(t),
-                                                    )
-                                                },
-                                            ),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(first.text),
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .pt_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(comments_title),
+                                )
+                                .when(is_small_view && self.comments_expanded, |hdr| {
+                                    hdr.child(
+                                        Button::new("toggle-comments")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(LucideIcon::ChevronUp)
+                                            .label("Show less")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.comments_expanded = false;
+                                                cx.notify();
+                                            })),
                                     )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(cx.theme().foreground)
-                                            .child(comment.text.clone()),
-                                    )
-                                    .when_some(comment.like_count.clone(), |this, likes| {
-                                        this.child(
+                                }),
+                        )
+                        .children(watch.comments.iter().map(|comment| {
+                            let c_avatar = comment
+                                .avatar_url
+                                .as_ref()
+                                .and_then(|u| self.thumbnails.get(u));
+                            let c_init = comment
+                                .author
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "U".to_string());
+
+                            div()
+                                .id(SharedString::from(format!("comment-{}", comment.id)))
+                                .flex()
+                                .flex_row()
+                                .gap_3()
+                                .items_start()
+                                .child(render_avatar(c_avatar, &c_init, 32.0, cx))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
+                                                .gap_2()
                                                 .child(
-                                                    Icon::new(LucideIcon::ThumbsUp)
-                                                        .size(px(12.)),
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child(comment.author.clone()),
                                                 )
-                                                .child(likes),
+                                                .when_some(
+                                                    comment.published_time.clone(),
+                                                    |this, t| {
+                                                        this.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(cx.theme().muted_foreground)
+                                                                .child(t),
+                                                        )
+                                                    },
+                                                ),
                                         )
-                                    }),
-                            )
-                    })),
-            )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground)
+                                                .child(comment.text.clone()),
+                                        )
+                                        .when_some(comment.like_count.clone(), |this, likes| {
+                                            this.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        Icon::new(LucideIcon::ThumbsUp)
+                                                            .size(px(12.)),
+                                                    )
+                                                    .child(likes),
+                                            )
+                                        }),
+                                )
+                        }))
+                        .into_any_element()
+                }
+            })
             .into_any_element()
     }
 

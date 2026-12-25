@@ -157,6 +157,7 @@ pub struct YouTubeApp {
     pub watch_error: Option<String>,
     pub watch_thumbnail_url: Option<String>,
     pub description_expanded: bool,
+    pub comments_expanded: bool,
     pub theater_mode: bool,
     pub captions_enabled: bool,
     pub show_quality_menu: bool,
@@ -444,6 +445,7 @@ impl YouTubeApp {
             watch_error: None,
             watch_thumbnail_url: None,
             description_expanded: false,
+            comments_expanded: false,
             theater_mode: false,
             captions_enabled: load_saved_bool("captions_enabled", false),
             show_quality_menu: false,
@@ -1325,6 +1327,7 @@ impl YouTubeApp {
         self.watch_error = None;
         self.watch_data = None;
         self.description_expanded = false;
+        self.comments_expanded = false;
         self.seek_slider
             .update(cx, |s, cx| s.set_value(SliderValue::Single(0.0), window, cx));
         cx.notify();
