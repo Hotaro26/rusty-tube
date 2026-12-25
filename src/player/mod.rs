@@ -89,8 +89,16 @@ pub struct MpvPlayer {
 
 impl MpvPlayer {
     pub fn new() -> Self {
+        Self::new_with_volume(85.0, false)
+    }
+
+    pub fn new_with_volume(initial_volume: f64, initial_muted: bool) -> Self {
+        let initial_volume = initial_volume.clamp(0.0, 100.0);
         let (tx, rx) = mpsc::channel();
-        let snapshot = Arc::new(Mutex::new(PlayerSnapshot::default()));
+        let mut init_snap = PlayerSnapshot::default();
+        init_snap.volume = initial_volume;
+        init_snap.muted = initial_muted;
+        let snapshot = Arc::new(Mutex::new(init_snap));
         let playback_epoch = Arc::new(AtomicU64::new(0));
         let pending_pause = Arc::new(AtomicI8::new(-1));
         let snapshot_clone = snapshot.clone();
@@ -99,7 +107,16 @@ impl MpvPlayer {
 
         let worker = thread::Builder::new()
             .name("mpv-worker".to_string())
-            .spawn(move || run_mpv_worker(rx, snapshot_clone, epoch_clone, pending_pause_clone))
+            .spawn(move || {
+                run_mpv_worker(
+                    rx,
+                    snapshot_clone,
+                    epoch_clone,
+                    pending_pause_clone,
+                    initial_volume,
+                    initial_muted,
+                )
+            })
             .ok();
 
         Self {
@@ -225,6 +242,8 @@ fn run_mpv_worker(
     snapshot: Arc<Mutex<PlayerSnapshot>>,
     playback_epoch: Arc<AtomicU64>,
     pending_pause: Arc<AtomicI8>,
+    initial_volume: f64,
+    initial_muted: bool,
 ) {
     unsafe {
         let mpv = mpv_create();
@@ -242,8 +261,9 @@ fn run_mpv_worker(
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");
         set_opt(mpv, "demuxer-max-bytes", "64M");
-        set_opt(mpv, "volume", "85");
-        set_opt(mpv, "mute", "no");
+        let vol_opt = format!("{:.0}", initial_volume.clamp(0.0, 100.0));
+        set_opt(mpv, "volume", &vol_opt);
+        set_opt(mpv, "mute", if initial_muted { "yes" } else { "no" });
         set_opt(
             mpv,
             "user-agent",

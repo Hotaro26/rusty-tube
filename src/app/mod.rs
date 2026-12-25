@@ -169,6 +169,11 @@ pub struct YouTubeApp {
     pub manual_quality_override: bool,
     stream_fallback_attempted: bool,
     buffering_since: Option<std::time::Instant>,
+    pub auto_hide_controls: bool,
+    pub auto_hide_delay_secs: f32,
+    pub auto_hide_slider: Entity<SliderState>,
+    pub last_player_activity: std::time::Instant,
+    pub controls_auto_hidden: bool,
     pub selected_audio_label: String,
     pub selected_caption_lang: Option<String>,
     pub show_create_button: bool,
@@ -248,7 +253,11 @@ impl YouTubeApp {
         let yt = Arc::new(
             YouTubeService::new(saved_cookie).expect("Failed to initialize YouTubeService"),
         );
-        let player = Arc::new(MpvPlayer::new());
+        let saved_volume = load_saved_f32("player_volume", 85.0).clamp(0.0, 100.0);
+        let saved_muted = load_saved_bool("player_muted", false);
+        let saved_auto_hide = load_saved_bool("auto_hide_controls", true);
+        let saved_auto_hide_delay = load_saved_f32("auto_hide_delay_secs", 2.0).clamp(1.0, 10.0);
+        let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
         let quick_search_input =
@@ -261,7 +270,14 @@ impl YouTubeApp {
                 .min(0.0)
                 .max(100.0)
                 .step(1.0)
-                .default_value(85.0)
+                .default_value(saved_volume)
+        });
+        let auto_hide_slider = cx.new(|_| {
+            SliderState::new()
+                .min(1.0)
+                .max(10.0)
+                .step(0.5)
+                .default_value(saved_auto_hide_delay)
         });
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
@@ -321,7 +337,14 @@ impl YouTubeApp {
 
         let vol_sub = cx.subscribe_in(&volume_slider, window, |this, _, event, _, cx| {
             let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-            this.player.set_volume(val.start() as f64);
+            this.set_and_save_volume(val.start() as f64);
+            cx.notify();
+        });
+        let auto_hide_sub = cx.subscribe_in(&auto_hide_slider, window, |this, _, event, _, cx| {
+            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+            let secs = val.start().clamp(1.0, 10.0);
+            this.auto_hide_delay_secs = secs;
+            save_f32_setting("auto_hide_delay_secs", secs);
             cx.notify();
         });
 
@@ -382,7 +405,20 @@ impl YouTubeApp {
                             }
                         }
 
-                        if changed {
+                        let should_hide = app.auto_hide_controls
+                            && matches!(app.route, Route::Watch(_))
+                            && !app.watch_loading
+                            && snap.is_playing
+                            && !snap.is_loading
+                            && !app.is_seeking
+                            && !app.show_quality_menu
+                            && !app.show_speed_menu
+                            && !app.show_player_settings
+                            && app.last_player_activity.elapsed().as_secs_f32() >= app.auto_hide_delay_secs;
+                        let hide_changed = should_hide != app.controls_auto_hidden;
+                        app.controls_auto_hidden = should_hide;
+
+                        if changed || hide_changed {
                             app.last_frame_seq = snap.frame_seq;
                             app.last_pos_tenths = pos_tenths;
                             cx.notify();
@@ -460,6 +496,11 @@ impl YouTubeApp {
             manual_quality_override: false,
             stream_fallback_attempted: false,
             buffering_since: None,
+            auto_hide_controls: saved_auto_hide,
+            auto_hide_delay_secs: saved_auto_hide_delay,
+            auto_hide_slider,
+            last_player_activity: std::time::Instant::now(),
+            controls_auto_hidden: false,
             selected_audio_label: "Original".to_string(),
             selected_caption_lang: None,
             show_create_button: load_saved_bool("show_create_button", false),
@@ -547,6 +588,7 @@ impl YouTubeApp {
                 quick_search_sub,
                 seek_sub,
                 vol_sub,
+                auto_hide_sub,
                 swipe_sub,
             ],
         };
@@ -1307,6 +1349,8 @@ impl YouTubeApp {
         self.manual_quality_override = false;
         self.stream_fallback_attempted = false;
         self.buffering_since = None;
+        self.last_player_activity = std::time::Instant::now();
+        self.controls_auto_hidden = false;
 
         if summary.thumbnail_url.is_none() && !video_id.is_empty() {
             summary.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -1395,6 +1439,17 @@ impl YouTubeApp {
             .ok();
         })
         .detach();
+    }
+
+    pub fn set_and_save_volume(&mut self, volume: f64) {
+        let clamped = volume.clamp(0.0, 100.0);
+        self.player.set_volume(clamped);
+        save_f32_setting("player_volume", clamped as f32);
+    }
+
+    pub fn set_and_save_mute(&mut self, muted: bool) {
+        self.player.set_mute(muted);
+        save_bool_setting("player_muted", muted);
     }
 
     fn retry_with_fallback_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
@@ -1606,15 +1661,15 @@ impl YouTubeApp {
                 cx.notify();
             }
             "up" => {
-                self.player.set_volume((snap.volume + 5.0).min(100.0));
+                self.set_and_save_volume((snap.volume + 5.0).min(100.0));
                 cx.notify();
             }
             "down" => {
-                self.player.set_volume((snap.volume - 5.0).max(0.0));
+                self.set_and_save_volume((snap.volume - 5.0).max(0.0));
                 cx.notify();
             }
             "m" => {
-                self.player.set_mute(!snap.muted);
+                self.set_and_save_mute(!snap.muted);
                 cx.notify();
             }
             "f" => {
@@ -3843,7 +3898,7 @@ impl YouTubeApp {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let m = this.player.snapshot().muted;
-                                this.player.set_mute(!m);
+                                this.set_and_save_mute(!m);
                                 cx.notify();
                             }))
                             .child(
@@ -4247,6 +4302,72 @@ impl YouTubeApp {
                                 )
                                 .description("Choose solid theme-colored pills, translucent glass, or no background pill."),
                             )
+                            .item(
+                                SettingItem::new(
+                                    "Auto-Hide Player Controls",
+                                    SettingField::switch(
+                                        {
+                                            let app_r = app_entity.clone();
+                                            move |cx| app_r.read(cx).auto_hide_controls
+                                        },
+                                        {
+                                            let app_w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("auto_hide_controls", val);
+                                                app_w.update(cx, |this, cx| {
+                                                    this.auto_hide_controls = val;
+                                                    if !val {
+                                                        this.controls_auto_hidden = false;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Automatically hide player controls while video is playing."),
+                            )
+                            .item(SettingItem::render({
+                                let delay_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let cur_delay = delay_app.read(cx).auto_hide_delay_secs;
+                                    let slider = delay_app.read(cx).auto_hide_slider.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Auto-Hide Delay"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!(
+                                                            "Hide controls after {:.1}s of inactivity",
+                                                            cur_delay
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(180.))
+                                                .child(gpui_kit::component::slider::Slider::new(&slider)),
+                                        )
+                                }
+                            }))
                             .item(
                                 SettingItem::new(
                                     "Captions Enabled",

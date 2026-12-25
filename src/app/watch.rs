@@ -421,6 +421,14 @@ impl YouTubeApp {
         };
         let has_captions = !watch.captions.is_empty();
         let first_caption_track = watch.caption_tracks.first().cloned();
+        let controls_visible = !self.auto_hide_controls
+            || !snapshot.is_playing
+            || snapshot.is_loading
+            || self.is_seeking
+            || self.show_quality_menu
+            || self.show_speed_menu
+            || self.show_player_settings
+            || self.last_player_activity.elapsed().as_secs_f32() < self.auto_hide_delay_secs;
 
         div()
             .id("youtube-player-box")
@@ -432,6 +440,14 @@ impl YouTubeApp {
             .when(!is_fullscreen, |s| s.rounded(px(12.)))
             .overflow_hidden()
             .bg(rgb(0x0f0f0f))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                let was_hidden = this.controls_auto_hidden;
+                this.last_player_activity = std::time::Instant::now();
+                this.controls_auto_hidden = false;
+                if was_hidden {
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .id("video-surface-click")
@@ -536,7 +552,7 @@ impl YouTubeApp {
                 this.child(
                     div()
                         .absolute()
-                        .bottom(px(82.))
+                        .bottom(px(if controls_visible { 82. } else { 28. }))
                         .left_0()
                         .right_0()
                         .flex()
@@ -555,8 +571,9 @@ impl YouTubeApp {
                         ),
                 )
             })
-            // Bottom YouTube-style floating glossy pill controls (no black box, no dot head on seek bar)
-            .child(
+            // Bottom YouTube-style floating glossy pill controls (auto-hides when playing)
+            .when(controls_visible, |this| {
+                this.child(
                 div()
                     .id("player-controls-bar")
                     .absolute()
@@ -693,7 +710,7 @@ impl YouTubeApp {
                                             .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let muted = this.player.snapshot().muted;
-                                                this.player.set_mute(!muted);
+                                                this.set_and_save_mute(!muted);
                                                 cx.notify();
                                             }))
                                             .child(
@@ -726,8 +743,8 @@ impl YouTubeApp {
                                                     let (left, width) = vol_bounds_down.get();
                                                     let click_x: f32 = ev.position.x.into();
                                                     let frac = ((click_x - left) / width.max(1.0)).clamp(0.0, 1.0);
-                                                    this.player.set_mute(false);
-                                                    this.player.set_volume((frac * 100.0) as f64);
+                                                    this.set_and_save_mute(false);
+                                                    this.set_and_save_volume((frac * 100.0) as f64);
                                                     cx.notify();
                                                     cx.stop_propagation();
                                                 }),
@@ -738,8 +755,8 @@ impl YouTubeApp {
                                                         let (left, width) = vol_bounds_move.get();
                                                         let move_x: f32 = ev.position.x.into();
                                                         let frac = ((move_x - left) / width.max(1.0)).clamp(0.0, 1.0);
-                                                        this.player.set_mute(false);
-                                                        this.player.set_volume((frac * 100.0) as f64);
+                                                        this.set_and_save_mute(false);
+                                                        this.set_and_save_volume((frac * 100.0) as f64);
                                                         cx.notify();
                                                     }
                                                 }),
@@ -987,7 +1004,8 @@ impl YouTubeApp {
                                     ),
                             ),
                     ),
-            )
+                )
+            })
             // Speed selector popover menu (painted above controls)
             .when(self.show_speed_menu, |this| {
                 let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
