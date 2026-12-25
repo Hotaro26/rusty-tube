@@ -517,7 +517,7 @@ impl YouTubeApp {
                                 .bg(rgb(0xffffff).opacity(0.16))
                                 .shadow_lg()
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0xff0033).opacity(0.9)))
+                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.28)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.player.toggle_play();
                                     cx.notify();
@@ -819,12 +819,29 @@ impl YouTubeApp {
                                                 cx.notify();
                                             }))
                                             .child(
-                                                Icon::new(LucideIcon::Captions)
-                                                    .size(px(17.0 * cc_pop))
-                                                    .text_color(if self.captions_enabled {
-                                                        Hsla::from(rgb(0xff4e45))
-                                                    } else {
-                                                        ctrl_fg
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        Icon::new(LucideIcon::Captions)
+                                                            .size(px(16.0 * cc_pop))
+                                                            .text_color(if self.captions_enabled {
+                                                                ctrl_fg
+                                                            } else {
+                                                                ctrl_muted
+                                                            }),
+                                                    )
+                                                    .when(self.captions_enabled, |col| {
+                                                        col.child(
+                                                            div()
+                                                                .w(px(14.))
+                                                                .h(px(2.))
+                                                                .rounded_full()
+                                                                .bg(ctrl_fg),
+                                                        )
                                                     }),
                                             ),
                                     )

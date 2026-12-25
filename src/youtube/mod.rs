@@ -1071,13 +1071,37 @@ impl YouTubeService {
                 }
             }
 
-            let captions = if let Some(first_track) = caption_tracks.first() {
-                fetch_json3_captions(&self.http, &first_track.base_url)
+            let preferred_track = caption_tracks
+                .iter()
+                .find(|t| t.language_code.eq_ignore_ascii_case(&app_lang))
+                .or_else(|| {
+                    let base = app_lang.split('-').next().unwrap_or(&app_lang);
+                    caption_tracks
+                        .iter()
+                        .find(|t| t.language_code.to_ascii_lowercase().starts_with(&base.to_ascii_lowercase()))
+                })
+                .or_else(|| caption_tracks.first());
+
+            let mut captions = if let Some(track) = preferred_track {
+                fetch_json3_captions(&self.http, &track.base_url)
                     .await
                     .unwrap_or_default()
             } else {
                 Vec::new()
             };
+            if captions.is_empty() {
+                if let Ok(tr) = yt.get_transcript(&video_id, Some(&app_lang)).await {
+                    captions = tr
+                        .segments
+                        .into_iter()
+                        .map(|s| CaptionCue {
+                            start_ms: s.start_ms,
+                            end_ms: s.end_ms.max(s.start_ms + 1500),
+                            text: s.text,
+                        })
+                        .collect();
+                }
+            }
 
             Ok(WatchData {
                 detail: VideoDetail {
@@ -1234,32 +1258,46 @@ async fn fetch_json3_captions(http: &reqwest::Client, base_url: &str) -> Result<
     };
 
     let resp = http.get(&url).send().await?.error_for_status()?;
-    let bytes = resp.bytes().await?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let body = resp.text().await?;
     let mut cues = Vec::new();
 
-    if let Some(events) = json.get("events").and_then(|e| e.as_array()) {
-        for ev in events {
-            let start_ms = ev.get("tStartMs").and_then(|v| v.as_u64()).unwrap_or(0);
-            let dur_ms = ev.get("dDurationMs").and_then(|v| v.as_u64()).unwrap_or(2500);
-            let Some(segs) = ev.get("segs").and_then(|s| s.as_array()) else {
-                continue;
-            };
-            let text: String = segs
-                .iter()
-                .filter_map(|s| s.get("utf8").and_then(|u| u.as_str()))
-                .collect::<Vec<_>>()
-                .join("")
-                .replace('\n', " ")
-                .trim()
-                .to_string();
-            if !text.is_empty() {
-                cues.push(CaptionCue {
-                    start_ms,
-                    end_ms: start_ms + dur_ms,
-                    text,
-                });
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(events) = json.get("events").and_then(|e| e.as_array()) {
+            for ev in events {
+                let start_ms = ev.get("tStartMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dur_ms = ev.get("dDurationMs").and_then(|v| v.as_u64()).unwrap_or(2500);
+                let Some(segs) = ev.get("segs").and_then(|s| s.as_array()) else {
+                    continue;
+                };
+                let text: String = segs
+                    .iter()
+                    .filter_map(|s| s.get("utf8").and_then(|u| u.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("")
+                    .replace('\n', " ")
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    cues.push(CaptionCue {
+                        start_ms,
+                        end_ms: start_ms + dur_ms,
+                        text,
+                    });
+                }
             }
+        }
+    }
+    if cues.is_empty() {
+        if let Ok(tr) = innertube_rs::endpoints::transcript::parse_transcript_response("video", "en", &body) {
+            cues = tr
+                .segments
+                .into_iter()
+                .map(|s| CaptionCue {
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms.max(s.start_ms + 1500),
+                    text: s.text,
+                })
+                .collect();
         }
     }
 
@@ -1359,5 +1397,7 @@ mod tests {
         println!("OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
         println!("HAS_AUDIO: {}", watch.audio_url.is_some());
         println!("SELECTED: {:?}", watch.selected_video_url.is_some());
+        println!("CAPTION_TRACKS: {:?}", watch.caption_tracks.iter().map(|t| (&t.language_code, &t.name)).collect::<Vec<_>>());
+        println!("CAPTIONS_COUNT: {}", watch.captions.len());
     }
 }

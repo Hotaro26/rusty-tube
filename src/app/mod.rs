@@ -357,9 +357,9 @@ impl YouTubeApp {
                             && matches!(app.route, Route::Watch(_))
                             && !app.watch_loading
                         {
-                            if snap.is_loading && snap.is_playing {
+                            if snap.is_buffering || (snap.is_loading && !snap.is_playing) {
                                 let since = *app.buffering_since.get_or_insert_with(std::time::Instant::now);
-                                if since.elapsed() >= Duration::from_secs(3) {
+                                if since.elapsed() >= Duration::from_millis(2500) {
                                     app.buffering_since = None;
                                     app.step_down_auto_quality(cx);
                                 }
@@ -386,15 +386,6 @@ impl YouTubeApp {
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-
-        let window_act_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active()
-                && matches!(this.route, Route::Watch(_))
-                && this.player.snapshot().is_playing
-            {
-                this.activate_miniplayer(cx);
-            }
-        });
 
         let swipe_cue = cx.new(SwipeCue::new);
         let swipe_sub = cx.subscribe_in(
@@ -543,7 +534,6 @@ impl YouTubeApp {
                 quick_search_sub,
                 seek_sub,
                 vol_sub,
-                window_act_sub,
                 swipe_sub,
             ],
         };

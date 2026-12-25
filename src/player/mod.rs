@@ -20,7 +20,7 @@ const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
 const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -34,6 +34,7 @@ pub struct PlayerSnapshot {
     pub frame_seq: u64,
     pub is_playing: bool,
     pub is_loading: bool,
+    pub is_buffering: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub volume: f64,
@@ -49,6 +50,7 @@ impl Default for PlayerSnapshot {
             frame_seq: 0,
             is_playing: false,
             is_loading: false,
+            is_buffering: false,
             position_secs: 0.0,
             duration_secs: 0.0,
             volume: 85.0,
@@ -81,6 +83,7 @@ pub struct MpvPlayer {
     tx: mpsc::Sender<PlayerCommand>,
     snapshot: Arc<Mutex<PlayerSnapshot>>,
     playback_epoch: Arc<AtomicU64>,
+    pending_pause: Arc<AtomicI8>,
     _worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -89,18 +92,21 @@ impl MpvPlayer {
         let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(PlayerSnapshot::default()));
         let playback_epoch = Arc::new(AtomicU64::new(0));
+        let pending_pause = Arc::new(AtomicI8::new(-1));
         let snapshot_clone = snapshot.clone();
         let epoch_clone = playback_epoch.clone();
+        let pending_pause_clone = pending_pause.clone();
 
         let worker = thread::Builder::new()
             .name("mpv-worker".to_string())
-            .spawn(move || run_mpv_worker(rx, snapshot_clone, epoch_clone))
+            .spawn(move || run_mpv_worker(rx, snapshot_clone, epoch_clone, pending_pause_clone))
             .ok();
 
         Self {
             tx,
             snapshot,
             playback_epoch,
+            pending_pause,
             _worker: worker,
         }
     }
@@ -114,9 +120,11 @@ impl MpvPlayer {
 
     pub fn load(&self, video_url: String, audio_url: Option<String>, seek_secs: Option<f64>) {
         let epoch = self.playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.pending_pause.store(-1, Ordering::Release);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.frame = None;
             guard.is_loading = true;
+            guard.is_buffering = false;
             guard.error = None;
             guard.position_secs = seek_secs.unwrap_or(0.0);
         }
@@ -130,12 +138,21 @@ impl MpvPlayer {
 
     pub fn toggle_play(&self) {
         if let Ok(mut guard) = self.snapshot.lock() {
-            guard.is_playing = !guard.is_playing;
+            let want_playing = !guard.is_playing;
+            guard.is_playing = want_playing;
+            let pause_val = !want_playing;
+            self.pending_pause
+                .store(if pause_val { 1 } else { 0 }, Ordering::Release);
+            let _ = self.tx.send(PlayerCommand::SetPaused(pause_val));
         }
-        let _ = self.tx.send(PlayerCommand::TogglePlay);
     }
 
     pub fn set_paused(&self, paused: bool) {
+        self.pending_pause
+            .store(if paused { 1 } else { 0 }, Ordering::Release);
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.is_playing = !paused;
+        }
         let _ = self.tx.send(PlayerCommand::SetPaused(paused));
     }
 
@@ -176,10 +193,12 @@ impl MpvPlayer {
 
     pub fn stop(&self) {
         self.playback_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending_pause.store(-1, Ordering::Release);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.frame = None;
             guard.is_playing = false;
             guard.is_loading = false;
+            guard.is_buffering = false;
             guard.position_secs = 0.0;
             guard.duration_secs = 0.0;
             guard.error = None;
@@ -205,6 +224,7 @@ fn run_mpv_worker(
     rx: mpsc::Receiver<PlayerCommand>,
     snapshot: Arc<Mutex<PlayerSnapshot>>,
     playback_epoch: Arc<AtomicU64>,
+    pending_pause: Arc<AtomicI8>,
 ) {
     unsafe {
         let mpv = mpv_create();
@@ -299,6 +319,7 @@ fn run_mpv_worker(
                     }
                     PlayerCommand::SetPaused(paused) => {
                         set_prop_flag(mpv, "pause", paused);
+                        pending_pause.store(-1, Ordering::Release);
                     }
                     PlayerCommand::Seek(secs) => {
                         let target = format!("{secs:.3}");
@@ -436,6 +457,7 @@ fn run_mpv_worker(
             }
 
             let paused = get_prop_flag(mpv, "pause").unwrap_or(true);
+            let paused_for_cache = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
             let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
             let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
             let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
@@ -444,7 +466,10 @@ fn run_mpv_worker(
 
             if let Ok(mut g) = snapshot.lock() {
                 if file_loaded && active_epoch == playback_epoch.load(Ordering::Acquire) {
-                    g.is_playing = !paused && dur > 0.0;
+                    if pending_pause.load(Ordering::Acquire) == -1 {
+                        g.is_playing = !paused && dur > 0.0;
+                    }
+                    g.is_buffering = paused_for_cache;
                     g.position_secs = pos;
                     g.duration_secs = dur;
                 }
