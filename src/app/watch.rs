@@ -375,7 +375,6 @@ impl YouTubeApp {
         let vol_bounds_move = vol_bounds.clone();
         let (seek_h, seek_hovered) = hover_bar_height("seek-bar-thick", 4.0, 9.0, window, cx);
         let (vol_h, vol_hovered) = hover_bar_height("vol-bar-thick", 4.0, 9.0, window, cx);
-        let pos_str = format_duration(snapshot.position_secs);
         let dur_secs = if snapshot.duration_secs > 0.0 {
             snapshot.duration_secs
         } else {
@@ -391,11 +390,22 @@ impl YouTubeApp {
             .first()
             .cloned()
             .or_else(|| watch.related_videos.first().cloned());
-        let progress = if dur_secs > 0.0 {
+        let progress = if let Some(preview) = self.seek_preview_frac.filter(|_| self.is_seeking) {
+            preview.clamp(0.0, 1.0)
+        } else if dur_secs > 0.0 {
             (snapshot.position_secs / dur_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
+        let display_pos_secs = if let Some(preview) = self.seek_preview_frac.filter(|_| self.is_seeking) {
+            dur_secs * (preview as f64)
+        } else {
+            snapshot.position_secs
+        };
+        let pos_str = format_duration(display_pos_secs);
+        let seek_bounds_cell = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 1.0_f32)));
+        let seek_bounds_canvas = seek_bounds_cell.clone();
+        let seek_bounds_down = seek_bounds_cell.clone();
         let sidebar_w: f32 = if is_fullscreen {
             0.0
         } else if self.sidebar_collapsed {
@@ -587,10 +597,11 @@ impl YouTubeApp {
                     .pb_3()
                     .pt_4()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Clean dot-free clickable progress bar
+                    // Clean dot-free clickable & smoothly draggable progress bar
                     .child(
                         div()
                             .id("seek-bar-track")
+                            .relative()
                             .w_full()
                             .py_1p5()
                             .cursor_pointer()
@@ -603,19 +614,39 @@ impl YouTubeApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                    let (left, width) = seek_bounds_down.get();
+                                    let (eff_left, eff_width) = if width > 4.0 {
+                                        (left, width)
+                                    } else {
+                                        (bar_left, bar_width)
+                                    };
                                     let click_x: f32 = ev.position.x.into();
-                                    let frac = ((click_x - bar_left) / bar_width).clamp(0.0, 1.0);
-                                    if dur_secs > 0.0 {
-                                        this.player.seek(dur_secs * (frac as f64));
-                                        cx.notify();
-                                    }
+                                    let frac = ((click_x - eff_left) / eff_width.max(1.0)).clamp(0.0, 1.0);
+                                    this.is_seeking = true;
+                                    this.seek_bar_bounds = Some((eff_left, eff_width));
+                                    this.seek_dur_secs = dur_secs;
+                                    this.seek_preview_frac = Some(frac);
+                                    this.last_player_activity = std::time::Instant::now();
+                                    cx.notify();
                                     cx.stop_propagation();
                                 }),
                             )
                             .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        let left: f32 = bounds.origin.x.into();
+                                        let width: f32 = bounds.size.width.into();
+                                        seek_bounds_canvas.set((left, width));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(
                                 div()
                                     .w_full()
-                                    .h(px(seek_h))
+                                    .h(px(if self.is_seeking { 9.0 } else { seek_h }))
                                     .rounded_full()
                                     .overflow_hidden()
                                     .bg(rgb(0xffffff).opacity(0.28))

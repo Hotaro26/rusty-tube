@@ -1897,24 +1897,33 @@ fn download_url_to_file(
     };
 
     rt.block_on(async {
-        // Probe total size via a 1-byte Range request so we can run parallel chunked downloads
-        let probe = http
+        // Probe total size via a 1-byte Range request; fall back cleanly to single-stream on error
+        let probe_res = http
             .get(url)
             .header("User-Agent", ua)
             .header("Range", "bytes=0-0")
             .send()
-            .await
-            .map_err(|e| format!("Request failed: {e}"))?;
+            .await;
 
-        let ranged_total = if probe.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            probe
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.rsplit('/').next())
-                .and_then(|n| n.parse::<u64>().ok())
-        } else {
-            None
+        let ranged_total = match probe_res {
+            Ok(probe) => {
+                let total = if probe.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    probe
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.rsplit('/').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                } else {
+                    None
+                };
+                drop(probe);
+                total
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Download range probe failed, falling back to direct stream");
+                None
+            }
         };
 
         if let Some(total) = ranged_total.filter(|&t| t >= 1_048_576) {

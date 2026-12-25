@@ -241,6 +241,9 @@ pub struct YouTubeApp {
     next_toast_id: u64,
 
     is_seeking: bool,
+    pub seek_preview_frac: Option<f32>,
+    pub seek_bar_bounds: Option<(f32, f32)>,
+    pub seek_dur_secs: f64,
     last_frame_seq: u64,
     last_pos_tenths: u64,
     _player_poll_task: Task<()>,
@@ -582,6 +585,9 @@ impl YouTubeApp {
             toasts: Vec::new(),
             next_toast_id: 1,
             is_seeking: false,
+            seek_preview_frac: None,
+            seek_bar_bounds: None,
+            seek_dur_secs: 0.0,
             last_frame_seq: 0,
             last_pos_tenths: 0,
             _player_poll_task: poll_task,
@@ -5057,6 +5063,15 @@ impl Render for YouTubeApp {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+                if this.is_seeking && ev.pressed_button == Some(MouseButton::Left) {
+                    if let Some((left, width)) = this.seek_bar_bounds {
+                        let move_x: f32 = ev.position.x.into();
+                        let frac = ((move_x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                        this.seek_preview_frac = Some(frac);
+                        this.last_player_activity = std::time::Instant::now();
+                        cx.notify();
+                    }
+                }
                 if let Some(offset) = this.miniplayer_drag_offset {
                     if let Some(start) = this.miniplayer_drag_start {
                         let dx: f32 = (ev.position.x - start.x).into();
@@ -5107,6 +5122,15 @@ impl Render for YouTubeApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    if this.is_seeking {
+                        this.is_seeking = false;
+                        if let Some(frac) = this.seek_preview_frac.take() {
+                            if this.seek_dur_secs > 0.0 {
+                                this.player.seek(this.seek_dur_secs * (frac as f64));
+                            }
+                        }
+                        cx.notify();
+                    }
                     if this.miniplayer_drag_offset.take().is_some() && this.miniplayer_dragged {
                         if let Some(pos) = this.miniplayer_pos {
                             let vp = window.viewport_size();
