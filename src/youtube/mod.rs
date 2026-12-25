@@ -6,7 +6,7 @@ use innertube_rs::{
     FormatFilter, FormatType, GetVideoInfoOptions, HomeFeed, Innertube, QualityPreference,
     SearchResultItem, SessionOptions,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
@@ -152,6 +152,21 @@ pub struct PlaylistSummary {
     pub title: String,
     pub video_count: Option<u32>,
     pub thumbnail_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscribedChannel {
+    pub channel_id: String,
+    pub title: String,
+    pub avatar_url: Option<String>,
+    pub subscriber_count: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptionsData {
+    pub channels: Vec<SubscribedChannel>,
+    pub videos: Vec<VideoSummary>,
+    pub continuation_token: Option<String>,
 }
 
 pub struct YouTubeService {
@@ -2031,6 +2046,159 @@ impl YouTubeService {
                     thumbnail_url: p.thumbnails.thumbnails.last().map(|t| t.url.clone()),
                 })
                 .collect())
+        })
+    }
+
+    pub fn fetch_subscriptions_blocking(&self) -> Result<SubscriptionsData> {
+        self.runtime.block_on(async {
+            let client = self
+                .client
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required to load subscriptions"))?;
+
+            let (feed_res, channels_res) = tokio::join!(
+                client.get_subscriptions_feed(),
+                client.get_channels_feed(),
+            );
+
+            let feed = feed_res?;
+            let videos: Vec<VideoSummary> = feed
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty())
+                .map(|v| VideoSummary {
+                    video_id: v.id,
+                    title: v.title,
+                    author: v
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                    duration: v.duration,
+                    view_count: v.view_count,
+                    published_time: v.published_time,
+                    thumbnail_url: v
+                        .thumbnails
+                        .thumbnails
+                        .last()
+                        .or_else(|| v.thumbnails.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: v
+                        .author
+                        .as_ref()
+                        .and_then(|a| a.thumbnails.thumbnails.last())
+                        .map(|t| normalize_url(&t.url)),
+                    is_live: v.is_live,
+                })
+                .collect();
+
+            let mut avatar_by_channel: HashMap<String, String> = HashMap::new();
+            for v in &videos {
+                if let (Some(cid), Some(av)) = (&v.channel_id, &v.avatar_url) {
+                    avatar_by_channel
+                        .entry(cid.clone())
+                        .or_insert_with(|| av.clone());
+                }
+            }
+
+            let mut seen_channels = HashSet::new();
+            let mut channels = Vec::new();
+            if let Ok(ch_feed) = channels_res {
+                for ch in ch_feed.channels {
+                    let Some(cid) = ch.id.filter(|id| !id.is_empty()) else {
+                        continue;
+                    };
+                    if !seen_channels.insert(cid.clone()) {
+                        continue;
+                    }
+                    let avatar_url = ch
+                        .thumbnail
+                        .thumbnails
+                        .last()
+                        .or_else(|| ch.thumbnail.thumbnails.first())
+                        .map(|t| normalize_url(&t.url))
+                        .or_else(|| avatar_by_channel.get(&cid).cloned());
+                    channels.push(SubscribedChannel {
+                        channel_id: cid,
+                        title: ch.title,
+                        avatar_url,
+                        subscriber_count: ch.subscriber_count,
+                    });
+                }
+            }
+
+            // Ensure any channel present in the subscriptions feed is also represented
+            for v in &videos {
+                if let Some(cid) = &v.channel_id {
+                    if seen_channels.insert(cid.clone()) {
+                        channels.push(SubscribedChannel {
+                            channel_id: cid.clone(),
+                            title: v.author.clone(),
+                            avatar_url: v.avatar_url.clone(),
+                            subscriber_count: None,
+                        });
+                    }
+                }
+            }
+
+            Ok(SubscriptionsData {
+                channels,
+                videos,
+                continuation_token: feed.continuation_token,
+            })
+        })
+    }
+
+    pub fn fetch_subscriptions_more_blocking(
+        &self,
+        continuation_token: String,
+    ) -> Result<(Vec<VideoSummary>, Option<String>)> {
+        self.runtime.block_on(async {
+            let client = self
+                .client
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required to load subscriptions"))?;
+            let feed = innertube_rs::endpoints::feed::get_browse_continuation(
+                &client.session,
+                &continuation_token,
+            )
+            .await?;
+            let videos = feed
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty())
+                .map(|v| VideoSummary {
+                    video_id: v.id,
+                    title: v.title,
+                    author: v
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                    duration: v.duration,
+                    view_count: v.view_count,
+                    published_time: v.published_time,
+                    thumbnail_url: v
+                        .thumbnails
+                        .thumbnails
+                        .last()
+                        .or_else(|| v.thumbnails.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: v
+                        .author
+                        .as_ref()
+                        .and_then(|a| a.thumbnails.thumbnails.last())
+                        .map(|t| normalize_url(&t.url)),
+                    is_live: v.is_live,
+                })
+                .collect();
+            Ok((videos, feed.continuation_token))
         })
     }
 

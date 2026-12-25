@@ -91,6 +91,16 @@ impl AssetSource for AppAssets {
                 "../assets/rustytube-logo.svg"
             ))));
         }
+        if path == "subscriptions-outline.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/subscriptions-outline.svg"
+            ))));
+        }
+        if path == "subscriptions-filled.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/subscriptions-filled.svg"
+            ))));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 

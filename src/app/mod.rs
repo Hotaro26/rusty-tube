@@ -53,6 +53,7 @@ pub fn set_animated_icons_enabled(enabled: bool) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
     Home,
+    Subscriptions,
     Playlists,
     Downloads,
     History,
@@ -222,6 +223,11 @@ pub struct YouTubeApp {
     pub zen_hide_up_next: bool,
     pub zen_hide_description: bool,
     pub zen_hide_view_counts: bool,
+    pub zen_hide_sidebar_home: bool,
+    pub zen_hide_sidebar_subscriptions: bool,
+    pub zen_hide_sidebar_playlists: bool,
+    pub zen_hide_sidebar_downloads: bool,
+    pub zen_hide_sidebar_history: bool,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
     pub logo_refresh_trigger: LogoRefreshTrigger,
@@ -239,6 +245,16 @@ pub struct YouTubeApp {
     pub user_playlists: Vec<PlaylistSummary>,
     pub playlists_loading: bool,
     pub playlists_error: Option<String>,
+    pub subscribed_channel_list: Vec<crate::youtube::SubscribedChannel>,
+    pub subscriptions_videos: Vec<VideoSummary>,
+    pub subscriptions_loading: bool,
+    pub subscriptions_loading_more: bool,
+    pub subscriptions_error: Option<String>,
+    pub subscriptions_continuation: Option<String>,
+    pub subscriptions_scroll_handle: ScrollHandle,
+    pub subscriptions_show_all_channels: bool,
+    pub recently_subscribed_channels: Vec<String>,
+    pub seen_subscription_channels: HashSet<String>,
     pub selected_playlist: Option<PlaylistSummary>,
     pub playlist_videos: Vec<VideoSummary>,
     pub playlist_videos_loading: bool,
@@ -685,6 +701,11 @@ impl YouTubeApp {
             zen_hide_up_next: load_saved_bool("zen_hide_up_next", true),
             zen_hide_description: load_saved_bool("zen_hide_description", true),
             zen_hide_view_counts: load_saved_bool("zen_hide_view_counts", false),
+            zen_hide_sidebar_home: load_saved_bool("zen_hide_sidebar_home", false),
+            zen_hide_sidebar_subscriptions: load_saved_bool("zen_hide_sidebar_subscriptions", false),
+            zen_hide_sidebar_playlists: load_saved_bool("zen_hide_sidebar_playlists", false),
+            zen_hide_sidebar_downloads: load_saved_bool("zen_hide_sidebar_downloads", false),
+            zen_hide_sidebar_history: load_saved_bool("zen_hide_sidebar_history", false),
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
                 "glass" => PlayerUiBg::Glass,
                 "none" => PlayerUiBg::None,
@@ -719,6 +740,16 @@ impl YouTubeApp {
             user_playlists: Vec::new(),
             playlists_loading: false,
             playlists_error: None,
+            subscribed_channel_list: Vec::new(),
+            subscriptions_videos: Vec::new(),
+            subscriptions_loading: false,
+            subscriptions_loading_more: false,
+            subscriptions_error: None,
+            subscriptions_continuation: None,
+            subscriptions_scroll_handle: ScrollHandle::new(),
+            subscriptions_show_all_channels: false,
+            recently_subscribed_channels: Vec::new(),
+            seen_subscription_channels: HashSet::new(),
             selected_playlist: None,
             playlist_videos: Vec::new(),
             playlist_videos_loading: false,
@@ -828,9 +859,21 @@ impl YouTubeApp {
             }
             app.user_playlists = cached_pls;
         }
+        if let Some(cached_subs) = load_subscriptions_cache(app.active_account_id.as_deref()) {
+            for ch in &cached_subs.channels {
+                app.subscribed_channels.insert(ch.channel_id.clone());
+                if let Some(u) = &ch.avatar_url {
+                    app.enqueue_image(u.clone(), cx);
+                }
+            }
+            app.enqueue_video_images(&cached_subs.videos, cx);
+            app.subscribed_channel_list = cached_subs.channels;
+            app.subscriptions_videos = cached_subs.videos;
+        }
         if has_saved_cookie {
             app.refresh_account(cx);
             app.refresh_user_playlists(cx);
+            app.refresh_subscriptions(cx);
         }
         let dl_urls: Vec<String> = app
             .downloads
@@ -1045,6 +1088,12 @@ impl YouTubeApp {
         }
         self.login_in_progress = true;
         self.user_playlists.clear();
+        self.subscribed_channel_list.clear();
+        self.subscriptions_videos.clear();
+        self.subscriptions_continuation = None;
+        self.subscriptions_show_all_channels = false;
+        self.recently_subscribed_channels.clear();
+        self.seen_subscription_channels.clear();
         self.selected_playlist = None;
         self.playlist_videos.clear();
         self.saved_video_playlists.clear();
@@ -1151,6 +1200,24 @@ impl YouTubeApp {
             }
         }
         self.refresh_user_playlists(cx);
+        if let Some(cached_subs) = load_subscriptions_cache(Some(&acc.id)) {
+            for ch in &cached_subs.channels {
+                self.subscribed_channels.insert(ch.channel_id.clone());
+                if let Some(u) = &ch.avatar_url {
+                    self.enqueue_image(u.clone(), cx);
+                }
+            }
+            self.enqueue_video_images(&cached_subs.videos, cx);
+            self.subscribed_channel_list = cached_subs.channels;
+            self.subscriptions_videos = cached_subs.videos;
+        } else {
+            self.subscribed_channel_list.clear();
+            self.subscriptions_videos.clear();
+        }
+        self.subscriptions_continuation = None;
+        self.subscriptions_show_all_channels = false;
+        self.seen_subscription_channels.clear();
+        self.refresh_subscriptions(cx);
         self.history = load_history_cache(Some(&acc.id));
         if !self.history.is_empty() {
             let hist = self.history.clone();
@@ -1170,6 +1237,7 @@ impl YouTubeApp {
             this.update(cx, |app, cx| {
                 app.refresh_account(cx);
                 app.refresh_user_playlists(cx);
+                app.refresh_subscriptions(cx);
                 app.history = load_history_cache(app.active_account_id.as_deref());
         if !app.history.is_empty() {
             let hist = app.history.clone();
@@ -1216,6 +1284,12 @@ impl YouTubeApp {
         self.unseen_notifications_count = 0;
         self.show_notifications_menu = false;
         self.user_playlists.clear();
+        self.subscribed_channel_list.clear();
+        self.subscriptions_videos.clear();
+        self.subscriptions_continuation = None;
+        self.subscriptions_show_all_channels = false;
+        self.recently_subscribed_channels.clear();
+        self.seen_subscription_channels.clear();
         self.selected_playlist = None;
         self.playlist_videos.clear();
         self.saved_video_playlists.clear();
@@ -1446,6 +1520,14 @@ impl YouTubeApp {
                 self.route = Route::Feed(NavSection::Home);
                 if self.feed_videos.is_empty() && !self.feed_loading {
                     self.load_home_feed(None, cx);
+                }
+                cx.notify();
+            }
+            Route::Feed(NavSection::Subscriptions) => {
+                self.stop_player_if_away();
+                self.route = Route::Feed(NavSection::Subscriptions);
+                if self.account.is_some() && !self.subscriptions_loading {
+                    self.refresh_subscriptions(cx);
                 }
                 cx.notify();
             }
@@ -1684,6 +1766,129 @@ impl YouTubeApp {
             .ok();
         })
         .detach();
+    }
+
+    pub fn refresh_subscriptions(&mut self, cx: &mut Context<Self>) {
+        if self.account.is_none() || self.subscriptions_loading {
+            return;
+        }
+        self.subscriptions_loading = true;
+        self.subscriptions_error = None;
+        let yt = self.yt.clone();
+        let acc_id = self.active_account_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_subscriptions_blocking() })
+                .await;
+            this.update(cx, |app, cx| {
+                app.subscriptions_loading = false;
+                match res {
+                    Ok(data) => {
+                        for ch in &data.channels {
+                            app.subscribed_channels.insert(ch.channel_id.clone());
+                            if let Some(u) = &ch.avatar_url {
+                                app.enqueue_image(u.clone(), cx);
+                            }
+                        }
+                        app.enqueue_video_images(&data.videos, cx);
+                        save_subscriptions_cache(acc_id.as_deref(), &data);
+                        app.subscribed_channel_list = data.channels;
+                        app.subscriptions_videos = data.videos;
+                        app.subscriptions_continuation = data.continuation_token;
+                    }
+                    Err(e) => {
+                        if app.subscribed_channel_list.is_empty() && app.subscriptions_videos.is_empty() {
+                            app.subscriptions_error = Some(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn load_more_subscriptions(&mut self, cx: &mut Context<Self>) {
+        if self.subscriptions_loading || self.subscriptions_loading_more {
+            return;
+        }
+        let Some(token) = self.subscriptions_continuation.clone() else {
+            return;
+        };
+        self.subscriptions_loading_more = true;
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_subscriptions_more_blocking(token) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.subscriptions_loading_more = false;
+                if let Ok((more, next_token)) = res {
+                    app.enqueue_video_images(&more, cx);
+                    let existing: HashSet<String> = app
+                        .subscriptions_videos
+                        .iter()
+                        .map(|v| v.video_id.clone())
+                        .collect();
+                    let fresh: Vec<VideoSummary> = more
+                        .into_iter()
+                        .filter(|v| !existing.contains(&v.video_id))
+                        .collect();
+                    app.subscriptions_videos.extend(fresh);
+                    app.subscriptions_continuation = next_token;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ordered_subscribed_channels(
+        &self,
+    ) -> Vec<(crate::youtube::SubscribedChannel, bool)> {
+        let mut latest_pos: HashMap<String, usize> = HashMap::new();
+        let mut has_recent_upload: HashSet<String> = HashSet::new();
+
+        for (idx, v) in self.subscriptions_videos.iter().enumerate() {
+            if let Some(cid) = &v.channel_id {
+                latest_pos.entry(cid.clone()).or_insert(idx);
+                if is_recent_upload(v.published_time.as_deref(), v.is_live) {
+                    has_recent_upload.insert(cid.clone());
+                }
+            }
+        }
+
+        let mut ranked: Vec<(usize, usize, crate::youtube::SubscribedChannel, bool)> = self
+            .subscribed_channel_list
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, ch)| {
+                let rec_sub_pos = self
+                    .recently_subscribed_channels
+                    .iter()
+                    .position(|id| id == &ch.channel_id);
+                let vid_pos = latest_pos.get(&ch.channel_id).copied();
+                let show_dot = has_recent_upload.contains(&ch.channel_id)
+                    && !self.seen_subscription_channels.contains(&ch.channel_id);
+
+                let (tier, key) = if let Some(sp) = rec_sub_pos {
+                    (0usize, sp)
+                } else if let Some(vp) = vid_pos {
+                    (1usize, vp)
+                } else {
+                    (2usize, orig_idx)
+                };
+                (tier, key, ch.clone(), show_dot)
+            })
+            .collect();
+
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ranked
+            .into_iter()
+            .map(|(_, _, ch, dot)| (ch, dot))
+            .collect()
     }
 
     pub fn open_playlist_view(&mut self, pl: PlaylistSummary, cx: &mut Context<Self>) {
@@ -2351,8 +2556,16 @@ impl YouTubeApp {
         let next = !was_sub;
         if next {
             self.subscribed_channels.insert(channel_id.clone());
+            self.recently_subscribed_channels
+                .retain(|id| id != &channel_id);
+            self.recently_subscribed_channels
+                .insert(0, channel_id.clone());
         } else {
             self.subscribed_channels.remove(&channel_id);
+            self.recently_subscribed_channels
+                .retain(|id| id != &channel_id);
+            self.subscribed_channel_list
+                .retain(|ch| ch.channel_id != channel_id);
         }
         cx.notify();
         if self.account.is_none() || channel_id.is_empty() {
@@ -3433,6 +3646,7 @@ impl YouTubeApp {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let is_home = matches!(self.route, Route::Feed(NavSection::Home));
+        let is_subscriptions = matches!(self.route, Route::Feed(NavSection::Subscriptions));
         let is_playlists = matches!(
             self.route,
             Route::Feed(NavSection::Playlists) | Route::Playlist(_)
@@ -3440,6 +3654,11 @@ impl YouTubeApp {
         let is_downloads = matches!(self.route, Route::Feed(NavSection::Downloads));
         let is_history = matches!(self.route, Route::Feed(NavSection::History));
         let is_settings = matches!(self.route, Route::Settings);
+        let hide_home = self.zen_mode_enabled && self.zen_hide_sidebar_home;
+        let hide_subs = self.zen_mode_enabled && self.zen_hide_sidebar_subscriptions;
+        let hide_playlists = self.zen_mode_enabled && self.zen_hide_sidebar_playlists;
+        let hide_downloads = self.zen_mode_enabled && self.zen_hide_sidebar_downloads;
+        let hide_history = self.zen_mode_enabled && self.zen_hide_sidebar_history;
 
         let target_w = if self.sidebar_collapsed {
             52.0_f32
@@ -3482,65 +3701,93 @@ impl YouTubeApp {
                 .py_2()
                 .gap_1()
                 .bg(cx.theme().sidebar)
-                .child(self.render_mini_nav_item(
-                    "mini-home",
-                    "Home",
-                    LucideIcon::House,
-                    is_home,
-                    attach_t,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.navigate_home(cx);
-                    }),
-                    window,
-                    cx,
-                ))
-                .child(self.render_mini_nav_item(
-                    "mini-playlists",
-                    "Playlists",
-                    LucideIcon::Bookmark,
-                    is_playlists,
-                    attach_t,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.stop_player_if_away();
-                        this.set_route(Route::Feed(NavSection::Playlists));
-                        if this.account.is_some() {
-                            this.refresh_user_playlists(cx);
-                        }
-                        cx.notify();
-                    }),
-                    window,
-                    cx,
-                ))
-                .child(self.render_mini_nav_item(
-                    "mini-downloads",
-                    "Downloads",
-                    LucideIcon::Download,
-                    is_downloads,
-                    attach_t,
-                    dl_badge,
-                    cx.listener(|this, _, _, cx| {
-                        this.navigate_downloads(cx);
-                    }),
-                    window,
-                    cx,
-                ))
-                .child(self.render_mini_nav_item(
-                    "mini-history",
-                    "History",
-                    LucideIcon::Clock,
-                    is_history,
-                    attach_t,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.stop_player_if_away();
-                        this.set_route(Route::Feed(NavSection::History));
-                        cx.notify();
-                    }),
-                    window,
-                    cx,
-                ))
+                .when(!hide_home, |s| {
+                    s.child(self.render_mini_nav_item(
+                        "mini-home",
+                        "Home",
+                        LucideIcon::House,
+                        is_home,
+                        attach_t,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.navigate_home(cx);
+                        }),
+                        window,
+                        cx,
+                    ))
+                })
+                .when(!hide_subs, |s| {
+                    s.child(self.render_mini_nav_item(
+                        "mini-subscriptions",
+                        "Subscriptions",
+                        LucideIcon::Tv,
+                        is_subscriptions,
+                        attach_t,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_player_if_away();
+                            this.set_route(Route::Feed(NavSection::Subscriptions));
+                            if this.account.is_some() {
+                                this.refresh_subscriptions(cx);
+                            }
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ))
+                })
+                .when(!hide_playlists, |s| {
+                    s.child(self.render_mini_nav_item(
+                        "mini-playlists",
+                        "Playlists",
+                        LucideIcon::Bookmark,
+                        is_playlists,
+                        attach_t,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_player_if_away();
+                            this.set_route(Route::Feed(NavSection::Playlists));
+                            if this.account.is_some() {
+                                this.refresh_user_playlists(cx);
+                            }
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ))
+                })
+                .when(!hide_downloads, |s| {
+                    s.child(self.render_mini_nav_item(
+                        "mini-downloads",
+                        "Downloads",
+                        LucideIcon::Download,
+                        is_downloads,
+                        attach_t,
+                        dl_badge,
+                        cx.listener(|this, _, _, cx| {
+                            this.navigate_downloads(cx);
+                        }),
+                        window,
+                        cx,
+                    ))
+                })
+                .when(!hide_history, |s| {
+                    s.child(self.render_mini_nav_item(
+                        "mini-history",
+                        "History",
+                        LucideIcon::Clock,
+                        is_history,
+                        attach_t,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_player_if_away();
+                            this.set_route(Route::Feed(NavSection::History));
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ))
+                })
                 .child(self.render_mini_nav_item(
                     "mini-settings",
                     "Settings",
@@ -3569,61 +3816,88 @@ impl YouTubeApp {
             .py_2()
             .gap_1()
             .bg(cx.theme().sidebar)
-            .child(self.render_nav_item(
-                "nav-home",
-                "Home",
-                LucideIcon::House,
-                is_home,
-                None,
-                cx.listener(|this, _, _, cx| {
-                    this.navigate_home(cx);
-                }),
-                window,
-                cx,
-            ))
-            .child(self.render_nav_item(
-                "nav-playlists",
-                "Playlists",
-                LucideIcon::Bookmark,
-                is_playlists,
-                None,
-                cx.listener(|this, _, _, cx| {
-                    this.stop_player_if_away();
-                    this.set_route(Route::Feed(NavSection::Playlists));
-                    if this.account.is_some() {
-                        this.refresh_user_playlists(cx);
-                    }
-                    cx.notify();
-                }),
-                window,
-                cx,
-            ))
-            .child(self.render_nav_item(
-                "nav-downloads",
-                "Downloads",
-                LucideIcon::Download,
-                is_downloads,
-                dl_badge,
-                cx.listener(|this, _, _, cx| {
-                    this.navigate_downloads(cx);
-                }),
-                window,
-                cx,
-            ))
-            .child(self.render_nav_item(
-                "nav-history",
-                "History",
-                LucideIcon::Clock,
-                is_history,
-                None,
-                cx.listener(|this, _, _, cx| {
-                    this.stop_player_if_away();
-                    this.set_route(Route::Feed(NavSection::History));
-                    cx.notify();
-                }),
-                window,
-                cx,
-            ))
+            .when(!hide_home, |s| {
+                s.child(self.render_nav_item(
+                    "nav-home",
+                    "Home",
+                    LucideIcon::House,
+                    is_home,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.navigate_home(cx);
+                    }),
+                    window,
+                    cx,
+                ))
+            })
+            .when(!hide_subs, |s| {
+                s.child(self.render_nav_item(
+                    "nav-subscriptions",
+                    "Subscriptions",
+                    LucideIcon::Tv,
+                    is_subscriptions,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.stop_player_if_away();
+                        this.set_route(Route::Feed(NavSection::Subscriptions));
+                        if this.account.is_some() {
+                            this.refresh_subscriptions(cx);
+                        }
+                        cx.notify();
+                    }),
+                    window,
+                    cx,
+                ))
+            })
+            .when(!hide_playlists, |s| {
+                s.child(self.render_nav_item(
+                    "nav-playlists",
+                    "Playlists",
+                    LucideIcon::Bookmark,
+                    is_playlists,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.stop_player_if_away();
+                        this.set_route(Route::Feed(NavSection::Playlists));
+                        if this.account.is_some() {
+                            this.refresh_user_playlists(cx);
+                        }
+                        cx.notify();
+                    }),
+                    window,
+                    cx,
+                ))
+            })
+            .when(!hide_downloads, |s| {
+                s.child(self.render_nav_item(
+                    "nav-downloads",
+                    "Downloads",
+                    LucideIcon::Download,
+                    is_downloads,
+                    dl_badge,
+                    cx.listener(|this, _, _, cx| {
+                        this.navigate_downloads(cx);
+                    }),
+                    window,
+                    cx,
+                ))
+            })
+            .when(!hide_history, |s| {
+                s.child(self.render_nav_item(
+                    "nav-history",
+                    "History",
+                    LucideIcon::Clock,
+                    is_history,
+                    None,
+                    cx.listener(|this, _, _, cx| {
+                        this.stop_player_if_away();
+                        this.set_route(Route::Feed(NavSection::History));
+                        cx.notify();
+                    }),
+                    window,
+                    cx,
+                ))
+            })
             .child(self.render_nav_item(
                 "nav-settings",
                 "Settings",
@@ -3681,15 +3955,29 @@ impl YouTubeApp {
                     .flex_row()
                     .items_center()
                     .gap_2p5()
-                    .child(
-                        Icon::new(icon)
-                            .size(px(16.0 * pop))
-                            .text_color(if active {
-                                cx.theme().primary
-                            } else {
-                                cx.theme().muted_foreground
-                            }),
-                    )
+                    .child({
+                        let icon_color = if active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        };
+                        if id == "nav-subscriptions" {
+                            gpui_kit::svg()
+                                .path(if active {
+                                    "subscriptions-filled.svg"
+                                } else {
+                                    "subscriptions-outline.svg"
+                                })
+                                .size(px(16.0 * pop))
+                                .text_color(icon_color)
+                                .into_any_element()
+                        } else {
+                            Icon::new(icon)
+                                .size(px(16.0 * pop))
+                                .text_color(icon_color)
+                                .into_any_element()
+                        }
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -3789,15 +4077,29 @@ impl YouTubeApp {
             .when(!active, |s| s.hover(|h| h.bg(cx.theme().secondary.opacity(0.55))))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
             .on_click(on_click)
-            .child(
-                Icon::new(icon)
-                    .size(px(17.0 * pop))
-                    .text_color(if active {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().muted_foreground
-                    }),
-            )
+            .child({
+                let icon_color = if active {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                };
+                if id == "mini-subscriptions" {
+                    gpui_kit::svg()
+                        .path(if active {
+                            "subscriptions-filled.svg"
+                        } else {
+                            "subscriptions-outline.svg"
+                        })
+                        .size(px(17.0 * pop))
+                        .text_color(icon_color)
+                        .into_any_element()
+                } else {
+                    Icon::new(icon)
+                        .size(px(17.0 * pop))
+                        .text_color(icon_color)
+                        .into_any_element()
+                }
+            })
             .when_some(badge, |btn, count| {
                 let txt = if count > 9 {
                     "9+".to_string()
@@ -3842,6 +4144,9 @@ impl YouTubeApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if section == NavSection::Subscriptions {
+            return self.render_subscriptions_page(window, cx);
+        }
         if section == NavSection::Playlists {
             return self.render_playlists_page(window, cx);
         }
@@ -4136,6 +4441,469 @@ impl YouTubeApp {
             .child(feed_inner)
             .when(self.show_scrollbars, |d| {
                 d.child(Scrollbar::vertical(&self.feed_scroll_handle))
+            })
+            .into_any_element()
+    }
+
+    fn render_subscriptions_page(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (_cols, card_w) = self.grid_layout(window);
+        let is_signed_in = self.account.is_some();
+
+        if is_signed_in
+            && !self.subscriptions_show_all_channels
+            && !self.subscriptions_loading
+            && !self.subscriptions_loading_more
+            && self.subscriptions_continuation.is_some()
+        {
+            let offset_y: f32 = (-self.subscriptions_scroll_handle.offset().y).into();
+            let max_y: f32 = self.subscriptions_scroll_handle.max_offset().y.into();
+            if max_y > 0.0 && offset_y >= (max_y - 450.0) {
+                self.load_more_subscriptions(cx);
+            }
+        }
+
+        let ordered_channels = self.ordered_subscribed_channels();
+
+        let inner = div()
+            .id("subscriptions-scroll")
+            .track_scroll(&self.subscriptions_scroll_handle)
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .p_5()
+            .gap_5()
+            .when(!is_signed_in, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .py_16()
+                        .gap_3()
+                        .child(
+                            Icon::new(LucideIcon::Tv)
+                                .size(px(36.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_base()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground)
+                                .child("Sign in to view your subscriptions"),
+                        )
+                        .child(
+                            Button::new("subscriptions-signin")
+                                .primary()
+                                .small()
+                                .label("Sign in with YouTube")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_webview_login(cx);
+                                })),
+                        ),
+                )
+            })
+            .when(is_signed_in, |page| {
+                page.when(!ordered_channels.is_empty(), |page| {
+                    page.child(
+                        div()
+                            .id("subscriptions-channels-strip")
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_3()
+                            .pb_2()
+                            .overflow_x_scroll()
+                            .children(ordered_channels.iter().enumerate().map(|(i, (ch, show_dot))| {
+                                let cid = ch.channel_id.clone();
+                                let cname = ch.title.clone();
+                                let cav = ch.avatar_url.clone();
+                                let avatar_img = ch
+                                    .avatar_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u))
+                                    .or_else(|| self.channel_avatars.get(&ch.channel_id))
+                                    .cloned();
+                                let initial = ch
+                                    .title
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_else(|| "C".to_string());
+                                div()
+                                    .id(SharedString::from(format!("sub-ch-pill-{i}")))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .w(px(68.))
+                                    .flex_shrink_0()
+                                    .p_1()
+                                    .rounded(px(12.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seen_subscription_channels.insert(cid.clone());
+                                        this.open_channel(
+                                            cid.clone(),
+                                            Some(cname.clone()),
+                                            cav.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(54.))
+                                            .h(px(54.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size_full()
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(cx.theme().secondary)
+                                                    .when_some(avatar_img, |d, frame| {
+                                                        d.child(
+                                                            img(frame)
+                                                                .size_full()
+                                                                .rounded_full()
+                                                                .object_fit(ObjectFit::Cover),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        ch.avatar_url
+                                                            .as_ref()
+                                                            .and_then(|u| self.thumbnails.get(u))
+                                                            .or_else(|| self.channel_avatars.get(&ch.channel_id))
+                                                            .is_none(),
+                                                        |d| {
+                                                            d.text_sm()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child(initial)
+                                                        },
+                                                    ),
+                                            )
+                                            .when(*show_dot, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .right_0()
+                                                        .w(px(12.))
+                                                        .h(px(12.))
+                                                        .rounded_full()
+                                                        .border_2()
+                                                        .border_color(cx.theme().background)
+                                                        .bg(rgb(0x3ea6ff)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .truncate()
+                                            .child(ch.title.clone()),
+                                    )
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_bold()
+                                .text_color(cx.theme().foreground)
+                                .child(if self.subscriptions_show_all_channels {
+                                    "All subscriptions"
+                                } else {
+                                    "Latest"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("toggle-all-subscriptions")
+                                        .outline()
+                                        .xsmall()
+                                        .label(if self.subscriptions_show_all_channels {
+                                            "Latest videos"
+                                        } else {
+                                            "All subscriptions"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.subscriptions_show_all_channels =
+                                                !this.subscriptions_show_all_channels;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("refresh-subscriptions")
+                                        .outline()
+                                        .xsmall()
+                                        .loading(self.subscriptions_loading)
+                                        .label("Refresh")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_subscriptions(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when(
+                    self.subscriptions_loading
+                        && self.subscriptions_videos.is_empty()
+                        && ordered_channels.is_empty(),
+                    |p| {
+                        p.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .py_8()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(gpui_kit::component::spinner::Spinner::new())
+                                .child("Loading subscriptions…"),
+                        )
+                    },
+                )
+                .when_some(self.subscriptions_error.clone(), |p, err| {
+                    p.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().danger)
+                            .child(err),
+                    )
+                })
+                .when(self.subscriptions_show_all_channels, |p| {
+                    p.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_3()
+                            .children(ordered_channels.iter().enumerate().map(|(i, (ch, show_dot))| {
+                                let cid = ch.channel_id.clone();
+                                let cname = ch.title.clone();
+                                let cav = ch.avatar_url.clone();
+                                let avatar_img = ch
+                                    .avatar_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u))
+                                    .or_else(|| self.channel_avatars.get(&ch.channel_id))
+                                    .cloned();
+                                let initial = ch
+                                    .title
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_else(|| "C".to_string());
+                                div()
+                                    .id(SharedString::from(format!("sub-ch-card-{i}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .w(px(280.))
+                                    .p_3()
+                                    .rounded(px(14.))
+                                    .bg(cx.theme().secondary.opacity(0.35))
+                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.65)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.seen_subscription_channels.insert(cid.clone());
+                                        this.open_channel(
+                                            cid.clone(),
+                                            Some(cname.clone()),
+                                            cav.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(48.))
+                                            .h(px(48.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size_full()
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(cx.theme().secondary)
+                                                    .when_some(avatar_img, |d, frame| {
+                                                        d.child(
+                                                            img(frame)
+                                                                .size_full()
+                                                                .rounded_full()
+                                                                .object_fit(ObjectFit::Cover),
+                                                        )
+                                                    })
+                                                    .when(
+                                                        ch.avatar_url
+                                                            .as_ref()
+                                                            .and_then(|u| self.thumbnails.get(u))
+                                                            .or_else(|| self.channel_avatars.get(&ch.channel_id))
+                                                            .is_none(),
+                                                        |d| {
+                                                            d.text_sm()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child(initial)
+                                                        },
+                                                    ),
+                                            )
+                                            .when(*show_dot, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .right_0()
+                                                        .w(px(10.))
+                                                        .h(px(10.))
+                                                        .rounded_full()
+                                                        .border_2()
+                                                        .border_color(cx.theme().background)
+                                                        .bg(rgb(0x3ea6ff)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(ch.title.clone()),
+                                            )
+                                            .when_some(ch.subscriber_count.clone(), |d, subs| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(subs),
+                                                )
+                                            }),
+                                    )
+                            })),
+                    )
+                })
+                .when(!self.subscriptions_show_all_channels && !self.subscriptions_videos.is_empty(), |p| {
+                    p.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_4()
+                            .children(self.subscriptions_videos.iter().map(|video| {
+                                let thumb = video
+                                    .thumbnail_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u));
+                                let avatar = video
+                                    .avatar_url
+                                    .as_ref()
+                                    .and_then(|u| self.thumbnails.get(u))
+                                    .or_else(|| {
+                                        video
+                                            .channel_id
+                                            .as_ref()
+                                            .and_then(|id| self.channel_avatars.get(id))
+                                    });
+                                let v = video.clone();
+                                let v_rc = video.clone();
+                                let hover_c = self.video_hover_color(video);
+                                let ch_click = video.channel_id.clone().map(|cid| {
+                                    let cname = video.author.clone();
+                                    let cav = video.avatar_url.clone();
+                                    Box::new(cx.listener(move |this, _, _, cx| {
+                                        this.open_channel(
+                                            cid.clone(),
+                                            Some(cname.clone()),
+                                            cav.clone(),
+                                            cx,
+                                        );
+                                    })) as crate::app::cards::ChannelClickHandler
+                                });
+                                render_grid_video_card(
+                                    video,
+                                    card_w,
+                                    thumb,
+                                    avatar,
+                                    hover_c,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_video(v.clone(), window, cx);
+                                    }),
+                                    Some(Box::new(cx.listener(
+                                        move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                            this.open_video_context_menu(
+                                                v_rc.clone(),
+                                                ev.position,
+                                                cx,
+                                            );
+                                        },
+                                    ))),
+                                    ch_click,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .when(self.subscriptions_loading_more, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .py_4()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(gpui_kit::component::spinner::Spinner::new())
+                                .child("Loading more videos…"),
+                        )
+                    })
+                })
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .child(inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.subscriptions_scroll_handle))
             })
             .into_any_element()
     }
@@ -7364,6 +8132,134 @@ impl YouTubeApp {
                                     .default_value(false),
                                 )
                                 .description("Hide view counts on the video player screen."),
+                            ),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Sidebar Features")
+                            .item(
+                                SettingItem::new(
+                                    "Hide Home in Sidebar",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_sidebar_home
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_sidebar_home", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_sidebar_home = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide Home from the left sidebar while Zen Mode is active."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Subscriptions in Sidebar",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_sidebar_subscriptions
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting(
+                                                    "zen_hide_sidebar_subscriptions",
+                                                    val,
+                                                );
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_sidebar_subscriptions = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide Subscriptions from the left sidebar while Zen Mode is active."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Playlists in Sidebar",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_sidebar_playlists
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting(
+                                                    "zen_hide_sidebar_playlists",
+                                                    val,
+                                                );
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_sidebar_playlists = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide Playlists from the left sidebar while Zen Mode is active."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Downloads in Sidebar",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_sidebar_downloads
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting(
+                                                    "zen_hide_sidebar_downloads",
+                                                    val,
+                                                );
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_sidebar_downloads = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide Downloads from the left sidebar while Zen Mode is active."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide History in Sidebar",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_sidebar_history
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_sidebar_history", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_sidebar_history = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide History from the left sidebar while Zen Mode is active."),
                             )
                             .item(
                                 SettingItem::new(
@@ -8382,6 +9278,143 @@ fn playlist_thumb_cache_path(url: &str) -> Option<std::path::PathBuf> {
     settings_file_path().map(|p| {
         p.with_file_name("playlist_thumbs")
             .join(format!("{hash:016x}.img"))
+    })
+}
+
+fn is_recent_upload(published_time: Option<&str>, is_live: bool) -> bool {
+    if is_live {
+        return true;
+    }
+    let Some(raw) = published_time else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("just now")
+        || lower.contains("second")
+        || lower.contains("minute")
+        || lower.contains("hour")
+        || lower.contains("1 day")
+        || lower.contains("today")
+}
+
+fn subscriptions_cache_path(account_id: Option<&str>) -> Option<std::path::PathBuf> {
+    let key = account_id.unwrap_or("default");
+    let safe: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    settings_file_path().map(|p| p.with_file_name(format!("subscriptions_cache_{safe}.json")))
+}
+
+fn save_subscriptions_cache(
+    account_id: Option<&str>,
+    data: &crate::youtube::SubscriptionsData,
+) {
+    let Some(path) = subscriptions_cache_path(account_id) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::json!({
+        "channels": data.channels.iter().map(|c| serde_json::json!({
+            "channel_id": c.channel_id,
+            "title": c.title,
+            "avatar_url": c.avatar_url,
+            "subscriber_count": c.subscriber_count,
+        })).collect::<Vec<_>>(),
+        "videos": data.videos.iter().take(60).map(|v| serde_json::json!({
+            "video_id": v.video_id,
+            "title": v.title,
+            "author": v.author,
+            "channel_id": v.channel_id,
+            "duration": v.duration,
+            "view_count": v.view_count,
+            "published_time": v.published_time,
+            "thumbnail_url": v.thumbnail_url,
+            "avatar_url": v.avatar_url,
+            "is_live": v.is_live,
+        })).collect::<Vec<_>>(),
+    });
+    if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_subscriptions_cache(account_id: Option<&str>) -> Option<crate::youtube::SubscriptionsData> {
+    let path = subscriptions_cache_path(account_id)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let channels = val
+        .get("channels")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    Some(crate::youtube::SubscribedChannel {
+                        channel_id: c.get("channel_id")?.as_str()?.to_string(),
+                        title: c.get("title")?.as_str()?.to_string(),
+                        avatar_url: c
+                            .get("avatar_url")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        subscriber_count: c
+                            .get("subscriber_count")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let videos = val
+        .get("videos")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    Some(VideoSummary {
+                        video_id: v.get("video_id")?.as_str()?.to_string(),
+                        title: v.get("title")?.as_str()?.to_string(),
+                        author: v
+                            .get("author")
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("Unknown")
+                            .to_string(),
+                        channel_id: v
+                            .get("channel_id")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        duration: v
+                            .get("duration")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        view_count: v
+                            .get("view_count")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        published_time: v
+                            .get("published_time")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        thumbnail_url: v
+                            .get("thumbnail_url")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        avatar_url: v
+                            .get("avatar_url")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        is_live: v.get("is_live").and_then(|b| b.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(crate::youtube::SubscriptionsData {
+        channels,
+        videos,
+        continuation_token: None,
     })
 }
 
