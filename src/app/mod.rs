@@ -1,10 +1,12 @@
 pub mod cards;
+pub mod swipe_cue;
 pub mod watch;
 
 use crate::app::cards::{
     render_compact_skeleton_row, render_compact_video_row, render_grid_skeleton_card,
     render_grid_video_card, render_youtube_logo,
 };
+use crate::app::swipe_cue::{SwipeCue, pop_icon_scale};
 use crate::auth;
 use crate::player::{MpvPlayer, format_duration};
 use crate::youtube::{
@@ -18,10 +20,10 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode};
 use gpui_kit::{
     AnyElement, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement as _,
-    Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
-    div, img, point, prelude::FluentBuilder as _, px, relative, rgb,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, NavigationDirection,
+    ObjectFit, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
+    Task, Window, div, img, point, prelude::FluentBuilder as _, px, relative, rgb,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,6 +58,9 @@ pub struct YouTubeApp {
     pub player: Arc<MpvPlayer>,
     pub sidebar_collapsed: bool,
     pub route: Route,
+    pub back_stack: Vec<Route>,
+    pub forward_stack: Vec<Route>,
+    pub swipe_cue: Entity<SwipeCue>,
 
     pub search_input: Entity<InputState>,
     pub quick_search_input: Entity<InputState>,
@@ -95,6 +100,7 @@ pub struct YouTubeApp {
     pub selected_caption_lang: Option<String>,
     pub show_create_button: bool,
     pub show_notifications_button: bool,
+    pub player_ui_glass: bool,
     pub ui_scale: f32,
     pub show_notifications_menu: bool,
     pub notifications_loading: bool,
@@ -263,11 +269,16 @@ impl YouTubeApp {
             }
         });
 
+        let swipe_cue = cx.new(SwipeCue::new);
+
         let mut app = Self {
             yt,
             player,
             sidebar_collapsed: false,
             route: Route::Feed(NavSection::Home),
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            swipe_cue,
             search_input,
             quick_search_input,
             seek_slider,
@@ -302,6 +313,7 @@ impl YouTubeApp {
             selected_caption_lang: None,
             show_create_button: false,
             show_notifications_button: true,
+            player_ui_glass: false,
             ui_scale: 1.0,
             show_notifications_menu: false,
             notifications_loading: false,
@@ -544,10 +556,115 @@ impl YouTubeApp {
         }
     }
 
+    pub fn set_route(&mut self, next: Route) {
+        if self.route != next {
+            self.back_stack.push(self.route.clone());
+            if self.back_stack.len() > 50 {
+                self.back_stack.remove(0);
+            }
+            self.forward_stack.clear();
+            self.route = next;
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prev) = self.back_stack.pop() {
+            self.forward_stack.push(self.route.clone());
+            self.restore_route(prev, window, cx);
+        }
+    }
+
+    pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.forward_stack.pop() {
+            self.back_stack.push(self.route.clone());
+            self.restore_route(next, window, cx);
+        }
+    }
+
+    fn restore_route(&mut self, target: Route, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Route::Feed(NavSection::Home) => {
+                self.stop_player_if_away();
+                self.route = Route::Feed(NavSection::Home);
+                if self.feed_videos.is_empty() && !self.feed_loading {
+                    self.load_home_feed(None, cx);
+                }
+                cx.notify();
+            }
+            Route::Feed(NavSection::Trending) => {
+                self.stop_player_if_away();
+                self.route = Route::Feed(NavSection::Trending);
+                if self.feed_videos.is_empty() && !self.feed_loading {
+                    self.load_trending_only(cx);
+                }
+                cx.notify();
+            }
+            Route::Feed(NavSection::History) => {
+                self.stop_player_if_away();
+                self.route = Route::Feed(NavSection::History);
+                cx.notify();
+            }
+            Route::Search(q) => {
+                self.stop_player_if_away();
+                self.route = Route::Search(q.clone());
+                if self.search_videos.is_empty() && !self.search_loading {
+                    self.load_search_only(q, cx);
+                }
+                cx.notify();
+            }
+            Route::Watch(video_id) => {
+                let already_loaded = self
+                    .watch_data
+                    .as_ref()
+                    .is_some_and(|w| w.detail.video_id == video_id);
+                if already_loaded {
+                    self.miniplayer_active = false;
+                    self.miniplayer_drag_offset = None;
+                    self.route = Route::Watch(video_id);
+                    cx.notify();
+                } else if let Some(summary) = self
+                    .history
+                    .iter()
+                    .find(|v| v.video_id == video_id)
+                    .cloned()
+                    .or_else(|| {
+                        Some(VideoSummary {
+                            video_id: video_id.clone(),
+                            title: "Loading...".to_string(),
+                            author: String::new(),
+                            channel_id: None,
+                            duration: None,
+                            view_count: None,
+                            published_time: None,
+                            thumbnail_url: None,
+                            avatar_url: None,
+                            is_live: false,
+                        })
+                    })
+                {
+                    self.open_video_without_history_push(summary, window, cx);
+                }
+            }
+            Route::Settings => {
+                self.stop_player_if_away();
+                self.route = Route::Settings;
+                cx.notify();
+            }
+        }
+    }
+
     pub fn activate_miniplayer(&mut self, cx: &mut Context<Self>) {
         if matches!(self.route, Route::Watch(_)) {
             self.stop_player_if_away();
-            self.route = Route::Feed(NavSection::Home);
+            self.set_route(Route::Feed(NavSection::Home));
             cx.notify();
         }
     }
@@ -637,16 +754,17 @@ impl YouTubeApp {
 
     pub fn expand_miniplayer(&mut self, cx: &mut Context<Self>) {
         if let Some(v) = &self.miniplayer_video {
+            let vid = v.video_id.clone();
             self.miniplayer_active = false;
             self.miniplayer_drag_offset = None;
-            self.route = Route::Watch(v.video_id.clone());
+            self.set_route(Route::Watch(vid));
             cx.notify();
         }
     }
 
     pub fn navigate_home(&mut self, cx: &mut Context<Self>) {
         self.stop_player_if_away();
-        self.route = Route::Feed(NavSection::Home);
+        self.set_route(Route::Feed(NavSection::Home));
         if self.feed_videos.is_empty() && !self.feed_loading {
             self.load_home_feed(None, cx);
         }
@@ -655,7 +773,11 @@ impl YouTubeApp {
 
     pub fn navigate_trending(&mut self, cx: &mut Context<Self>) {
         self.stop_player_if_away();
-        self.route = Route::Feed(NavSection::Trending);
+        self.set_route(Route::Feed(NavSection::Trending));
+        self.load_trending_only(cx);
+    }
+
+    fn load_trending_only(&mut self, cx: &mut Context<Self>) {
         self.feed_loading = true;
         self.feed_error = None;
         cx.notify();
@@ -686,7 +808,7 @@ impl YouTubeApp {
 
     pub fn load_home_feed(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
         self.stop_player_if_away();
-        self.route = Route::Feed(NavSection::Home);
+        self.set_route(Route::Feed(NavSection::Home));
         self.active_chip = chip_params.clone();
         self.feed_loading = true;
         self.feed_error = None;
@@ -769,7 +891,11 @@ impl YouTubeApp {
 
     pub fn perform_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.stop_player_if_away();
-        self.route = Route::Search(query.clone());
+        self.set_route(Route::Search(query.clone()));
+        self.load_search_only(query, cx);
+    }
+
+    fn load_search_only(&mut self, query: String, cx: &mut Context<Self>) {
         self.search_loading = true;
         self.search_error = None;
         self.search_videos.clear();
@@ -800,6 +926,16 @@ impl YouTubeApp {
     }
 
     pub fn open_video(
+        &mut self,
+        summary: VideoSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_route(Route::Watch(summary.video_id.clone()));
+        self.open_video_without_history_push(summary, window, cx);
+    }
+
+    fn open_video_without_history_push(
         &mut self,
         summary: VideoSummary,
         window: &mut Window,
@@ -947,6 +1083,22 @@ impl YouTubeApp {
         if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
+
+        if event.keystroke.modifiers.alt && key == "left" && self.can_go_back() {
+            self.swipe_cue.update(cx, |cue, cx| {
+                cue.trigger_launch(NavigationDirection::Back, cx);
+            });
+            self.go_back(window, cx);
+            return;
+        }
+        if event.keystroke.modifiers.alt && key == "right" && self.can_go_forward() {
+            self.swipe_cue.update(cx, |cue, cx| {
+                cue.trigger_launch(NavigationDirection::Forward, cx);
+            });
+            self.go_forward(window, cx);
+            return;
+        }
+
         if !matches!(self.route, Route::Watch(_)) {
             return;
         }
@@ -1088,7 +1240,11 @@ impl YouTubeApp {
         .detach();
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let sidebar_pop = pop_icon_scale("header-sidebar-pop", self.sidebar_collapsed, window, cx);
+        let mic_pop = pop_icon_scale("header-mic-pop", self.is_listening, window, cx);
+        let bell_pop = pop_icon_scale("header-bell-pop", self.show_notifications_menu, window, cx);
+
         div()
             .flex()
             .flex_row()
@@ -1106,18 +1262,29 @@ impl YouTubeApp {
                     .items_center()
                     .gap_3()
                     .child(
-                        Button::new("toggle-sidebar")
-                            .ghost()
-                            .small()
-                            .icon(if self.sidebar_collapsed {
-                                LucideIcon::PanelLeftOpen
-                            } else {
-                                LucideIcon::PanelLeftClose
-                            })
+                        div()
+                            .id("toggle-sidebar")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.7)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_collapsed = !this.sidebar_collapsed;
                                 cx.notify();
-                            })),
+                            }))
+                            .child(
+                                Icon::new(if self.sidebar_collapsed {
+                                    LucideIcon::PanelLeftOpen
+                                } else {
+                                    LucideIcon::PanelLeftClose
+                                })
+                                .size(px(16.0 * sidebar_pop))
+                                .text_color(cx.theme().foreground),
+                            ),
                     )
                     .child(
                         div()
@@ -1204,7 +1371,7 @@ impl YouTubeApp {
                             }))
                             .child(
                                 Icon::new(LucideIcon::Mic)
-                                    .size(px(18.))
+                                    .size(px(18.0 * mic_pop))
                                     .text_color(if self.is_listening {
                                         gpui_kit::Hsla::from(gpui_kit::rgb(0xffffff))
                                     } else {
@@ -1270,7 +1437,7 @@ impl YouTubeApp {
                                 }))
                                 .child(
                                     Icon::new(LucideIcon::Bell)
-                                        .size(px(19.))
+                                        .size(px(19.0 * bell_pop))
                                         .text_color(cx.theme().foreground),
                                 )
                                 .when(self.unseen_notifications_count > 0, |bell| {
@@ -1324,7 +1491,7 @@ impl YouTubeApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if is_signed_in {
                                     this.stop_player_if_away();
-                                    this.route = Route::Settings;
+                                    this.set_route(Route::Settings);
                                     cx.notify();
                                 } else {
                                     this.start_webview_login(cx);
@@ -1416,7 +1583,7 @@ impl YouTubeApp {
                     is_history,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
-                        this.route = Route::Feed(NavSection::History);
+                        this.set_route(Route::Feed(NavSection::History));
                         cx.notify();
                     }),
                     cx,
@@ -1428,7 +1595,7 @@ impl YouTubeApp {
                     is_settings,
                     cx.listener(|this, _, _, cx| {
                         this.stop_player_if_away();
-                        this.route = Route::Settings;
+                        this.set_route(Route::Settings);
                         cx.notify();
                     }),
                     cx,
@@ -1473,7 +1640,7 @@ impl YouTubeApp {
                 is_history,
                 cx.listener(|this, _, _, cx| {
                     this.stop_player_if_away();
-                    this.route = Route::Feed(NavSection::History);
+                    this.set_route(Route::Feed(NavSection::History));
                     cx.notify();
                 }),
                 cx,
@@ -1485,7 +1652,7 @@ impl YouTubeApp {
                 is_settings,
                 cx.listener(|this, _, _, cx| {
                     this.stop_player_if_away();
-                    this.route = Route::Settings;
+                    this.set_route(Route::Settings);
                     cx.notify();
                 }),
                 cx,
@@ -2151,7 +2318,7 @@ impl YouTubeApp {
             .items_start()
             .justify_center()
             .pt(top_pad)
-            .bg(rgb(0x000000).opacity(0.62 * anim_p))
+            .bg(rgb(0x000000).opacity(0.74 * anim_p))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_quick_search = false;
                 cx.notify();
@@ -2159,15 +2326,14 @@ impl YouTubeApp {
             .child(
                 div()
                     .id("quick-search-card")
+                    .relative()
                     .flex()
                     .flex_col()
                     .w(px(620.))
                     .max_h(px(500.))
-                    .rounded(px(16.))
-                    .bg(cx.theme().popover.opacity(0.88 * anim_p))
+                    .rounded(px(18.))
+                    .bg(rgb(0x16161a).opacity(0.96 * anim_p))
                     .shadow_xl()
-                    .border_1()
-                    .border_color(rgb(0xffffff).opacity(0.14 * anim_p))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -2179,8 +2345,9 @@ impl YouTubeApp {
                             .gap_2p5()
                             .px_4()
                             .h(px(52.))
+                            .bg(rgb(0xffffff).opacity(0.045 * anim_p))
                             .border_b_1()
-                            .border_color(cx.theme().border.opacity(0.6))
+                            .border_color(rgb(0xffffff).opacity(0.08 * anim_p))
                             .child(
                                 Icon::new(LucideIcon::Search)
                                     .size(px(18.))
@@ -2623,6 +2790,90 @@ impl YouTubeApp {
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
+                                    .child("Player UI Background"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Solid (theme colors) or translucent glass"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("player-bg-solid")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .text_xs()
+                                    .font_medium()
+                                    .cursor_pointer()
+                                    .when(!self.player_ui_glass, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                    })
+                                    .when(self.player_ui_glass, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.player_ui_glass = false;
+                                        cx.notify();
+                                    }))
+                                    .child("Solid"),
+                            )
+                            .child(
+                                div()
+                                    .id("player-bg-glass")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .text_xs()
+                                    .font_medium()
+                                    .cursor_pointer()
+                                    .when(self.player_ui_glass, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                    })
+                                    .when(!self.player_ui_glass, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.player_ui_glass = true;
+                                        cx.notify();
+                                    }))
+                                    .child("Glass"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p_4()
+                    .rounded(cx.theme().radius_lg)
+                    .bg(cx.theme().secondary.opacity(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
                                     .child("Appearance"),
                             )
                             .child(
@@ -2804,6 +3055,41 @@ impl Render for YouTubeApp {
             .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    if this.can_go_back() {
+                        this.swipe_cue.update(cx, |cue, cx| {
+                            cue.trigger_launch(NavigationDirection::Back, cx);
+                        });
+                        this.go_back(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    if this.can_go_forward() {
+                        this.swipe_cue.update(cx, |cue, cx| {
+                            cue.trigger_launch(NavigationDirection::Forward, cx);
+                        });
+                        this.go_forward(window, cx);
+                    }
+                }),
+            )
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                let can_back = this.can_go_back();
+                let can_forward = this.can_go_forward();
+                let turned = this
+                    .swipe_cue
+                    .update(cx, |cue, cx| cue.follow(ev, can_back, can_forward, cx));
+                if let Some(dir) = turned {
+                    match dir {
+                        NavigationDirection::Back => this.go_back(window, cx),
+                        NavigationDirection::Forward => this.go_forward(window, cx),
+                    }
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
                 if let Some(offset) = this.miniplayer_drag_offset {
                     this.miniplayer_pos =
@@ -2822,7 +3108,7 @@ impl Render for YouTubeApp {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .when(!is_fullscreen_watch, |this| this.child(self.render_header(cx)))
+            .when(!is_fullscreen_watch, |this| this.child(self.render_header(window, cx)))
             .when(!is_fullscreen_watch, |this| {
                 this.child(
                     div()
@@ -2848,7 +3134,16 @@ impl Render for YouTubeApp {
                         .bg(cx.theme().border.opacity(0.45)),
                 )
             })
-            .child(div().flex_1().min_w_0().min_h_0().child(content))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content)
+                    .child(self.swipe_cue.clone()),
+            )
             .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
                 this.child(
                     div()

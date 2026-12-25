@@ -1,16 +1,16 @@
 use crate::app::{PlayerSettingsTab, YouTubeApp};
 use crate::app::cards::{render_avatar, render_compact_skeleton_row, render_compact_video_row};
+use crate::app::swipe_cue::pop_icon_scale;
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, rgb,
+    StyledImage as _, Window, canvas, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 
 impl YouTubeApp {
@@ -120,6 +120,7 @@ impl YouTubeApp {
                     vp_w,
                     None,
                     true,
+                    window,
                     cx,
                 ))
                 .into_any_element();
@@ -136,8 +137,8 @@ impl YouTubeApp {
         let player_height = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
 
         let player_viewport =
-            self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, cx);
-        let metadata_and_comments = self.render_watch_metadata(&watch, cx);
+            self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);
+        let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
         let related_column = self.render_up_next(&watch, cx);
 
         div()
@@ -179,8 +180,56 @@ impl YouTubeApp {
         player_width: f32,
         height: Option<gpui_kit::Pixels>,
         is_fullscreen: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let play_pop = pop_icon_scale("player-play-pop", snapshot.is_playing, window, cx);
+        let mute_pop = pop_icon_scale("player-mute-pop", snapshot.muted, window, cx);
+        let cc_pop = pop_icon_scale("player-cc-pop", self.captions_enabled, window, cx);
+        let settings_pop = pop_icon_scale("player-settings-pop", self.show_player_settings, window, cx);
+        let theater_pop = pop_icon_scale("player-theater-pop", self.theater_mode, window, cx);
+        let fs_pop = pop_icon_scale("player-fs-pop", is_fullscreen, window, cx);
+
+        let is_glass = self.player_ui_glass;
+        let pill_bg = if is_glass {
+            Hsla::from(rgb(0xffffff)).opacity(0.14)
+        } else {
+            cx.theme().popover
+        };
+        let popup_bg = if is_glass {
+            Hsla::from(rgb(0x16161a)).opacity(0.84)
+        } else {
+            cx.theme().popover
+        };
+        let ctrl_fg = if is_glass {
+            Hsla::from(rgb(0xffffff))
+        } else {
+            cx.theme().foreground
+        };
+        let ctrl_muted = if is_glass {
+            Hsla::from(rgb(0xcccccc))
+        } else {
+            cx.theme().muted_foreground
+        };
+        let ctrl_hover = if is_glass {
+            Hsla::from(rgb(0xffffff)).opacity(0.16)
+        } else {
+            cx.theme().secondary
+        };
+        let ctrl_active_bg = if is_glass {
+            Hsla::from(rgb(0xffffff)).opacity(0.22)
+        } else {
+            cx.theme().secondary
+        };
+        let vol_frac = if snapshot.muted {
+            0.0_f32
+        } else {
+            (snapshot.volume as f32 / 100.0).clamp(0.0, 1.0)
+        };
+        let vol_bounds = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 72.0_f32)));
+        let vol_bounds_canvas = vol_bounds.clone();
+        let vol_bounds_down = vol_bounds.clone();
+        let vol_bounds_move = vol_bounds.clone();
         let pos_str = format_duration(snapshot.position_secs);
         let dur_secs = if snapshot.duration_secs > 0.0 {
             snapshot.duration_secs
@@ -406,10 +455,8 @@ impl YouTubeApp {
                                     .px_2()
                                     .h(px(38.))
                                     .rounded_full()
-                                    .bg(rgb(0xffffff).opacity(0.14))
+                                    .bg(pill_bg)
                                     .shadow_md()
-                                    .border_1()
-                                    .border_color(rgb(0xffffff).opacity(0.24))
                                     .child(
                                         div()
                                             .id("player-play-pause")
@@ -420,7 +467,7 @@ impl YouTubeApp {
                                             .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.player.toggle_play();
                                                 cx.notify();
@@ -431,8 +478,8 @@ impl YouTubeApp {
                                                 } else {
                                                     LucideIcon::Play
                                                 })
-                                                .size(px(17.))
-                                                .text_color(rgb(0xffffff)),
+                                                .size(px(17.0 * play_pop))
+                                                .text_color(ctrl_fg),
                                             ),
                                     )
                                     .when_some(next_video, |this, next| {
@@ -446,14 +493,14 @@ impl YouTubeApp {
                                                 .h(px(32.))
                                                 .rounded_full()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                                .hover(move |s| s.bg(ctrl_hover))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.open_video(next.clone(), window, cx);
                                                 }))
                                                 .child(
                                                     Icon::new(LucideIcon::SkipForward)
                                                         .size(px(17.))
-                                                        .text_color(rgb(0xffffff)),
+                                                        .text_color(ctrl_fg),
                                                 ),
                                         )
                                     })
@@ -467,7 +514,7 @@ impl YouTubeApp {
                                             .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let muted = this.player.snapshot().muted;
                                                 this.player.set_mute(!muted);
@@ -479,15 +526,70 @@ impl YouTubeApp {
                                                 } else {
                                                     LucideIcon::Volume2
                                                 })
-                                                .size(px(17.))
-                                                .text_color(rgb(0xffffff)),
+                                                .size(px(17.0 * mute_pop))
+                                                .text_color(ctrl_fg),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .w(px(76.))
+                                            .id("player-volume-bar")
+                                            .relative()
+                                            .w(px(72.))
+                                            .py_2()
                                             .px_1()
-                                            .child(Slider::new(&self.volume_slider).w_full()),
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                    let (left, width) = vol_bounds_down.get();
+                                                    let click_x: f32 = ev.position.x.into();
+                                                    let frac = ((click_x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                                                    this.player.set_mute(false);
+                                                    this.player.set_volume((frac * 100.0) as f64);
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            )
+                                            .on_mouse_move(
+                                                cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                                                    if ev.pressed_button == Some(MouseButton::Left) {
+                                                        let (left, width) = vol_bounds_move.get();
+                                                        let move_x: f32 = ev.position.x.into();
+                                                        let frac = ((move_x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                                                        this.player.set_mute(false);
+                                                        this.player.set_volume((frac * 100.0) as f64);
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        vol_bounds_canvas.set((
+                                                            bounds.origin.x.into(),
+                                                            bounds.size.width.into(),
+                                                        ));
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(4.))
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(ctrl_fg.opacity(0.24))
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .rounded_full()
+                                                            .w(gpui_kit::relative(vol_frac))
+                                                            .bg(ctrl_fg),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -495,7 +597,7 @@ impl YouTubeApp {
                                             .pr_2()
                                             .text_xs()
                                             .font_medium()
-                                            .text_color(rgb(0xffffff))
+                                            .text_color(ctrl_fg)
                                             .child(format!("{pos_str} / {dur_str}")),
                                     ),
                             )
@@ -508,10 +610,8 @@ impl YouTubeApp {
                                     .px_2()
                                     .h(px(38.))
                                     .rounded_full()
-                                    .bg(rgb(0xffffff).opacity(0.14))
+                                    .bg(pill_bg)
                                     .shadow_md()
-                                    .border_1()
-                                    .border_color(rgb(0xffffff).opacity(0.24))
                                     .child(
                                         div()
                                             .id("player-captions")
@@ -523,9 +623,9 @@ impl YouTubeApp {
                                             .rounded_full()
                                             .cursor_pointer()
                                             .when(self.captions_enabled, |s| {
-                                                s.bg(rgb(0xffffff).opacity(0.22))
+                                                s.bg(ctrl_active_bg)
                                             })
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.captions_enabled = !this.captions_enabled;
                                                 if this.captions_enabled && !has_captions {
@@ -539,11 +639,11 @@ impl YouTubeApp {
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::Captions)
-                                                    .size(px(17.))
+                                                    .size(px(17.0 * cc_pop))
                                                     .text_color(if self.captions_enabled {
-                                                        rgb(0xff4e45)
+                                                        Hsla::from(rgb(0xff4e45))
                                                     } else {
-                                                        rgb(0xffffff)
+                                                        ctrl_fg
                                                     }),
                                             ),
                                     )
@@ -556,8 +656,8 @@ impl YouTubeApp {
                                             .cursor_pointer()
                                             .text_xs()
                                             .font_medium()
-                                            .text_color(rgb(0xffffff))
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .text_color(ctrl_fg)
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_speed_menu = !this.show_speed_menu;
                                                 this.show_quality_menu = false;
@@ -575,8 +675,8 @@ impl YouTubeApp {
                                             .cursor_pointer()
                                             .text_xs()
                                             .font_medium()
-                                            .text_color(rgb(0xffffff))
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .text_color(ctrl_fg)
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_quality_menu = !this.show_quality_menu;
                                                 this.show_speed_menu = false;
@@ -596,9 +696,9 @@ impl YouTubeApp {
                                             .rounded_full()
                                             .cursor_pointer()
                                             .when(self.show_player_settings, |s| {
-                                                s.bg(rgb(0xffffff).opacity(0.22))
+                                                s.bg(ctrl_active_bg)
                                             })
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_player_settings = !this.show_player_settings;
                                                 this.player_settings_tab = PlayerSettingsTab::Root;
@@ -608,8 +708,8 @@ impl YouTubeApp {
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::Settings)
-                                                    .size(px(16.))
-                                                    .text_color(rgb(0xffffff)),
+                                                    .size(px(16.0 * settings_pop))
+                                                    .text_color(ctrl_fg),
                                             ),
                                     )
                                     .child(
@@ -622,14 +722,14 @@ impl YouTubeApp {
                                             .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.activate_miniplayer(cx);
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::PictureInPicture2)
                                                     .size(px(15.))
-                                                    .text_color(rgb(0xffffff)),
+                                                    .text_color(ctrl_fg),
                                             ),
                                     )
                                     .child(
@@ -642,15 +742,15 @@ impl YouTubeApp {
                                             .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.theater_mode = !this.theater_mode;
                                                 cx.notify();
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::Tv)
-                                                    .size(px(15.))
-                                                    .text_color(rgb(0xffffff)),
+                                                    .size(px(15.0 * theater_pop))
+                                                    .text_color(ctrl_fg),
                                             ),
                                     )
                                     .child(
@@ -663,7 +763,7 @@ impl YouTubeApp {
                                             .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(|_, _, window, cx| {
                                                 window.toggle_fullscreen();
                                                 cx.notify();
@@ -674,8 +774,8 @@ impl YouTubeApp {
                                                 } else {
                                                     LucideIcon::Maximize
                                                 })
-                                                .size(px(16.))
-                                                .text_color(rgb(0xffffff)),
+                                                .size(px(16.0 * fs_pop))
+                                                .text_color(ctrl_fg),
                                             ),
                                     ),
                             ),
@@ -697,10 +797,8 @@ impl YouTubeApp {
                         .p_1p5()
                         .gap_0p5()
                         .rounded(px(10.))
-                        .bg(rgb(0x262626).opacity(0.72))
+                        .bg(popup_bg)
                         .shadow_xl()
-                        .border_1()
-                        .border_color(rgb(0xffffff).opacity(0.24))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(speeds.into_iter().enumerate().map(|(idx, spd)| {
                             let is_active = (spd - cur_speed).abs() < 0.05;
@@ -719,8 +817,8 @@ impl YouTubeApp {
                                 .py_1p5()
                                 .rounded(px(6.))
                                 .cursor_pointer()
-                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
-                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                                .when(is_active, |s| s.bg(ctrl_active_bg))
+                                .hover(move |s| s.bg(ctrl_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.player.set_speed(spd);
                                     this.show_speed_menu = false;
@@ -730,7 +828,7 @@ impl YouTubeApp {
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(ctrl_fg)
                                         .child(label),
                                 )
                                 .when(is_active, |s| {
@@ -758,10 +856,8 @@ impl YouTubeApp {
                         .p_1p5()
                         .gap_0p5()
                         .rounded(px(10.))
-                        .bg(rgb(0x262626).opacity(0.72))
+                        .bg(popup_bg)
                         .shadow_xl()
-                        .border_1()
-                        .border_color(rgb(0xffffff).opacity(0.24))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(watch.stream_options.iter().enumerate().map(|(idx, opt)| {
                             let is_active = opt.label == self.selected_quality;
@@ -776,8 +872,8 @@ impl YouTubeApp {
                                 .py_1p5()
                                 .rounded(px(6.))
                                 .cursor_pointer()
-                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
-                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                                .when(is_active, |s| s.bg(ctrl_active_bg))
+                                .hover(move |s| s.bg(ctrl_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select_quality(&opt_clone, cx);
                                 }))
@@ -785,7 +881,7 @@ impl YouTubeApp {
                                     div()
                                         .text_xs()
                                         .font_medium()
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(ctrl_fg)
                                         .child(opt.label.clone()),
                                 )
                                 .when(is_active, |s| {
@@ -832,39 +928,37 @@ impl YouTubeApp {
                         .p_1p5()
                         .gap_0p5()
                         .rounded(px(12.))
-                        .bg(rgb(0x262626).opacity(0.72))
+                        .bg(popup_bg)
                         .shadow_xl()
-                        .border_1()
-                        .border_color(rgb(0xffffff).opacity(0.24))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .when(tab == PlayerSettingsTab::Root, |menu| {
                             menu.child(
-                                settings_row("ps-quality", "Quality", &qual_text, cx.listener(|this, _, _, cx| {
+                                settings_row("ps-quality", "Quality", &qual_text, ctrl_fg, ctrl_muted, ctrl_hover, cx.listener(|this, _, _, cx| {
                                     this.player_settings_tab = PlayerSettingsTab::Quality;
                                     cx.notify();
                                 })),
                             )
                             .child(
-                                settings_row("ps-speed", "Playback speed", &speed_text, cx.listener(|this, _, _, cx| {
+                                settings_row("ps-speed", "Playback speed", &speed_text, ctrl_fg, ctrl_muted, ctrl_hover, cx.listener(|this, _, _, cx| {
                                     this.player_settings_tab = PlayerSettingsTab::Speed;
                                     cx.notify();
                                 })),
                             )
                             .child(
-                                settings_row("ps-audio", "Audio track", &audio_text, cx.listener(|this, _, _, cx| {
+                                settings_row("ps-audio", "Audio track", &audio_text, ctrl_fg, ctrl_muted, ctrl_hover, cx.listener(|this, _, _, cx| {
                                     this.player_settings_tab = PlayerSettingsTab::Audio;
                                     cx.notify();
                                 })),
                             )
                             .child(
-                                settings_row("ps-subs", "Subtitles / CC", &caption_text, cx.listener(|this, _, _, cx| {
+                                settings_row("ps-subs", "Subtitles / CC", &caption_text, ctrl_fg, ctrl_muted, ctrl_hover, cx.listener(|this, _, _, cx| {
                                     this.player_settings_tab = PlayerSettingsTab::Subtitles;
                                     cx.notify();
                                 })),
                             )
                         })
                         .when(tab == PlayerSettingsTab::Quality, |menu| {
-                            menu.child(settings_back("Quality", cx.listener(|this, _, _, cx| {
+                            menu.child(settings_back("Quality", ctrl_fg, ctrl_hover, cx.listener(|this, _, _, cx| {
                                 this.player_settings_tab = PlayerSettingsTab::Root;
                                 cx.notify();
                             })))
@@ -875,6 +969,9 @@ impl YouTubeApp {
                                     SharedString::from(format!("ps-q-{i}")),
                                     opt.label.clone(),
                                     active,
+                                    ctrl_fg,
+                                    ctrl_hover,
+                                    ctrl_active_bg,
                                     cx.listener(move |this, _, _, cx| {
                                         this.select_quality(&opt_c, cx);
                                         this.show_player_settings = false;
@@ -885,7 +982,7 @@ impl YouTubeApp {
                         })
                         .when(tab == PlayerSettingsTab::Speed, |menu| {
                             let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-                            menu.child(settings_back("Playback speed", cx.listener(|this, _, _, cx| {
+                            menu.child(settings_back("Playback speed", ctrl_fg, ctrl_hover, cx.listener(|this, _, _, cx| {
                                 this.player_settings_tab = PlayerSettingsTab::Root;
                                 cx.notify();
                             })))
@@ -900,6 +997,9 @@ impl YouTubeApp {
                                     SharedString::from(format!("ps-s-{i}")),
                                     lbl,
                                     active,
+                                    ctrl_fg,
+                                    ctrl_hover,
+                                    ctrl_active_bg,
                                     cx.listener(move |this, _, _, cx| {
                                         this.player.set_speed(spd);
                                         this.show_player_settings = false;
@@ -910,7 +1010,7 @@ impl YouTubeApp {
                             }))
                         })
                         .when(tab == PlayerSettingsTab::Audio, |menu| {
-                            menu.child(settings_back("Audio track", cx.listener(|this, _, _, cx| {
+                            menu.child(settings_back("Audio track", ctrl_fg, ctrl_hover, cx.listener(|this, _, _, cx| {
                                 this.player_settings_tab = PlayerSettingsTab::Root;
                                 cx.notify();
                             })))
@@ -920,7 +1020,7 @@ impl YouTubeApp {
                                         .px_2p5()
                                         .py_2()
                                         .text_xs()
-                                        .text_color(rgb(0xaaaaaa))
+                                        .text_color(ctrl_muted)
                                         .child("Default audio track"),
                                 )
                             })
@@ -931,6 +1031,9 @@ impl YouTubeApp {
                                     SharedString::from(format!("ps-a-{i}")),
                                     trk.label.clone(),
                                     active,
+                                    ctrl_fg,
+                                    ctrl_hover,
+                                    ctrl_active_bg,
                                     cx.listener(move |this, _, _, cx| {
                                         this.select_audio_track(&trk_c, cx);
                                     }),
@@ -938,7 +1041,7 @@ impl YouTubeApp {
                             }))
                         })
                         .when(tab == PlayerSettingsTab::Subtitles, |menu| {
-                            menu.child(settings_back("Subtitles / CC", cx.listener(|this, _, _, cx| {
+                            menu.child(settings_back("Subtitles / CC", ctrl_fg, ctrl_hover, cx.listener(|this, _, _, cx| {
                                 this.player_settings_tab = PlayerSettingsTab::Root;
                                 cx.notify();
                             })))
@@ -946,6 +1049,9 @@ impl YouTubeApp {
                                 "ps-sub-off",
                                 "Off".to_string(),
                                 !self.captions_enabled,
+                                ctrl_fg,
+                                ctrl_hover,
+                                ctrl_active_bg,
                                 cx.listener(|this, _, _, cx| {
                                     this.select_caption_track(None, cx);
                                 }),
@@ -958,6 +1064,9 @@ impl YouTubeApp {
                                     SharedString::from(format!("ps-sub-{i}")),
                                     trk.name.clone(),
                                     active,
+                                    ctrl_fg,
+                                    ctrl_hover,
+                                    ctrl_active_bg,
                                     cx.listener(move |this, _, _, cx| {
                                         this.select_caption_track(Some(&trk_c), cx);
                                     }),
@@ -972,6 +1081,7 @@ impl YouTubeApp {
     fn render_watch_metadata(
         &self,
         watch: &crate::youtube::WatchData,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let detail = &watch.detail;
@@ -1111,15 +1221,16 @@ impl YouTubeApp {
                                         }
                                         cx.notify();
                                     }))
-                                    .child(
+                                    .child({
+                                        let like_pop = pop_icon_scale("watch-like-pop", is_liked, window, cx);
                                         Icon::new(LucideIcon::ThumbsUp)
-                                            .size(px(16.))
+                                            .size(px(16.0 * like_pop))
                                             .text_color(if is_liked {
                                                 cx.theme().background
                                             } else {
                                                 cx.theme().foreground
-                                            }),
-                                    )
+                                            })
+                                    })
                                     .child(if is_liked { "Liked" } else { "Like" }),
                             )
                             .child(
@@ -1388,6 +1499,9 @@ fn settings_row<F>(
     id: &'static str,
     label: &'static str,
     value: &str,
+    fg: Hsla,
+    muted: Hsla,
+    hover_bg: Hsla,
     on_click: F,
 ) -> AnyElement
 where
@@ -1403,13 +1517,13 @@ where
         .py_2()
         .rounded(px(8.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
         .child(
             div()
                 .text_xs()
                 .font_medium()
-                .text_color(rgb(0xffffff))
+                .text_color(fg)
                 .child(label),
         )
         .child(
@@ -1419,18 +1533,18 @@ where
                 .items_center()
                 .gap_1()
                 .text_xs()
-                .text_color(rgb(0xcccccc))
+                .text_color(muted)
                 .child(value.to_string())
                 .child(
                     Icon::new(LucideIcon::ChevronRight)
                         .size(px(14.))
-                        .text_color(rgb(0xcccccc)),
+                        .text_color(muted),
                 ),
         )
         .into_any_element()
 }
 
-fn settings_back<F>(title: &'static str, on_click: F) -> AnyElement
+fn settings_back<F>(title: &'static str, fg: Hsla, hover_bg: Hsla, on_click: F) -> AnyElement
 where
     F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 {
@@ -1445,20 +1559,20 @@ where
         .mb_1()
         .rounded(px(8.))
         .border_b_1()
-        .border_color(rgb(0xffffff).opacity(0.12))
+        .border_color(fg.opacity(0.12))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0xffffff).opacity(0.1)))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
         .child(
             Icon::new(LucideIcon::ChevronLeft)
                 .size(px(15.))
-                .text_color(rgb(0xffffff)),
+                .text_color(fg),
         )
         .child(
             div()
                 .text_xs()
                 .font_semibold()
-                .text_color(rgb(0xffffff))
+                .text_color(fg)
                 .child(title),
         )
         .into_any_element()
@@ -1468,6 +1582,9 @@ fn settings_opt<F>(
     id: impl Into<SharedString>,
     label: String,
     active: bool,
+    fg: Hsla,
+    hover_bg: Hsla,
+    active_bg: Hsla,
     on_click: F,
 ) -> AnyElement
 where
@@ -1484,14 +1601,14 @@ where
         .py_1p5()
         .rounded(px(6.))
         .cursor_pointer()
-        .when(active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
-        .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+        .when(active, |s| s.bg(active_bg))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(on_click)
         .child(
             div()
                 .text_xs()
                 .font_medium()
-                .text_color(rgb(0xffffff))
+                .text_color(fg)
                 .child(label),
         )
         .when(active, |s| {
