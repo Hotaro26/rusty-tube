@@ -444,6 +444,7 @@ fn run_mpv_worker(
         set_opt(mpv, "demuxer-seekable-cache", "yes");
         set_opt(mpv, "hr-seek", "yes");
         set_opt(mpv, "video-sync", "audio");
+        set_opt(mpv, "audio-buffer", "0.08");
         set_opt(mpv, "network-timeout", "10");
         set_opt(mpv, "vd-lavc-threads", "0");
         let vol_opt = format!("{:.0}", initial_volume.clamp(0.0, 100.0));
@@ -592,8 +593,6 @@ fn run_mpv_worker(
                             set_prop_flag(mpv, "pause", false);
                         }
                         if let Ok(mut g) = snapshot.lock() {
-                            g.is_loading = false;
-                            g.is_playing = true;
                             g.error = None;
                         }
                     }
@@ -672,18 +671,9 @@ fn run_mpv_worker(
                             if let Ok(mut g) = snapshot.lock() {
                                 g.frame = Some(img);
                                 g.frame_seq = g.frame_seq.wrapping_add(1);
+                                g.is_loading = false;
                             }
                             frames_rendered_since_load = frames_rendered_since_load.saturating_add(1);
-                        }
-                        if temp_muted_for_frame && frames_rendered_since_load >= 5 {
-                            let buffering_now = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
-                            let seeking_now = get_prop_flag(mpv, "seeking").unwrap_or(false);
-                            let paused_now = get_prop_flag(mpv, "pause").unwrap_or(true);
-                            let cur_pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
-                            if !buffering_now && !seeking_now && !paused_now && cur_pos > 0.1 {
-                                temp_muted_for_frame = false;
-                                set_prop_flag(mpv, "mute", user_muted);
-                            }
                         }
                     }
                 }
@@ -701,13 +691,30 @@ fn run_mpv_worker(
             if (paused_for_cache || seeking) && file_loaded && !temp_muted_for_frame {
                 temp_muted_for_frame = true;
                 set_prop_flag(mpv, "mute", true);
+            } else if temp_muted_for_frame
+                && file_loaded
+                && active_epoch == playback_epoch.load(Ordering::Acquire)
+                && frames_rendered_since_load >= 8
+                && !paused_for_cache
+                && !seeking
+                && !paused
+                && pos > 0.15
+                && (buffered >= 0.8 || (dur > 0.0 && pos + 0.6 >= dur))
+            {
+                temp_muted_for_frame = false;
+                set_prop_flag(mpv, "mute", user_muted);
             }
 
             if let Ok(mut g) = snapshot.lock() {
                 if file_loaded && active_epoch == playback_epoch.load(Ordering::Acquire) {
                     if pending_pause.load(Ordering::Acquire) == -1 {
-                        g.is_playing = !paused && dur > 0.0;
+                        g.is_playing = !paused
+                            && dur > 0.0
+                            && frames_rendered_since_load > 0
+                            && !paused_for_cache
+                            && !seeking;
                     }
+                    g.is_loading = frames_rendered_since_load == 0;
                     g.is_buffering = paused_for_cache || seeking;
                     g.position_secs = pos;
                     g.duration_secs = dur;

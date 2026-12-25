@@ -269,6 +269,10 @@ pub struct YouTubeApp {
     pub seek_dur_secs: f64,
     last_frame_seq: u64,
     last_pos_tenths: u64,
+    last_is_buffering: bool,
+    last_is_loading: bool,
+    last_is_playing: bool,
+    last_has_error: bool,
     _player_poll_task: Task<()>,
     _account_refresh_task: Task<()>,
     _home_feed_refresh_task: Task<()>,
@@ -450,8 +454,13 @@ impl YouTubeApp {
                         }
                         let snap = app.player.snapshot();
                         let pos_tenths = (snap.position_secs * 10.0) as u64;
+                        let has_error = snap.error.is_some();
                         let changed = snap.frame_seq != app.last_frame_seq
-                            || pos_tenths != app.last_pos_tenths;
+                            || pos_tenths != app.last_pos_tenths
+                            || snap.is_buffering != app.last_is_buffering
+                            || snap.is_loading != app.last_is_loading
+                            || snap.is_playing != app.last_is_playing
+                            || has_error != app.last_has_error;
 
                         if snap.duration_secs > 0.0 && !app.is_seeking {
                             let max_dur = snap.duration_secs as f32;
@@ -510,6 +519,10 @@ impl YouTubeApp {
                         if changed || hide_changed {
                             app.last_frame_seq = snap.frame_seq;
                             app.last_pos_tenths = pos_tenths;
+                            app.last_is_buffering = snap.is_buffering;
+                            app.last_is_loading = snap.is_loading;
+                            app.last_is_playing = snap.is_playing;
+                            app.last_has_error = has_error;
                             cx.notify();
                         }
                     })
@@ -740,6 +753,10 @@ impl YouTubeApp {
             seek_dur_secs: 0.0,
             last_frame_seq: 0,
             last_pos_tenths: 0,
+            last_is_buffering: false,
+            last_is_loading: false,
+            last_is_playing: false,
+            last_has_error: false,
             _player_poll_task: poll_task,
             _account_refresh_task: account_refresh_task,
             _home_feed_refresh_task: home_feed_refresh_task,

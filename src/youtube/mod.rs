@@ -883,9 +883,10 @@ impl YouTubeService {
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let is_signed_in = cookie_lock.read().await.is_some();
             let anon_yt_opt = Self::innertube_anon(&anon_lock).await.ok();
 
-            let (info_res, anon_info_res, next_res, comments_res) = tokio::join!(
+            let (info_res, anon_info_res, next_res, comments_res, home_rec_res) = tokio::join!(
                 yt.get_video_info(&video_id),
                 async {
                     if let Some(ay) = &anon_yt_opt {
@@ -895,7 +896,14 @@ impl YouTubeService {
                     }
                 },
                 yt.get_watch_next(&video_id),
-                yt.get_comments(&video_id)
+                yt.get_comments(&video_id),
+                async {
+                    if is_signed_in {
+                        yt.get_home_feed(None).await.ok()
+                    } else {
+                        None
+                    }
+                }
             );
 
             let mut player =
@@ -1205,12 +1213,13 @@ impl YouTubeService {
                     .map(|s| s.url.clone())
             };
 
-            let (author_avatar, related_videos) = match next_res {
+            let (author_avatar, mut related_videos) = match next_res {
                 Ok(next) => {
                     let avatar = next.current_author_avatar.map(|u| normalize_url(&u));
                     let related = next
                         .related_videos
                         .into_iter()
+                        .filter(|r| !r.video_id.is_empty() && r.video_id != video_id)
                         .map(|r| VideoSummary {
                             video_id: r.video_id,
                             title: r.title,
@@ -1232,6 +1241,64 @@ impl YouTubeService {
                 }
                 Err(_) => (None, Vec::new()),
             };
+
+            if let Some(home_feed) = home_rec_res {
+                let account_recs: Vec<VideoSummary> = home_feed
+                    .videos
+                    .into_iter()
+                    .filter(|v| !v.id.is_empty() && v.id != video_id)
+                    .map(|v| VideoSummary {
+                        video_id: v.id,
+                        title: v.title,
+                        author: v
+                            .author
+                            .as_ref()
+                            .map(|a| a.name.clone())
+                            .unwrap_or_else(|| "Unknown".to_string()),
+                        channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                        duration: v.duration,
+                        view_count: v.view_count,
+                        published_time: v.published_time,
+                        thumbnail_url: v
+                            .thumbnails
+                            .thumbnails
+                            .last()
+                            .or_else(|| v.thumbnails.thumbnails.first())
+                            .map(|t| normalize_url(&t.url)),
+                        avatar_url: v
+                            .author
+                            .as_ref()
+                            .and_then(|a| a.thumbnails.thumbnails.last())
+                            .map(|t| normalize_url(&t.url)),
+                        is_live: v.is_live,
+                    })
+                    .collect();
+
+                if !account_recs.is_empty() {
+                    let mut merged = Vec::with_capacity(related_videos.len() + account_recs.len());
+                    let mut seen = std::collections::HashSet::new();
+                    let mut rel_iter = related_videos.into_iter();
+                    let mut rec_iter = account_recs.into_iter();
+                    loop {
+                        let rel_next = rel_iter.next();
+                        let rec_next = rec_iter.next();
+                        if rel_next.is_none() && rec_next.is_none() {
+                            break;
+                        }
+                        if let Some(v) = rel_next {
+                            if seen.insert(v.video_id.clone()) {
+                                merged.push(v);
+                            }
+                        }
+                        if let Some(v) = rec_next {
+                            if seen.insert(v.video_id.clone()) {
+                                merged.push(v);
+                            }
+                        }
+                    }
+                    related_videos = merged;
+                }
+            }
 
             let (comments, total_comments_text) = match comments_res {
                 Ok(c) => {
