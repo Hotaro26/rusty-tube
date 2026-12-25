@@ -3045,15 +3045,15 @@ impl YouTubeApp {
         .detach();
     }
 
-    pub fn video_hover_color(&self, video: &VideoSummary) -> Option<Hsla> {
+    pub fn thumbnail_hover_color(&self, url: Option<&str>) -> Option<Hsla> {
         if !self.dynamic_hover_color {
             return None;
         }
-        video
-            .thumbnail_url
-            .as_ref()
-            .and_then(|u| self.thumbnail_colors.get(u))
-            .copied()
+        url.and_then(|u| self.thumbnail_colors.get(u)).copied()
+    }
+
+    pub fn video_hover_color(&self, video: &VideoSummary) -> Option<Hsla> {
+        self.thumbnail_hover_color(video.thumbnail_url.as_deref())
     }
 
     fn enqueue_playlist_image(&mut self, url: String, cx: &mut Context<Self>) {
@@ -4255,6 +4255,10 @@ impl YouTubeApp {
                                     .and_then(|u| self.thumbnails.get(u))
                                     .cloned();
                                 let thumb_h = (card_w - 8.0) * (9.0 / 16.0);
+                                let hover_bg = self
+                                    .thumbnail_hover_color(pl.thumbnail_url.as_deref())
+                                    .map(|c| c.opacity(0.22))
+                                    .unwrap_or_else(|| cx.theme().secondary.opacity(0.45));
                                 div()
                                     .id(SharedString::from(format!("pl-card-{i}")))
                                     .flex()
@@ -4263,7 +4267,7 @@ impl YouTubeApp {
                                     .w(px(card_w))
                                     .p_1()
                                     .rounded(px(14.))
-                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+                                    .hover(move |s| s.bg(hover_bg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_playlist_view(pl_open.clone(), cx);
