@@ -36,11 +36,13 @@ impl YouTubeApp {
     pub fn render_watch_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.watch_loading && self.watch_data.is_none() {
             let (stacked, up_next_col_w, _, player_h) = self.watch_layout_metrics(window);
+            let snapshot = self.player.snapshot();
             let loading_thumb = self
                 .watch_thumbnail_url
                 .as_ref()
                 .and_then(|u| self.thumbnails.get(u))
                 .cloned();
+            let show_spinner = snapshot.frame.is_none() || snapshot.is_buffering;
 
             let player_skeleton = div()
                 .relative()
@@ -49,7 +51,7 @@ impl YouTubeApp {
                 .rounded(px(12.))
                 .overflow_hidden()
                 .bg(rgb(0x0f0f0f))
-                .when_some(loading_thumb, |box_div, frame| {
+                .when_some(snapshot.frame.clone(), |box_div, frame| {
                     box_div.child(
                         img(frame)
                             .size_full()
@@ -57,20 +59,32 @@ impl YouTubeApp {
                             .object_fit(ObjectFit::Cover),
                     )
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .bg(rgb(0x000000).opacity(0.45))
-                        .text_color(rgb(0xffffff))
-                        .child(Spinner::new())
-                        .child(div().text_sm().child("Loading video…")),
-                );
+                .when(snapshot.frame.is_none(), |box_div| {
+                    box_div.when_some(loading_thumb, |inner, frame| {
+                        inner.child(
+                            img(frame)
+                                .size_full()
+                                .rounded(px(12.))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
+                })
+                .when(show_spinner, |box_div| {
+                    box_div.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .bg(rgb(0x000000).opacity(0.45))
+                            .text_color(rgb(0xffffff))
+                            .child(Spinner::new())
+                            .child(div().text_sm().child("Loading video…")),
+                    )
+                });
 
             let left_col = div()
                 .flex()
