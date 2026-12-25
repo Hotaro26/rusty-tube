@@ -120,6 +120,7 @@ pub struct YouTubeApp {
     pub yt: Arc<YouTubeService>,
     pub player: Arc<MpvPlayer>,
     pub sidebar_collapsed: bool,
+    pub collapsed_sidebar_style: String,
     pub route: Route,
     pub back_stack: Vec<Route>,
     pub forward_stack: Vec<Route>,
@@ -557,6 +558,7 @@ impl YouTubeApp {
             yt,
             player,
             sidebar_collapsed: load_saved_sidebar_collapsed(),
+            collapsed_sidebar_style: load_saved_string("collapsed_sidebar_style", "detached"),
             route: Route::Feed(NavSection::Home),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -2823,10 +2825,11 @@ impl YouTubeApp {
         };
 
         if show_mini {
+            let attached = self.collapsed_sidebar_style == "attached";
             return div()
                 .flex()
                 .flex_col()
-                .items_start()
+                .map(|d| if attached { d.items_start() } else { d.items_center() })
                 .w(px(anim_w))
                 .h_full()
                 .overflow_hidden()
@@ -3073,29 +3076,39 @@ impl YouTubeApp {
     {
         use gpui_kit::component::tooltip::Tooltip;
 
+        let attached = self.collapsed_sidebar_style == "attached";
+
         div()
             .id(id)
             .relative()
             .flex()
             .items_center()
             .justify_center()
-            .w(px(44.))
-            .h(px(38.))
-            .rounded_l_none()
-            .rounded_tr(px(10.))
-            .rounded_br(px(10.))
+            .map(|d| {
+                if attached {
+                    d.w(px(44.))
+                        .h(px(38.))
+                        .rounded_l_none()
+                        .rounded_tr(px(10.))
+                        .rounded_br(px(10.))
+                } else {
+                    d.w(px(36.)).h(px(36.)).rounded(cx.theme().radius)
+                }
+            })
             .cursor_pointer()
             .when(active, |s| {
-                s.bg(cx.theme().primary.opacity(0.16)).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(8.))
-                        .bottom(px(8.))
-                        .w(px(3.))
-                        .rounded_r_full()
-                        .bg(cx.theme().primary),
-                )
+                s.bg(cx.theme().primary.opacity(0.16)).when(attached, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(8.))
+                            .bottom(px(8.))
+                            .w(px(3.))
+                            .rounded_r_full()
+                            .bg(cx.theme().primary),
+                    )
+                })
             })
             .when(!active, |s| s.hover(|h| h.bg(cx.theme().secondary.opacity(0.55))))
             .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
@@ -5895,6 +5908,33 @@ impl YouTubeApp {
                                     .default_value(false),
                                 )
                                 .description("Saved automatically across restarts."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Collapsed Sidebar Style",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("detached".into(), "Detached (centered)".into()),
+                                            ("attached".into(), "Attached (left edge)".into()),
+                                        ],
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).collapsed_sidebar_style.clone().into()
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_string_setting("collapsed_sidebar_style", val.as_ref());
+                                                w.update(cx, |this, cx| {
+                                                    this.collapsed_sidebar_style = val.to_string();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value("detached"),
+                                )
+                                .description("Choose whether the collapsed sidebar active pill is centered or attached to the left edge."),
                             )
                             .item(
                                 SettingItem::new(

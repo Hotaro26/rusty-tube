@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::{
@@ -81,8 +82,12 @@ impl YouTubeApp {
                             .gap_2()
                             .bg(rgb(0x000000).opacity(0.45))
                             .text_color(rgb(0xffffff))
-                            .child(Spinner::new())
-                            .child(div().text_sm().child("Loading video…")),
+                            .child(
+                                ProgressCircle::new("yt-watch-skeleton-loader")
+                                    .loading(true)
+                                    .with_size(px(46.))
+                                    .color(Hsla::from(rgb(0xffffff))),
+                            ),
                     )
                 });
 
@@ -539,7 +544,8 @@ impl YouTubeApp {
                                 .bg(rgb(0x000000).opacity(0.28))
                                 .text_color(rgb(0xffffff))
                                 .child(
-                                    Spinner::new()
+                                    ProgressCircle::new("yt-watch-frame-loader")
+                                        .loading(true)
                                         .with_size(px(46.))
                                         .color(Hsla::from(rgb(0xffffff))),
                                 )
@@ -561,7 +567,8 @@ impl YouTubeApp {
                             .items_center()
                             .justify_center()
                             .child(
-                                Spinner::new()
+                                ProgressCircle::new("yt-watch-buffer-loader")
+                                    .loading(true)
                                     .with_size(px(46.))
                                     .color(Hsla::from(rgb(0xffffff))),
                             ),
