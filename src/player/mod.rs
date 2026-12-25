@@ -2,16 +2,16 @@ use gpui_kit::RenderImage;
 use smallvec::smallvec;
 use image::{Frame, RgbaImage};
 use libmpv_sys::{
-    mpv_command, mpv_create, mpv_destroy, mpv_event_id_MPV_EVENT_END_FILE,
-    mpv_event_id_MPV_EVENT_FILE_LOADED, mpv_event_id_MPV_EVENT_NONE, mpv_format_MPV_FORMAT_DOUBLE,
+    mpv_command, mpv_create, mpv_destroy, mpv_end_file_reason_MPV_END_FILE_REASON_ERROR,
+    mpv_error_string, mpv_event_end_file, mpv_event_id_MPV_EVENT_END_FILE,
+    mpv_event_id_MPV_EVENT_FILE_LOADED, mpv_event_id_MPV_EVENT_LOG_MESSAGE,
+    mpv_event_id_MPV_EVENT_NONE, mpv_event_log_message, mpv_format_MPV_FORMAT_DOUBLE,
     mpv_format_MPV_FORMAT_FLAG, mpv_get_property, mpv_handle, mpv_initialize, mpv_render_context,
     mpv_render_context_create, mpv_render_context_free, mpv_render_context_render,
     mpv_render_context_set_update_callback, mpv_render_context_update, mpv_render_param,
-    mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-    mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-    mpv_render_param_type,
-    mpv_set_option_string,
-    mpv_set_property, mpv_set_property_string, mpv_wait_event,
+    mpv_render_param_type, mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+    mpv_render_param_type_MPV_RENDER_PARAM_INVALID, mpv_request_log_messages,
+    mpv_set_option_string, mpv_set_property, mpv_set_property_string, mpv_wait_event,
 };
 
 const MPV_RENDER_PARAM_SW_SIZE: mpv_render_param_type = 17;
@@ -20,7 +20,7 @@ const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
 const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -61,6 +61,7 @@ impl Default for PlayerSnapshot {
 
 enum PlayerCommand {
     Load {
+        epoch: u64,
         video_url: String,
         audio_url: Option<String>,
         seek_secs: Option<f64>,
@@ -79,6 +80,7 @@ enum PlayerCommand {
 pub struct MpvPlayer {
     tx: mpsc::Sender<PlayerCommand>,
     snapshot: Arc<Mutex<PlayerSnapshot>>,
+    playback_epoch: Arc<AtomicU64>,
     _worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -86,16 +88,19 @@ impl MpvPlayer {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(PlayerSnapshot::default()));
+        let playback_epoch = Arc::new(AtomicU64::new(0));
         let snapshot_clone = snapshot.clone();
+        let epoch_clone = playback_epoch.clone();
 
         let worker = thread::Builder::new()
             .name("mpv-worker".to_string())
-            .spawn(move || run_mpv_worker(rx, snapshot_clone))
+            .spawn(move || run_mpv_worker(rx, snapshot_clone, epoch_clone))
             .ok();
 
         Self {
             tx,
             snapshot,
+            playback_epoch,
             _worker: worker,
         }
     }
@@ -108,12 +113,15 @@ impl MpvPlayer {
     }
 
     pub fn load(&self, video_url: String, audio_url: Option<String>, seek_secs: Option<f64>) {
+        let epoch = self.playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.snapshot.lock() {
+            guard.frame = None;
             guard.is_loading = true;
             guard.error = None;
             guard.position_secs = seek_secs.unwrap_or(0.0);
         }
         let _ = self.tx.send(PlayerCommand::Load {
+            epoch,
             video_url,
             audio_url,
             seek_secs,
@@ -167,6 +175,7 @@ impl MpvPlayer {
     }
 
     pub fn stop(&self) {
+        self.playback_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.frame = None;
             guard.is_playing = false;
@@ -192,7 +201,11 @@ unsafe extern "C" fn on_mpv_render_update(ctx: *mut c_void) {
     }
 }
 
-fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerSnapshot>>) {
+fn run_mpv_worker(
+    rx: mpsc::Receiver<PlayerCommand>,
+    snapshot: Arc<Mutex<PlayerSnapshot>>,
+    playback_epoch: Arc<AtomicU64>,
+) {
     unsafe {
         let mpv = mpv_create();
         if mpv.is_null() {
@@ -224,6 +237,7 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
             mpv_destroy(mpv);
             return;
         }
+        mpv_request_log_messages(mpv, c"warn".as_ptr());
 
         let api_type = CString::new("sw").unwrap();
         let mut render_params = [
@@ -260,15 +274,20 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
         let mut size_arr: [c_int; 2] = [RENDER_WIDTH as c_int, RENDER_HEIGHT as c_int];
         let mut pending_audio_url: Option<String> = None;
         let mut pending_seek_secs: Option<f64> = None;
+        let mut active_epoch: u64 = 0;
+        let mut file_loaded = false;
 
         'main: loop {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     PlayerCommand::Load {
+                        epoch,
                         video_url,
                         audio_url,
                         seek_secs,
                     } => {
+                        active_epoch = epoch;
+                        file_loaded = false;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
@@ -298,6 +317,7 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                         run_cmd(mpv, &["audio-add", &url, "select"]);
                     }
                     PlayerCommand::Stop => {
+                        file_loaded = false;
                         pending_audio_url = None;
                         pending_seek_secs = None;
                         run_cmd(mpv, &["stop"]);
@@ -316,25 +336,60 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                     break;
                 }
                 if ev_ref.event_id == mpv_event_id_MPV_EVENT_FILE_LOADED {
-                    if let Some(audio) = pending_audio_url.take() {
-                        run_cmd(mpv, &["audio-add", &audio, "select"]);
+                    tracing::info!("mpv file loaded");
+                    file_loaded = active_epoch == playback_epoch.load(Ordering::Acquire);
+                    if file_loaded {
+                        if let Some(audio) = pending_audio_url.take() {
+                            run_cmd(mpv, &["audio-add", &audio, "select"]);
+                        }
+                        if let Some(secs) = pending_seek_secs.take() {
+                            if secs > 0.5 {
+                                let target = format!("{secs:.3}");
+                                run_cmd(mpv, &["seek", &target, "absolute"]);
+                            }
+                        }
+                        if let Ok(mut g) = snapshot.lock() {
+                            g.is_loading = false;
+                            g.is_playing = true;
+                            g.error = None;
+                        }
                     }
-                    if let Some(secs) = pending_seek_secs.take() {
-                        if secs > 0.5 {
-                            let target = format!("{secs:.3}");
-                            run_cmd(mpv, &["seek", &target, "absolute"]);
+                } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_END_FILE {
+                    file_loaded = false;
+                    let mut err_msg: Option<String> = None;
+                    if !ev_ref.data.is_null() {
+                        let end = &*(ev_ref.data as *const mpv_event_end_file);
+                        let err_c = mpv_error_string(end.error);
+                        let err_str = if err_c.is_null() {
+                            "unknown".to_string()
+                        } else {
+                            CStr::from_ptr(err_c).to_string_lossy().into_owned()
+                        };
+                        tracing::warn!(reason = end.reason, error = end.error, err_str = %err_str, "mpv end file");
+                        if end.reason == mpv_end_file_reason_MPV_END_FILE_REASON_ERROR as i32 || end.error < 0 {
+                            err_msg = Some(format!("Playback error: {err_str}"));
                         }
                     }
                     if let Ok(mut g) = snapshot.lock() {
                         g.is_loading = false;
-                        g.is_playing = true;
-                        g.error = None;
-                    }
-                } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_END_FILE {
-                    if let Ok(mut g) = snapshot.lock() {
-                        g.is_loading = false;
                         g.is_playing = false;
+                        if let Some(e) = err_msg {
+                            g.error = Some(e);
+                        }
                     }
+                } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_LOG_MESSAGE && !ev_ref.data.is_null() {
+                    let log = &*(ev_ref.data as *const mpv_event_log_message);
+                    let prefix = if log.prefix.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(log.prefix).to_string_lossy().into_owned()
+                    };
+                    let text = if log.text.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(log.text).to_string_lossy().trim().to_string()
+                    };
+                    tracing::warn!(prefix = %prefix, "mpv: {text}");
                 }
             }
 
@@ -365,7 +420,10 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                         },
                     ];
 
-                    if mpv_render_context_render(render_ctx, params.as_mut_ptr()) >= 0 {
+                    if mpv_render_context_render(render_ctx, params.as_mut_ptr()) >= 0
+                        && file_loaded
+                        && active_epoch == playback_epoch.load(Ordering::Acquire)
+                    {
                         if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, buf) {
                             let img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
                             if let Ok(mut g) = snapshot.lock() {
@@ -385,9 +443,11 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
             let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
 
             if let Ok(mut g) = snapshot.lock() {
-                g.is_playing = !paused && dur > 0.0;
-                g.position_secs = pos;
-                g.duration_secs = dur;
+                if file_loaded && active_epoch == playback_epoch.load(Ordering::Acquire) {
+                    g.is_playing = !paused && dur > 0.0;
+                    g.position_secs = pos;
+                    g.duration_secs = dur;
+                }
                 g.volume = vol;
                 g.muted = muted;
                 g.speed = speed;
