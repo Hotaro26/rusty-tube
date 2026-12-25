@@ -6,7 +6,7 @@ use crate::app::cards::{
     render_compact_skeleton_row, render_compact_video_row, render_grid_skeleton_card,
     render_grid_video_card, render_youtube_logo,
 };
-use crate::app::swipe_cue::{SwipeCue, pop_icon_scale};
+use crate::app::swipe_cue::{SwipeCue, SwipeTurned, pop_icon_scale};
 use crate::auth;
 use crate::player::{MpvPlayer, format_duration};
 use crate::youtube::{
@@ -295,6 +295,14 @@ impl YouTubeApp {
         });
 
         let swipe_cue = cx.new(SwipeCue::new);
+        let swipe_sub = cx.subscribe_in(
+            &swipe_cue,
+            window,
+            |this, _, ev: &SwipeTurned, window, cx| match ev.0 {
+                NavigationDirection::Back => this.go_back(window, cx),
+                NavigationDirection::Forward => this.go_forward(window, cx),
+            },
+        );
 
         let mut app = Self {
             yt,
@@ -374,7 +382,14 @@ impl YouTubeApp {
             last_frame_seq: 0,
             last_pos_tenths: 0,
             _player_poll_task: poll_task,
-            _subscriptions: vec![search_sub, quick_search_sub, seek_sub, vol_sub, window_act_sub],
+            _subscriptions: vec![
+                search_sub,
+                quick_search_sub,
+                seek_sub,
+                vol_sub,
+                window_act_sub,
+                swipe_sub,
+            ],
         };
 
         if has_saved_cookie {
@@ -2350,6 +2365,7 @@ impl YouTubeApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_2p5()
                             .px_4()
@@ -2394,6 +2410,8 @@ impl YouTubeApp {
                                 .id("quick-search-results")
                                 .flex()
                                 .flex_col()
+                                .flex_1()
+                                .min_h_0()
                                 .overflow_y_scroll()
                                 .max_h(px(420.))
                                 .p_2()
@@ -2878,9 +2896,10 @@ impl YouTubeApp {
             .id("miniplayer-card")
             .absolute()
             .left(px(cur_x.clamp(8.0, (vp_w - card_w - 8.0).max(8.0))))
-            .top(px(cur_y.clamp(8.0, (vp_h - card_h - 8.0).max(8.0))))
+            .top(px(cur_y.clamp(64.0, (vp_h - card_h - 8.0).max(64.0))))
             .w(px(card_w))
             .max_w(px(card_w))
+            .max_h(px(270.))
             .flex()
             .flex_col()
             .rounded(px(12.))
@@ -2901,6 +2920,7 @@ impl YouTubeApp {
             .child(
                 div()
                     .relative()
+                    .flex_shrink_0()
                     .w_full()
                     .h(px(191.))
                     .overflow_hidden()

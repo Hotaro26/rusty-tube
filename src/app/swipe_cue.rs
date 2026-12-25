@@ -4,13 +4,16 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, ElementId, Hsla, IntoElement, NavigationDirection, ParentElement, Pixels, Point,
-    Render, Rgba, ScrollDelta, ScrollEvent, Styled, TouchPhase, Window, div, point, px,
+    Context, ElementId, EventEmitter, Hsla, IntoElement, NavigationDirection, ParentElement, Pixels,
+    Point, Render, Rgba, ScrollDelta, ScrollEvent, Styled, TouchPhase, Window, div, point, px,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct SwipeTurned(pub NavigationDirection);
 
 const REACH: Pixels = px(110.);
 const DRIFT: Pixels = px(48.);
-const PAUSE: Duration = Duration::from_millis(180);
+const PAUSE: Duration = Duration::from_millis(160);
 
 const STRETCH: f32 = 0.3;
 const PEEK: f32 = 0.6;
@@ -126,13 +129,12 @@ impl SwipeTracker {
         }
         if lifted {
             self.spent = true;
+            if x.abs() >= REACH {
+                self.travel = Point::default();
+                return Some(direction(x));
+            }
         }
-        if x.abs() < REACH || self.phased != lifted {
-            return None;
-        }
-        self.spent = true;
-        self.travel = Point::default();
-        Some(direction(x))
+        None
     }
 
     pub fn pull(&self) -> Option<(NavigationDirection, f32)> {
@@ -167,6 +169,8 @@ pub struct SwipeCue {
     launched: Option<Instant>,
     beat: Option<Instant>,
 }
+
+impl EventEmitter<SwipeTurned> for SwipeCue {}
 
 impl SwipeCue {
     pub fn new(_: &mut Context<Self>) -> Self {
@@ -238,9 +242,14 @@ impl SwipeCue {
         None
     }
 
-    fn step(&mut self) -> bool {
+    fn step(&mut self, cx: &mut Context<Self>) -> bool {
         if self.pull.is_some() && self.tracker.pull().is_none() {
-            self.pull = None;
+            if let Some(prev_pull) = self.pull.take() {
+                if prev_pull >= 1.0 {
+                    self.launched = Some(Instant::now());
+                    cx.emit(SwipeTurned(self.direction));
+                }
+            }
         }
 
         let now = Instant::now();
@@ -288,7 +297,7 @@ impl SwipeCue {
 
 impl Render for SwipeCue {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let moving = self.step();
+        let moving = self.step(cx);
         if moving {
             window.request_animation_frame();
         } else {
