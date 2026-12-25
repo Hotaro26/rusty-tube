@@ -228,6 +228,7 @@ pub struct YouTubeApp {
     pub account: Option<AccountProfile>,
     pub saved_accounts: Vec<auth::SavedAccount>,
     pub active_account_id: Option<String>,
+    pub confirm_logout_account: Option<(String, String)>,
     pub login_in_progress: bool,
     pub login_error: Option<String>,
     pub is_listening: bool,
@@ -642,6 +643,7 @@ impl YouTubeApp {
             account: None,
             saved_accounts: accounts_store.accounts,
             active_account_id: accounts_store.active_id,
+            confirm_logout_account: None,
             login_in_progress: false,
             login_error: None,
             is_listening: false,
@@ -4556,6 +4558,7 @@ impl YouTubeApp {
                                             let rem_app = acc_list_app.clone();
                                             let switch_id = acc.id.clone();
                                             let rem_id = acc.id.clone();
+                                            let rem_name = acc.name.clone();
                                             div()
                                                 .flex()
                                                 .flex_row()
@@ -4616,10 +4619,12 @@ impl YouTubeApp {
                                                             Button::new(SharedString::from(format!("acc-del-{idx}")))
                                                                 .ghost()
                                                                 .xsmall()
-                                                                .icon(LucideIcon::Trash)
+                                                                .icon(LucideIcon::LogOut)
                                                                 .on_click(move |_, _, cx| {
                                                                     rem_app.update(cx, |this, cx| {
-                                                                        this.remove_account(rem_id.clone(), cx);
+                                                                        this.confirm_logout_account =
+                                                                            Some((rem_id.clone(), rem_name.clone()));
+                                                                        cx.notify();
                                                                     });
                                                                 }),
                                                         ),
@@ -5854,6 +5859,82 @@ impl Render for YouTubeApp {
             })
             .when_some(self.video_context_menu.clone(), |this, menu| {
                 this.child(self.render_video_context_menu(&menu, window, cx))
+            })
+            .when_some(self.confirm_logout_account.clone(), |this, (acc_id, acc_name)| {
+                let id_confirm = acc_id;
+                this.child(
+                    div()
+                        .id("logout-confirm-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x000000).opacity(0.55))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_logout_account = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("logout-confirm-dialog")
+                                .w(px(360.))
+                                .p_5()
+                                .rounded(px(16.))
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .shadow_xl()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(format!("Log out of {acc_name}?")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("This will sign out and remove this saved account session from RustyTube."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            Button::new("cancel-logout-btn")
+                                                .outline()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_logout_account = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("confirm-logout-btn")
+                                                .danger()
+                                                .small()
+                                                .icon(LucideIcon::LogOut)
+                                                .label("Log out")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_logout_account = None;
+                                                    this.remove_account(id_confirm.clone(), cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
             })
             .when(
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),

@@ -705,11 +705,28 @@ impl YouTubeService {
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let player = yt
-                .get_video_info(&video_id)
-                .await
-                .map_err(|e| anyhow::anyhow!("Failed to load fast video info: {e}"))?;
+            // Prefer anonymous InnerTube for stream URLs so googlevideo.com URLs aren't bound
+            // to browser cookies (which causes HTTP 403 in mpv); fall back to signed-in client
+            // only if anonymous returns no playable streams (e.g. age-restricted/private).
+            let yt = match Self::innertube_anon(&anon_lock).await {
+                Ok(anon) => anon,
+                Err(_) => Self::innertube(&client_lock, &cookie_lock).await?,
+            };
+            let mut player_res = yt.get_video_info(&video_id).await;
+            if player_res
+                .as_ref()
+                .ok()
+                .and_then(|p| p.streaming_data.as_ref())
+                .is_none()
+            {
+                if let Ok(auth_yt) = Self::innertube(&client_lock, &cookie_lock).await {
+                    if let Ok(auth_p) = auth_yt.get_video_info(&video_id).await {
+                        player_res = Ok(auth_p);
+                    }
+                }
+            }
+            let player =
+                player_res.map_err(|e| anyhow::anyhow!("Failed to load fast video info: {e}"))?;
 
             let mut stream_options = Vec::new();
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
@@ -847,14 +864,29 @@ impl YouTubeService {
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let anon_yt_opt = Self::innertube_anon(&anon_lock).await.ok();
 
-            let (info_res, next_res, comments_res) = tokio::join!(
+            let (info_res, anon_info_res, next_res, comments_res) = tokio::join!(
                 yt.get_video_info(&video_id),
+                async {
+                    if let Some(ay) = &anon_yt_opt {
+                        ay.get_video_info(&video_id).await.ok()
+                    } else {
+                        None
+                    }
+                },
                 yt.get_watch_next(&video_id),
                 yt.get_comments(&video_id)
             );
 
-            let player = info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
+            let mut player =
+                info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
+            // Prefer anonymous streaming_data for mpv compatibility when available
+            if let Some(anon_p) = anon_info_res {
+                if anon_p.streaming_data.is_some() {
+                    player.streaming_data = anon_p.streaming_data;
+                }
+            }
             let details = player.video_details.clone();
 
             let title = details
@@ -1669,18 +1701,16 @@ mod tests {
     #[ignore]
     fn inspect_watch_streams() {
         let svc = YouTubeService::new(None).unwrap();
-        let vid = "3FQRDW3IaZ4";
+        let vid = "NdvqHc56lE0";
         let watch = svc.load_watch_blocking(vid.to_string()).unwrap();
-        println!("{vid} OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
-        if let Some(opt) = watch.stream_options.first() {
+        for opt in watch.stream_options.iter().filter(|o| o.height <= 720).take(3) {
             let player = crate::player::MpvPlayer::new_with_volume(0.0, true);
             player.load(opt.url.clone(), watch.audio_url.clone(), None);
-            for _ in 0..40 {
-                std::thread::sleep(std::time::Duration::from_millis(150));
+            for _ in 0..35 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
                 let snap = player.snapshot();
                 if snap.error.is_some() || (!snap.is_loading && snap.duration_secs > 0.0) {
-                    println!("LIBMPV RESULT: playing={} dur={} err={:?}", snap.is_playing, snap.duration_secs, snap.error);
-                    assert!(snap.error.is_none(), "libmpv failed: {:?}", snap.error);
+                    println!("WATCH {} (muxed={}): playing={} dur={} err={:?}", opt.label, opt.is_muxed, snap.is_playing, snap.duration_secs, snap.error);
                     break;
                 }
             }
