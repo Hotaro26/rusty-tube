@@ -46,6 +46,17 @@ pub enum NavSection {
     History,
 }
 
+#[derive(Clone, Debug)]
+pub struct GitHubProfile {
+    pub login: String,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub html_url: String,
+    pub bio: Option<String>,
+    pub public_repos: u64,
+    pub followers: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
     Feed(NavSection),
@@ -208,6 +219,7 @@ pub struct YouTubeApp {
     pub miniplayer_active: bool,
     pub miniplayer_video: Option<VideoSummary>,
     miniplayer_pos: Option<Point<Pixels>>,
+    miniplayer_snap_anim: Option<(f32, f32, f32, f32, std::time::Instant)>,
     miniplayer_drag_offset: Option<Point<Pixels>>,
     miniplayer_drag_start: Option<Point<Pixels>>,
     miniplayer_dragged: bool,
@@ -215,6 +227,8 @@ pub struct YouTubeApp {
     pub resizing_miniplayer: bool,
     miniplayer_resize_start_x: f32,
     miniplayer_resize_start_w: f32,
+    pub github_profile: Option<GitHubProfile>,
+    pub github_profile_loading: bool,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
 
@@ -506,6 +520,7 @@ impl YouTubeApp {
             miniplayer_active: false,
             miniplayer_video: None,
             miniplayer_pos: None,
+            miniplayer_snap_anim: None,
             miniplayer_drag_offset: None,
             miniplayer_drag_start: None,
             miniplayer_dragged: false,
@@ -513,6 +528,8 @@ impl YouTubeApp {
             resizing_miniplayer: false,
             miniplayer_resize_start_x: 0.0,
             miniplayer_resize_start_w: 340.0,
+            github_profile: None,
+            github_profile_loading: false,
             toasts: Vec::new(),
             next_toast_id: 1,
             is_seeking: false,
@@ -554,7 +571,64 @@ impl YouTubeApp {
             app.enqueue_channel_avatar(cid, cx);
         }
         app.load_home_feed(None, cx);
+        app.fetch_github_profile(cx);
         app
+    }
+
+    pub fn fetch_github_profile(&mut self, cx: &mut Context<Self>) {
+        if self.github_profile_loading || self.github_profile.is_some() {
+            return;
+        }
+        self.github_profile_loading = true;
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_spawn(async move {
+                    yt.runtime().block_on(async move {
+                        let client = reqwest::Client::builder()
+                            .user_agent("RustyTube/0.1")
+                            .timeout(std::time::Duration::from_secs(10))
+                            .build()
+                            .ok()?;
+                        let resp = client
+                            .get("https://api.github.com/users/Hotaro26")
+                            .send()
+                            .await
+                            .ok()?;
+                        if !resp.status().is_success() {
+                            return None;
+                        }
+                        let text = resp.text().await.ok()?;
+                        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+                        Some(GitHubProfile {
+                            login: v.get("login")?.as_str()?.to_string(),
+                            name: v.get("name").and_then(|s| s.as_str()).map(str::to_string),
+                            avatar_url: v.get("avatar_url").and_then(|s| s.as_str()).map(str::to_string),
+                            html_url: v
+                                .get("html_url")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("https://github.com/Hotaro26")
+                                .to_string(),
+                            bio: v.get("bio").and_then(|s| s.as_str()).map(str::to_string),
+                            public_repos: v.get("public_repos").and_then(|n| n.as_u64()).unwrap_or(0),
+                            followers: v.get("followers").and_then(|n| n.as_u64()).unwrap_or(0),
+                        })
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.github_profile_loading = false;
+                if let Some(profile) = fetched {
+                    if let Some(av) = profile.avatar_url.clone() {
+                        app.enqueue_image(av, cx);
+                    }
+                    app.github_profile = Some(profile);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn refresh_account(&mut self, cx: &mut Context<Self>) {
@@ -3533,7 +3607,20 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_miniplayer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_miniplayer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some((from_x, from_y, to_x, to_y, started)) = self.miniplayer_snap_anim {
+            let t = (started.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            self.miniplayer_pos = Some(point(
+                px(from_x + (to_x - from_x) * ease),
+                px(from_y + (to_y - from_y) * ease),
+            ));
+            if t < 1.0 {
+                window.request_animation_frame();
+            } else {
+                self.miniplayer_snap_anim = None;
+            }
+        }
         let snap = self.player.snapshot();
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
@@ -3578,6 +3665,7 @@ impl YouTubeApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.miniplayer_snap_anim = None;
                     let cur = this.miniplayer_pos.unwrap_or(point(px(cur_x), px(cur_y)));
                     this.miniplayer_drag_offset = Some(point(ev.position.x - cur.x, ev.position.y - cur.y));
                     this.miniplayer_drag_start = Some(ev.position);
@@ -3801,7 +3889,17 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.github_profile.is_none() && !self.github_profile_loading {
+            self.fetch_github_profile(cx);
+        }
+        let gh_profile = self.github_profile.clone();
+        let gh_loading = self.github_profile_loading;
+        let gh_avatar = gh_profile
+            .as_ref()
+            .and_then(|p| p.avatar_url.as_ref())
+            .and_then(|u| self.thumbnails.get(u))
+            .cloned();
         let app_entity = cx.entity();
         let account_app = app_entity.clone();
         let theme_app = app_entity.clone();
@@ -4375,7 +4473,9 @@ impl YouTubeApp {
                                             .child(
                                                 gpui_kit::svg()
                                                     .path("rustytube-logo.svg")
-                                                    .size(px(44.)),
+                                                    .w(px(46.))
+                                                    .h(px(32.))
+                                                    .text_color(cx.theme().foreground),
                                             ),
                                     )
                                     .child(
@@ -4420,50 +4520,126 @@ impl YouTubeApp {
                     .group(
                         SettingGroup::new()
                             .title("Team")
-                            .item(SettingItem::render(|_, _, cx| {
+                            .item(SettingItem::render(move |_, _, cx| {
+                                let display_name = gh_profile
+                                    .as_ref()
+                                    .and_then(|p| p.name.as_deref())
+                                    .filter(|n| !n.trim().is_empty())
+                                    .map(|n| format!("{n} (@Hotaro26)"))
+                                    .unwrap_or_else(|| "Hotaro (@Hotaro26)".to_string());
+                                let bio_text = gh_profile
+                                    .as_ref()
+                                    .and_then(|p| p.bio.as_deref())
+                                    .filter(|b| !b.trim().is_empty())
+                                    .map(|b| b.to_string())
+                                    .unwrap_or_else(|| {
+                                        "Building native Rust desktop apps & open-source tools.".to_string()
+                                    });
+                                let stats_text = if let Some(p) = &gh_profile {
+                                    format!("{} repos · {} followers", p.public_repos, p.followers)
+                                } else if gh_loading {
+                                    "Syncing GitHub profile…".to_string()
+                                } else {
+                                    "Lead Developer & Maintainer".to_string()
+                                };
+                                let github_url = gh_profile
+                                    .as_ref()
+                                    .map(|p| p.html_url.clone())
+                                    .unwrap_or_else(|| "https://github.com/Hotaro26".to_string());
+                                let av = gh_avatar.clone();
+                                let has_av = av.is_some();
+
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
+                                    .flex_col()
+                                    .gap_2p5()
                                     .w_full()
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
+                                            .justify_between()
                                             .gap_3()
+                                            .w_full()
                                             .child(
                                                 div()
                                                     .flex()
+                                                    .flex_row()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .w(px(36.))
-                                                    .h(px(36.))
-                                                    .rounded_full()
-                                                    .bg(rgb(0xff0033))
-                                                    .text_sm()
-                                                    .font_bold()
-                                                    .text_color(rgb(0xffffff))
-                                                    .child("H"),
+                                                    .gap_3()
+                                                    .when_some(av, |row, frame| {
+                                                        row.child(
+                                                            img(frame)
+                                                                .w(px(40.))
+                                                                .h(px(40.))
+                                                                .rounded_full()
+                                                                .object_fit(ObjectFit::Cover),
+                                                        )
+                                                    })
+                                                    .when(!has_av, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .w(px(40.))
+                                                                .h(px(40.))
+                                                                .rounded_full()
+                                                                .bg(rgb(0xff0033))
+                                                                .text_sm()
+                                                                .font_bold()
+                                                                .text_color(rgb(0xffffff))
+                                                                .child("H"),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .text_sm()
+                                                                    .font_semibold()
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .child(display_name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().muted_foreground)
+                                                                    .child(format!("Lead Developer · {stats_text}")),
+                                                            ),
+                                                    ),
                                             )
                                             .child(
                                                 div()
+                                                    .id("about-github-link")
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap_0p5()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().secondary)
+                                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.open_url(&github_url);
+                                                    })
                                                     .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .font_semibold()
-                                                            .text_color(cx.theme().foreground)
-                                                            .child("Hotaro (Hotaro26)"),
+                                                        Icon::new(LucideIcon::ExternalLink)
+                                                            .size(px(12.))
+                                                            .text_color(cx.theme().foreground),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child("Lead Developer & Maintainer"),
+                                                            .font_medium()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child("github.com/Hotaro26"),
                                                     ),
                                             ),
                                     )
@@ -4471,7 +4647,7 @@ impl YouTubeApp {
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("github.com/Hotaro26/rusty-tube"),
+                                            .child(bio_text),
                                     )
                             })),
                     )
@@ -4636,7 +4812,7 @@ impl Render for YouTubeApp {
                             let top_y = 68.0_f32;
                             let bottom_y = (vp_h - card_h - 16.0).max(68.0);
 
-                            // Snap horizontally to nearest edge so it never stays in the center
+                            // Snap smoothly horizontally to nearest edge so it never stays in the center
                             let center_x = cur_x + card_w * 0.5;
                             let snap_x = if center_x < vp_w * 0.5 {
                                 left_x
@@ -4644,7 +4820,13 @@ impl Render for YouTubeApp {
                                 right_x
                             };
                             let snap_y = cur_y.clamp(top_y, bottom_y);
-                            this.miniplayer_pos = Some(point(px(snap_x), px(snap_y)));
+                            this.miniplayer_snap_anim = Some((
+                                cur_x,
+                                cur_y,
+                                snap_x,
+                                snap_y,
+                                std::time::Instant::now(),
+                            ));
                             cx.notify();
                         }
                     }
