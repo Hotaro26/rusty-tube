@@ -2565,6 +2565,14 @@ impl YouTubeApp {
             return;
         }
 
+        if key.eq_ignore_ascii_case("i")
+            && self.miniplayer_active
+            && !matches!(self.route, Route::Watch(_))
+        {
+            self.expand_miniplayer(cx);
+            return;
+        }
+
         if !matches!(self.route, Route::Watch(_)) {
             return;
         }

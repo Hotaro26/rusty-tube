@@ -191,7 +191,7 @@ cargo test
 | `C` | Toggle captions |
 | `T` | Toggle theater mode |
 | `F` | Toggle fullscreen |
-| `I` | Minimize to miniplayer |
+| `I` | Minimize to / expand from miniplayer |
 | `<` / `>` | Decrease / increase playback speed |
 
 ---
