@@ -171,6 +171,23 @@ impl Settings {
         if let Some(page) = self.pages.get(page_ix)
             && !filter.groups[page_ix].is_empty()
         {
+            let selected_group = state.read(cx).selected_index.group_ix;
+            if let Some(group_ix) = selected_group
+                && filter.groups[page_ix].contains(&group_ix)
+            {
+                return page
+                    .render(
+                        page_ix,
+                        &[group_ix],
+                        state,
+                        query,
+                        reveal,
+                        options,
+                        window,
+                        cx,
+                    )
+                    .into_any_element();
+            }
             return page
                 .render(
                     page_ix,

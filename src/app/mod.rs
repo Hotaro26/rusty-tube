@@ -36,8 +36,19 @@ use gpui_kit::{
     Task, Window, div, img, point, prelude::FluentBuilder as _, px, relative, rgb,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static ANIMATED_ICONS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn animated_icons_enabled() -> bool {
+    ANIMATED_ICONS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_animated_icons_enabled(enabled: bool) {
+    ANIMATED_ICONS_ENABLED.store(enabled, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
@@ -203,6 +214,7 @@ pub struct YouTubeApp {
     pub show_scrollbars: bool,
     pub show_skeletons: bool,
     pub dynamic_hover_color: bool,
+    pub animated_icons: bool,
     pub menu_glass_effect: bool,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
@@ -316,6 +328,8 @@ impl YouTubeApp {
         let saved_sub_opacity = load_saved_f32("subtitle_bg_opacity", 0.78).clamp(0.0, 1.0);
         let saved_sub_position = load_saved_string("subtitle_position", "bottom");
         let saved_show_skeletons = load_saved_bool("show_skeletons", true);
+        let saved_animated_icons = load_saved_bool("animated_icons", true);
+        set_animated_icons_enabled(saved_animated_icons);
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
@@ -645,6 +659,7 @@ impl YouTubeApp {
             show_scrollbars: load_saved_bool("show_scrollbars", true),
             show_skeletons: saved_show_skeletons,
             dynamic_hover_color: load_saved_bool("dynamic_hover_color", true),
+            animated_icons: saved_animated_icons,
             menu_glass_effect: load_saved_bool("menu_glass_effect", true),
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
                 "glass" => PlayerUiBg::Glass,
@@ -3145,6 +3160,7 @@ impl YouTubeApp {
                     cx.listener(|this, _, _, cx| {
                         this.navigate_home(cx);
                     }),
+                    window,
                     cx,
                 ))
                 .child(self.render_mini_nav_item(
@@ -3162,6 +3178,7 @@ impl YouTubeApp {
                         }
                         cx.notify();
                     }),
+                    window,
                     cx,
                 ))
                 .child(self.render_mini_nav_item(
@@ -3174,6 +3191,7 @@ impl YouTubeApp {
                     cx.listener(|this, _, _, cx| {
                         this.navigate_downloads(cx);
                     }),
+                    window,
                     cx,
                 ))
                 .child(self.render_mini_nav_item(
@@ -3188,6 +3206,7 @@ impl YouTubeApp {
                         this.set_route(Route::Feed(NavSection::History));
                         cx.notify();
                     }),
+                    window,
                     cx,
                 ))
                 .child(self.render_mini_nav_item(
@@ -3202,6 +3221,7 @@ impl YouTubeApp {
                         this.set_route(Route::Settings);
                         cx.notify();
                     }),
+                    window,
                     cx,
                 ))
                 .into_any_element();
@@ -3226,6 +3246,7 @@ impl YouTubeApp {
                 cx.listener(|this, _, _, cx| {
                     this.navigate_home(cx);
                 }),
+                window,
                 cx,
             ))
             .child(self.render_nav_item(
@@ -3242,6 +3263,7 @@ impl YouTubeApp {
                     }
                     cx.notify();
                 }),
+                window,
                 cx,
             ))
             .child(self.render_nav_item(
@@ -3253,6 +3275,7 @@ impl YouTubeApp {
                 cx.listener(|this, _, _, cx| {
                     this.navigate_downloads(cx);
                 }),
+                window,
                 cx,
             ))
             .child(self.render_nav_item(
@@ -3266,6 +3289,7 @@ impl YouTubeApp {
                     this.set_route(Route::Feed(NavSection::History));
                     cx.notify();
                 }),
+                window,
                 cx,
             ))
             .child(self.render_nav_item(
@@ -3279,6 +3303,7 @@ impl YouTubeApp {
                     this.set_route(Route::Settings);
                     cx.notify();
                 }),
+                window,
                 cx,
             ))
             .into_any_element()
@@ -3293,11 +3318,18 @@ impl YouTubeApp {
         active: bool,
         badge: Option<usize>,
         on_click: F,
-        cx: &gpui_kit::App,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
     ) -> AnyElement
     where
         F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     {
+        let pop = pop_icon_scale(
+            SharedString::from(format!("{id}-pop")),
+            active,
+            window,
+            cx,
+        );
         div()
             .id(id)
             .flex()
@@ -3319,7 +3351,7 @@ impl YouTubeApp {
                     .gap_2p5()
                     .child(
                         Icon::new(icon)
-                            .size(px(16.))
+                            .size(px(16.0 * pop))
                             .text_color(if active {
                                 cx.theme().primary
                             } else {
@@ -3374,13 +3406,20 @@ impl YouTubeApp {
         attach_t: f32,
         badge: Option<usize>,
         on_click: F,
-        cx: &gpui_kit::App,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
     ) -> AnyElement
     where
         F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
     {
         use gpui_kit::component::tooltip::Tooltip;
 
+        let pop = pop_icon_scale(
+            SharedString::from(format!("{id}-pop")),
+            active,
+            window,
+            cx,
+        );
         let ml_val = 8.0 * (1.0 - attach_t);
         let w_val = 36.0 + 8.0 * attach_t;
         let h_val = 36.0 + 2.0 * attach_t;
@@ -3420,7 +3459,7 @@ impl YouTubeApp {
             .on_click(on_click)
             .child(
                 Icon::new(icon)
-                    .size(px(17.))
+                    .size(px(17.0 * pop))
                     .text_color(if active {
                         cx.theme().primary
                     } else {
@@ -5503,6 +5542,8 @@ impl YouTubeApp {
             }
         }
         let snap = self.player.snapshot();
+        let mini_play_pop = pop_icon_scale("mini-play-pop", snap.is_playing, window, cx);
+        let mini_mute_pop = pop_icon_scale("mini-mute-pop", snap.muted, window, cx);
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
@@ -5665,7 +5706,7 @@ impl YouTubeApp {
                                 } else {
                                     LucideIcon::Play
                                 })
-                                .size(px(16.))
+                                .size(px(16.0 * mini_play_pop))
                                 .text_color(cx.theme().foreground),
                             ),
                     )
@@ -5693,7 +5734,7 @@ impl YouTubeApp {
                                 } else {
                                     LucideIcon::Volume2
                                 })
-                                .size(px(16.))
+                                .size(px(16.0 * mini_mute_pop))
                                 .text_color(cx.theme().foreground),
                             ),
                     )
@@ -6137,6 +6178,30 @@ impl YouTubeApp {
                                     .default_value(true),
                                 )
                                 .description("Extract a lighter accent color from each video thumbnail for hover highlights."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Animated Vector Icons",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).animated_icons
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("animated_icons", val);
+                                                set_animated_icons_enabled(val);
+                                                w.update(cx, |this, cx| {
+                                                    this.animated_icons = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Animate vector icons with spring pop transitions across the app."),
                             )
                             .item(SettingItem::render(move |_, _, cx| {
                                 let cur_scale = scale_app.read(cx).ui_scale;

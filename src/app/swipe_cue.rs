@@ -415,6 +415,9 @@ pub fn pop_icon_scale(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> f32 {
+    if !crate::app::animated_icons_enabled() {
+        return 1.0;
+    }
     let key = ElementId::NamedChild(std::sync::Arc::new(id.into()), "icon-pop".into());
     let state = window.use_keyed_state(key, cx, |_, _| IconPopState {
         last_active: active,
