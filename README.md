@@ -27,6 +27,7 @@ Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** fro
    cd rustytube-linux-x86_64
    ./install.sh
    ```
+4. To uninstall later, run `./uninstall.sh` from the extracted folder (or remove `~/.local/bin/youtube-gpui`, `~/.local/share/applications/com.hotaro26.rustytube.desktop`, and the `~/.local/share/icons/hicolor/*/apps/com.hotaro26.rustytube.*` files).
 
 ### Windows (`x86_64`)
 1. Download `rustytube-windows-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).

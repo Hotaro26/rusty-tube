@@ -106,7 +106,8 @@ jobs:
           cp assets/rustytube-app-icon.svg "$STAGE/"
           cp packaging/linux/com.hotaro26.rustytube.desktop "$STAGE/"
           cp packaging/linux/install.sh "$STAGE/"
-          chmod +x "$STAGE/install.sh" "$STAGE/youtube-gpui"
+          cp packaging/linux/uninstall.sh "$STAGE/"
+          chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/youtube-gpui"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
       - name: Package Windows artifact
