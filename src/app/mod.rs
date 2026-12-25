@@ -2260,6 +2260,65 @@ impl YouTubeApp {
         .detach();
     }
 
+    fn finish_pointer_interactions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.is_seeking {
+            self.is_seeking = false;
+            if let Some(frac) = self.seek_preview_frac.take() {
+                if self.seek_dur_secs > 0.0 {
+                    self.player.seek(self.seek_dur_secs * (frac as f64));
+                }
+            }
+            cx.notify();
+        }
+        if self.miniplayer_drag_offset.take().is_some() && self.miniplayer_dragged {
+            if let Some(pos) = self.miniplayer_pos {
+                let vp = window.viewport_size();
+                let vp_w: f32 = vp.width.into();
+                let vp_h: f32 = vp.height.into();
+                let card_w = self.miniplayer_width.clamp(260.0, (vp_w - 32.0).max(260.0));
+                let card_h = (card_w * (9.0 / 16.0)).round() + 52.0;
+
+                let cur_x: f32 = pos.x.into();
+                let cur_y: f32 = pos.y.into();
+                let left_x = 16.0_f32;
+                let right_x = (vp_w - card_w - 16.0).max(16.0);
+                let top_y = 68.0_f32;
+                let bottom_y = (vp_h - card_h - 16.0).max(68.0);
+
+                // Snap smoothly horizontally to nearest edge so it never stays in the center
+                let center_x = cur_x + card_w * 0.5;
+                let snap_x = if center_x < vp_w * 0.5 {
+                    left_x
+                } else {
+                    right_x
+                };
+                let snap_y = cur_y.clamp(top_y, bottom_y);
+                self.miniplayer_snap_anim = Some((
+                    cur_x,
+                    cur_y,
+                    snap_x,
+                    snap_y,
+                    std::time::Instant::now(),
+                ));
+                cx.notify();
+            }
+        }
+        self.miniplayer_drag_start = None;
+        self.miniplayer_dragged = false;
+        if self.resizing_miniplayer {
+            self.resizing_miniplayer = false;
+            save_f32_setting("miniplayer_width", self.miniplayer_width);
+        }
+        if self.resizing_up_next {
+            self.resizing_up_next = false;
+            save_f32_setting("up_next_width", self.up_next_width);
+        }
+        if self.resizing_downloads_split {
+            self.resizing_downloads_split = false;
+            save_f32_setting("downloads_split_size", self.downloads_split_size);
+        }
+    }
+
     pub fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2279,6 +2338,12 @@ impl YouTubeApp {
                 self.focus_handle.focus(window, cx);
             }
             cx.notify();
+            return;
+        }
+
+        // Global Ctrl+R to refresh homepage
+        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("r") {
+            self.refresh_home_feed(cx);
             return;
         }
 
@@ -6518,7 +6583,18 @@ impl Render for YouTubeApp {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
-                if this.is_seeking && ev.pressed_button == Some(MouseButton::Left) {
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    if this.is_seeking
+                        || this.miniplayer_drag_offset.is_some()
+                        || this.resizing_miniplayer
+                        || this.resizing_up_next
+                        || this.resizing_downloads_split
+                    {
+                        this.finish_pointer_interactions(window, cx);
+                    }
+                    return;
+                }
+                if this.is_seeking {
                     if let Some((left, width)) = this.seek_bar_bounds {
                         let move_x: f32 = ev.position.x.into();
                         let frac = ((move_x - left) / width.max(1.0)).clamp(0.0, 1.0);
@@ -6577,61 +6653,7 @@ impl Render for YouTubeApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    if this.is_seeking {
-                        this.is_seeking = false;
-                        if let Some(frac) = this.seek_preview_frac.take() {
-                            if this.seek_dur_secs > 0.0 {
-                                this.player.seek(this.seek_dur_secs * (frac as f64));
-                            }
-                        }
-                        cx.notify();
-                    }
-                    if this.miniplayer_drag_offset.take().is_some() && this.miniplayer_dragged {
-                        if let Some(pos) = this.miniplayer_pos {
-                            let vp = window.viewport_size();
-                            let vp_w: f32 = vp.width.into();
-                            let vp_h: f32 = vp.height.into();
-                            let card_w = this.miniplayer_width.clamp(260.0, (vp_w - 32.0).max(260.0));
-                            let card_h = (card_w * (9.0 / 16.0)).round() + 52.0;
-
-                            let cur_x: f32 = pos.x.into();
-                            let cur_y: f32 = pos.y.into();
-                            let left_x = 16.0_f32;
-                            let right_x = (vp_w - card_w - 16.0).max(16.0);
-                            let top_y = 68.0_f32;
-                            let bottom_y = (vp_h - card_h - 16.0).max(68.0);
-
-                            // Snap smoothly horizontally to nearest edge so it never stays in the center
-                            let center_x = cur_x + card_w * 0.5;
-                            let snap_x = if center_x < vp_w * 0.5 {
-                                left_x
-                            } else {
-                                right_x
-                            };
-                            let snap_y = cur_y.clamp(top_y, bottom_y);
-                            this.miniplayer_snap_anim = Some((
-                                cur_x,
-                                cur_y,
-                                snap_x,
-                                snap_y,
-                                std::time::Instant::now(),
-                            ));
-                            cx.notify();
-                        }
-                    }
-                    this.miniplayer_drag_start = None;
-                    if this.resizing_miniplayer {
-                        this.resizing_miniplayer = false;
-                        save_f32_setting("miniplayer_width", this.miniplayer_width);
-                    }
-                    if this.resizing_up_next {
-                        this.resizing_up_next = false;
-                        save_f32_setting("up_next_width", this.up_next_width);
-                    }
-                    if this.resizing_downloads_split {
-                        this.resizing_downloads_split = false;
-                        save_f32_setting("downloads_split_size", this.downloads_split_size);
-                    }
+                    this.finish_pointer_interactions(window, cx);
                 }),
             )
             .flex()
