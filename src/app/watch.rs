@@ -15,17 +15,110 @@ use gpui_kit::{
 };
 
 impl YouTubeApp {
+    fn watch_layout_metrics(&self, window: &Window) -> (bool, f32, f32, gpui_kit::Pixels) {
+        let theater = self.theater_mode;
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
+        let stacked = theater || viewport_w < 1020.0;
+        let up_next_col_w: f32 = if stacked {
+            0.0
+        } else {
+            let max_w = (viewport_w * 0.48).clamp(320.0, 560.0);
+            self.up_next_width.clamp(260.0, max_w)
+        };
+        let up_next_total_w: f32 = if stacked { 0.0 } else { up_next_col_w + 24.0 };
+        let padding_w: f32 = 40.0;
+        let player_w = (viewport_w - sidebar_w - up_next_total_w - padding_w).max(280.0);
+        let player_height = px((player_w * (9.0 / 16.0)).clamp(200.0, 760.0));
+        (stacked, up_next_col_w, player_w, player_height)
+    }
+
     pub fn render_watch_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.watch_loading && self.watch_data.is_none() {
-            let viewport_w: f32 = window.viewport_size().width.into();
-            let sidebar_w: f32 = if self.sidebar_collapsed { 56.0 } else { 220.0 };
-            let player_w = (viewport_w - sidebar_w - 408.0 - 40.0).max(480.0);
-            let player_h = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
+            let (stacked, up_next_col_w, _, player_h) = self.watch_layout_metrics(window);
             let loading_thumb = self
                 .watch_thumbnail_url
                 .as_ref()
                 .and_then(|u| self.thumbnails.get(u))
                 .cloned();
+
+            let player_skeleton = div()
+                .relative()
+                .w_full()
+                .h(player_h)
+                .rounded(px(12.))
+                .overflow_hidden()
+                .bg(rgb(0x0f0f0f))
+                .when_some(loading_thumb, |box_div, frame| {
+                    box_div.child(
+                        img(frame)
+                            .size_full()
+                            .rounded(px(12.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .bg(rgb(0x000000).opacity(0.45))
+                        .text_color(rgb(0xffffff))
+                        .child(Spinner::new())
+                        .child(div().text_sm().child("Loading video…")),
+                );
+
+            let left_col = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap_4()
+                .child(player_skeleton)
+                .child(Skeleton::new().w(px(460.)).h(px(24.)).rounded(cx.theme().radius))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(Skeleton::new().w(px(40.)).h(px(40.)).rounded_full())
+                        .child(
+                            Skeleton::new()
+                                .w(px(180.))
+                                .h(px(16.))
+                                .rounded(cx.theme().radius),
+                        ),
+                )
+                .child(
+                    Skeleton::new()
+                        .w_full()
+                        .h(px(96.))
+                        .rounded(cx.theme().radius_lg),
+                );
+
+            if stacked {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .p_5()
+                    .gap_6()
+                    .child(left_col)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .gap_2()
+                            .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
+                    )
+                    .into_any_element();
+            }
 
             return div()
                 .flex()
@@ -33,72 +126,14 @@ impl YouTubeApp {
                 .items_start()
                 .size_full()
                 .p_5()
-                .gap_6()
+                .gap_3()
+                .child(left_col)
+                .child(div().w(px(8.)).flex_shrink_0())
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_4()
-                        .child(
-                            div()
-                                .relative()
-                                .w_full()
-                                .h(player_h)
-                                .rounded(px(12.))
-                                .overflow_hidden()
-                                .bg(rgb(0x0f0f0f))
-                                .when_some(loading_thumb, |box_div, frame| {
-                                    box_div.child(
-                                        img(frame)
-                                            .size_full()
-                                            .rounded(px(12.))
-                                            .object_fit(ObjectFit::Cover),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap_2()
-                                        .bg(rgb(0x000000).opacity(0.45))
-                                        .text_color(rgb(0xffffff))
-                                        .child(Spinner::new())
-                                        .child(div().text_sm().child("Loading video…")),
-                                ),
-                        )
-                        .child(Skeleton::new().w(px(460.)).h(px(24.)).rounded(cx.theme().radius))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .child(Skeleton::new().w(px(40.)).h(px(40.)).rounded_full())
-                                .child(
-                                    Skeleton::new()
-                                        .w(px(180.))
-                                        .h(px(16.))
-                                        .rounded(cx.theme().radius),
-                                ),
-                        )
-                        .child(
-                            Skeleton::new()
-                                .w_full()
-                                .h(px(96.))
-                                .rounded(cx.theme().radius_lg),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w(px(380.))
+                        .w(px(up_next_col_w))
                         .flex_shrink_0()
                         .gap_2()
                         .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
@@ -162,20 +197,7 @@ impl YouTubeApp {
                 .into_any_element();
         }
 
-        let theater = self.theater_mode;
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
-        let stacked = theater || viewport_w < 1020.0;
-        let up_next_col_w: f32 = if stacked {
-            0.0
-        } else {
-            let max_w = (viewport_w * 0.48).clamp(320.0, 560.0);
-            self.up_next_width.clamp(260.0, max_w)
-        };
-        let up_next_total_w: f32 = if stacked { 0.0 } else { up_next_col_w + 24.0 };
-        let padding_w: f32 = 40.0;
-        let player_w = (viewport_w - sidebar_w - up_next_total_w - padding_w).max(280.0);
-        let player_height = px((player_w * (9.0 / 16.0)).clamp(200.0, 760.0));
+        let (stacked, up_next_col_w, player_w, player_height) = self.watch_layout_metrics(window);
 
         let player_viewport =
             self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);

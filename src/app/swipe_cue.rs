@@ -101,7 +101,7 @@ impl SwipeTracker {
 
         let now = Instant::now();
         let started = event.touch_phase == TouchPhase::Started;
-        if started || self.last.is_none_or(|last| now - last > PAUSE) {
+        if started || (!self.phased && self.last.is_none_or(|last| now - last > PAUSE)) {
             self.travel = Point::default();
             self.phased = started;
             self.spent = false;
@@ -113,8 +113,12 @@ impl SwipeTracker {
 
         let lifted = match event.touch_phase {
             TouchPhase::Started | TouchPhase::Moved => false,
-            TouchPhase::Ended => true,
+            TouchPhase::Ended => {
+                self.phased = false;
+                true
+            }
             TouchPhase::Cancelled => {
+                self.phased = false;
                 self.spent = true;
                 self.travel = Point::default();
                 return None;
@@ -138,9 +142,11 @@ impl SwipeTracker {
     }
 
     pub fn pull(&self) -> Option<(NavigationDirection, f32)> {
-        if let Some(last) = self.last {
-            if last.elapsed() > PAUSE {
-                return None;
+        if !self.phased {
+            if let Some(last) = self.last {
+                if last.elapsed() > PAUSE {
+                    return None;
+                }
             }
         }
         let x = self.travel.x;
