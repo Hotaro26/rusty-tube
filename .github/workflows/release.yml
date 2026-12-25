@@ -24,9 +24,9 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            platform: macos-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
 
     runs-on: ${{ matrix.os }}
 
@@ -62,7 +62,7 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install mpv cmake pkg-config
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv
           MPV_PREFIX="$(brew --prefix mpv)"
           HB_PREFIX="$(brew --prefix)"
           echo "LIBRARY_PATH=${MPV_PREFIX}/lib:${HB_PREFIX}/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
