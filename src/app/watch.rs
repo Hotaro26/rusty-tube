@@ -385,10 +385,10 @@ impl YouTubeApp {
                                 .w(px(64.))
                                 .h(px(64.))
                                 .rounded_full()
+                                .backdrop_blur(px(22.))
+                                .backdrop_saturate(1.35)
                                 .bg(rgb(0xffffff).opacity(0.16))
                                 .shadow_lg()
-                                .border_1()
-                                .border_color(rgb(0xffffff).opacity(0.28))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0xff0033).opacity(0.9)))
                                 .on_click(cx.listener(|this, _, _, cx| {

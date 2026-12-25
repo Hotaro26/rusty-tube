@@ -1105,6 +1105,8 @@ impl YouTubeApp {
                 self.quick_search_input.update(cx, |input, cx| {
                     input.focus(window, cx);
                 });
+            } else {
+                self.focus_handle.focus(window, cx);
             }
             cx.notify();
             return;
@@ -1113,6 +1115,7 @@ impl YouTubeApp {
         if self.show_quick_search {
             if key == "escape" {
                 self.show_quick_search = false;
+                self.focus_handle.focus(window, cx);
                 cx.notify();
             }
             return;
@@ -1121,6 +1124,7 @@ impl YouTubeApp {
         if self.show_save_playlist_modal {
             if key == "escape" {
                 self.show_save_playlist_modal = false;
+                self.focus_handle.focus(window, cx);
                 cx.notify();
             }
             return;
@@ -1129,6 +1133,7 @@ impl YouTubeApp {
         if self.show_download_wip_modal {
             if key == "escape" {
                 self.show_download_wip_modal = false;
+                self.focus_handle.focus(window, cx);
                 cx.notify();
             }
             return;
@@ -2367,7 +2372,8 @@ impl YouTubeApp {
         if anim_p <= 0.01 {
             return div().into_any_element();
         }
-        let top_pad = px(56.0 + 28.0 * anim_p);
+        let hidden = (1.0 - anim_p).clamp(0.0, 1.0);
+        let top_pad = px(72.0 + 18.0 * hidden);
 
         div()
             .id("quick-search-backdrop")
@@ -2377,28 +2383,42 @@ impl YouTubeApp {
             .items_start()
             .justify_center()
             .pt(top_pad)
-            .bg(rgb(0x000000).opacity(0.74 * anim_p))
+            .bg(rgb(0x000000).opacity(0.62 * anim_p.clamp(0.0, 1.0)))
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.show_quick_search = false;
+                this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
             .child(
                 div()
-                    .id("quick-search-card")
                     .relative()
-                    .flex()
-                    .flex_col()
                     .w(px(620.))
                     .max_h(px(500.))
-                    .rounded(px(18.))
-                    .backdrop_blur(px(28.0 * anim_p))
-                    .backdrop_saturate(1.4)
-                    .bg(rgb(0x16161a).opacity(0.66 * anim_p))
-                    .shadow_xl()
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(18.))
+                            .backdrop_blur(px(28.0 * anim_p.clamp(0.0, 1.0)))
+                            .backdrop_saturate(1.4)
+                            .bg(rgb(0x16161a).opacity(0.68 * anim_p.clamp(0.0, 1.0)))
+                            .shadow_xl(),
+                    )
+                    .child(
+                        div()
+                            .id("quick-search-card")
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .max_h(px(500.))
+                            .rounded(px(18.))
+                            .overflow_hidden()
+                            .layer_scale(1.0 - 0.04 * hidden)
+                            .opacity(anim_p.clamp(0.0, 1.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -2468,6 +2488,7 @@ impl YouTubeApp {
                                         false,
                                         cx.listener(move |this, _, window, cx| {
                                             this.show_quick_search = false;
+                                            this.focus_handle.focus(window, cx);
                                             this.open_video(v.clone(), window, cx);
                                         }),
                                         cx,
@@ -2488,6 +2509,7 @@ impl YouTubeApp {
                             )
                         },
                     ),
+            ),
             )
             .into_any_element()
     }
