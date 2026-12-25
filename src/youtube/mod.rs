@@ -293,9 +293,22 @@ impl YouTubeService {
     }
 
     pub fn fetch_home_blocking(&self, params: Option<String>) -> Result<HomeData> {
+        self.fetch_home_inner(params, false)
+    }
+
+    pub fn fetch_home_fresh_blocking(&self, params: Option<String>) -> Result<HomeData> {
+        self.fetch_home_inner(params, true)
+    }
+
+    fn fetch_home_inner(&self, params: Option<String>, fresh: bool) -> Result<HomeData> {
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
+            let is_signed_in = cookie_lock.read().await.is_some();
+            if fresh && is_signed_in {
+                let mut guard = client_lock.write().await;
+                *guard = None;
+            }
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let feed: HomeFeed = yt
                 .get_home_feed(params.as_deref())

@@ -571,7 +571,7 @@ impl YouTubeApp {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs())
                                 .unwrap_or(0);
-                            let last_ts = load_home_feed_cache_timestamp().unwrap_or(0);
+                            let last_ts = load_home_feed_cache_timestamp(app.active_account_id.as_deref()).unwrap_or(0);
                             if now.saturating_sub(last_ts) >= (app.home_feed_refresh_mins * 60.0) as u64 {
                                 app.refresh_home_feed_background(cx);
                             }
@@ -823,7 +823,9 @@ impl YouTubeApp {
         }
         let mut loaded_from_cache = false;
         if app.use_home_feed_cache {
-            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
+            if let Some((updated_at, cached_chips, cached_videos)) =
+                load_home_feed_cache(app.active_account_id.as_deref())
+            {
                 if !cached_videos.is_empty() {
                     app.home_chips = cached_chips;
                     app.enqueue_video_images(&cached_videos, cx);
@@ -1199,7 +1201,9 @@ impl YouTubeApp {
             this.update(cx, |app, cx| {
                 let mut loaded_from_cache = false;
         if app.use_home_feed_cache {
-            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
+            if let Some((updated_at, cached_chips, cached_videos)) =
+                load_home_feed_cache(app.active_account_id.as_deref())
+            {
                 if !cached_videos.is_empty() {
                     app.home_chips = cached_chips;
                     app.enqueue_video_images(&cached_videos, cx);
@@ -1719,7 +1723,7 @@ impl YouTubeApp {
         let yt = self.yt.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { yt.fetch_home_blocking(None) })
+                .background_spawn(async move { yt.fetch_home_fresh_blocking(None) })
                 .await;
             this.update(cx, |app, cx| {
                 if app.active_chip.is_some() {
@@ -1735,7 +1739,11 @@ impl YouTubeApp {
                     app.feed_loading = false;
                     app.feed_error = None;
                     if app.use_home_feed_cache {
-                        save_home_feed_cache(&app.home_chips, &app.feed_videos);
+                        save_home_feed_cache(
+                            app.active_account_id.as_deref(),
+                            &app.home_chips,
+                            &app.feed_videos,
+                        );
                     }
                     cx.notify();
                 }
@@ -1763,6 +1771,8 @@ impl YouTubeApp {
                         .and_then(|p| p.strip_prefix("trending:"))
                     {
                         yt.fetch_trending_tab_blocking(Some(tab_p.to_string()))
+                    } else if chip_params.is_none() {
+                        yt.fetch_home_fresh_blocking(None)
                     } else {
                         yt.fetch_home_blocking(chip_params)
                     }
@@ -1780,7 +1790,11 @@ impl YouTubeApp {
                         app.feed_videos = data.videos;
                         app.home_continuation = data.continuation_token;
                         if is_default_home && app.use_home_feed_cache {
-                            save_home_feed_cache(&app.home_chips, &app.feed_videos);
+                            save_home_feed_cache(
+                                app.active_account_id.as_deref(),
+                                &app.home_chips,
+                                &app.feed_videos,
+                            );
                         }
                     }
                     Err(e) => {
@@ -7136,22 +7150,37 @@ pub(crate) fn save_bool_setting(key: &str, value: bool) {
     }
 }
 
-fn home_feed_cache_path() -> Option<std::path::PathBuf> {
-    settings_file_path().map(|p| p.with_file_name("home_feed_cache.json"))
+fn home_feed_cache_path(account_id: Option<&str>) -> Option<std::path::PathBuf> {
+    let suffix = account_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            id.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "anon".to_string());
+    settings_file_path().map(|p| p.with_file_name(format!("home_feed_cache_{suffix}.json")))
 }
 
-fn load_home_feed_cache_timestamp() -> Option<u64> {
-    let path = home_feed_cache_path()?;
+fn load_home_feed_cache_timestamp(account_id: Option<&str>) -> Option<u64> {
+    let path = home_feed_cache_path(account_id)?;
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     v.get("updated_at").and_then(|u| u.as_u64())
 }
 
 fn save_home_feed_cache(
+    account_id: Option<&str>,
     chips: &[crate::youtube::CategoryChip],
     videos: &[VideoSummary],
 ) {
-    let Some(path) = home_feed_cache_path() else {
+    let Some(path) = home_feed_cache_path(account_id) else {
         return;
     };
     if let Some(parent) = path.parent() {
@@ -7237,8 +7266,10 @@ fn load_playlists_cache(account_id: Option<&str>) -> Option<Vec<PlaylistSummary>
     )
 }
 
-fn load_home_feed_cache() -> Option<(u64, Vec<crate::youtube::CategoryChip>, Vec<VideoSummary>)> {
-    let path = home_feed_cache_path()?;
+fn load_home_feed_cache(
+    account_id: Option<&str>,
+) -> Option<(u64, Vec<crate::youtube::CategoryChip>, Vec<VideoSummary>)> {
+    let path = home_feed_cache_path(account_id)?;
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let updated_at = v.get("updated_at").and_then(|u| u.as_u64()).unwrap_or(0);
