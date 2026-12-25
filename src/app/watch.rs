@@ -1,5 +1,5 @@
 use crate::app::YouTubeApp;
-use crate::app::cards::{render_avatar, render_compact_video_row};
+use crate::app::cards::{render_avatar, render_compact_skeleton_row, render_compact_video_row};
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,29 +16,56 @@ use gpui_kit::{
 impl YouTubeApp {
     pub fn render_watch_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.watch_loading && self.watch_data.is_none() {
+            let viewport_w: f32 = window.viewport_size().width.into();
+            let sidebar_w: f32 = if self.sidebar_collapsed { 56.0 } else { 220.0 };
+            let player_w = (viewport_w - sidebar_w - 408.0 - 40.0).max(480.0);
+            let player_h = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
+
             return div()
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_start()
                 .size_full()
-                .p_6()
-                .gap_4()
+                .p_5()
+                .gap_6()
                 .child(
                     div()
-                        .w_full()
-                        .h(px(460.))
-                        .rounded(cx.theme().radius_lg)
-                        .overflow_hidden()
-                        .child(Skeleton::new().w_full().h_full()),
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_4()
+                        .child(Skeleton::new().w_full().h(player_h).rounded(px(12.)))
+                        .child(Skeleton::new().w(px(460.)).h(px(24.)).rounded(cx.theme().radius))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(Skeleton::new().w(px(40.)).h(px(40.)).rounded_full())
+                                .child(
+                                    Skeleton::new()
+                                        .w(px(180.))
+                                        .h(px(16.))
+                                        .rounded(cx.theme().radius),
+                                ),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .w_full()
+                                .h(px(96.))
+                                .rounded(cx.theme().radius_lg),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .flex_col()
+                        .w(px(380.))
+                        .flex_shrink_0()
                         .gap_2()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Spinner::new())
-                        .child("Loading video and streams from InnerTube…"),
+                        .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
                 )
                 .into_any_element();
         }
@@ -151,9 +178,9 @@ impl YouTubeApp {
             .relative()
             .w_full()
             .h(height)
-            .rounded(cx.theme().radius_lg)
+            .rounded(px(12.))
             .overflow_hidden()
-            .bg(rgb(0x000000))
+            .bg(rgb(0x0f0f0f))
             .child(
                 div()
                     .id("video-surface-click")
@@ -170,7 +197,8 @@ impl YouTubeApp {
                         this.child(
                             img(frame)
                                 .size_full()
-                                .object_fit(ObjectFit::Contain),
+                                .rounded(px(12.))
+                                .object_fit(ObjectFit::Cover),
                         )
                     })
                     .when(snapshot.frame.is_none(), |this| {
@@ -214,7 +242,7 @@ impl YouTubeApp {
                                 .w(px(64.))
                                 .h(px(64.))
                                 .rounded_full()
-                                .bg(rgb(0x000000).opacity(0.65))
+                                .bg(rgb(0x000000).opacity(0.6))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0xff0033).opacity(0.9)))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -229,7 +257,7 @@ impl YouTubeApp {
                         ),
                 )
             })
-            // Bottom YouTube-style overlay control bar
+            // Bottom YouTube-style floating pill controls (no solid black box)
             .child(
                 div()
                     .absolute()
@@ -238,14 +266,13 @@ impl YouTubeApp {
                     .right_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .px_3p5()
-                    .pb_2p5()
-                    .pt_5()
-                    .bg(rgb(0x000000).opacity(0.75))
+                    .pb_3()
+                    .pt_4()
                     // Seek bar
                     .child(Slider::new(&self.seek_slider).w_full())
-                    // Control buttons row
+                    // Left & Right frosted pill clusters
                     .child(
                         div()
                             .flex()
@@ -259,14 +286,18 @@ impl YouTubeApp {
                                     .flex_row()
                                     .items_center()
                                     .gap_1()
+                                    .px_2()
+                                    .h(px(38.))
+                                    .rounded_full()
+                                    .bg(rgb(0x000000).opacity(0.55))
                                     .child(
                                         div()
                                             .id("player-play-pause")
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .w(px(34.))
-                                            .h(px(34.))
+                                            .w(px(32.))
+                                            .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
                                             .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
@@ -280,7 +311,7 @@ impl YouTubeApp {
                                                 } else {
                                                     LucideIcon::Play
                                                 })
-                                                .size(px(18.))
+                                                .size(px(17.))
                                                 .text_color(rgb(0xffffff)),
                                             ),
                                     )
@@ -291,8 +322,8 @@ impl YouTubeApp {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .w(px(34.))
-                                                .h(px(34.))
+                                                .w(px(32.))
+                                                .h(px(32.))
                                                 .rounded_full()
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
@@ -301,7 +332,7 @@ impl YouTubeApp {
                                                 }))
                                                 .child(
                                                     Icon::new(LucideIcon::SkipForward)
-                                                        .size(px(18.))
+                                                        .size(px(17.))
                                                         .text_color(rgb(0xffffff)),
                                                 ),
                                         )
@@ -312,8 +343,8 @@ impl YouTubeApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .w(px(34.))
-                                            .h(px(34.))
+                                            .w(px(32.))
+                                            .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
                                             .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
@@ -328,19 +359,20 @@ impl YouTubeApp {
                                                 } else {
                                                     LucideIcon::Volume2
                                                 })
-                                                .size(px(18.))
+                                                .size(px(17.))
                                                 .text_color(rgb(0xffffff)),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .w(px(82.))
+                                            .w(px(76.))
                                             .px_1()
                                             .child(Slider::new(&self.volume_slider).w_full()),
                                     )
                                     .child(
                                         div()
-                                            .pl_2()
+                                            .pl_1()
+                                            .pr_2()
                                             .text_xs()
                                             .font_medium()
                                             .text_color(rgb(0xffffff))
@@ -352,13 +384,17 @@ impl YouTubeApp {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_1()
+                                    .px_2()
+                                    .h(px(38.))
+                                    .rounded_full()
+                                    .bg(rgb(0x000000).opacity(0.55))
                                     .child(
                                         div()
                                             .id("player-speed")
-                                            .px_2()
+                                            .px_2p5()
                                             .py_1()
-                                            .rounded(cx.theme().radius)
+                                            .rounded_full()
                                             .cursor_pointer()
                                             .text_xs()
                                             .font_medium()
@@ -380,9 +416,9 @@ impl YouTubeApp {
                                     .child(
                                         div()
                                             .id("player-quality")
-                                            .px_2()
+                                            .px_2p5()
                                             .py_1()
-                                            .rounded(cx.theme().radius)
+                                            .rounded_full()
                                             .cursor_pointer()
                                             .text_xs()
                                             .font_medium()
@@ -399,8 +435,8 @@ impl YouTubeApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .w(px(34.))
-                                            .h(px(34.))
+                                            .w(px(32.))
+                                            .h(px(32.))
                                             .rounded_full()
                                             .cursor_pointer()
                                             .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
@@ -414,7 +450,7 @@ impl YouTubeApp {
                                                 } else {
                                                     LucideIcon::Maximize
                                                 })
-                                                .size(px(17.))
+                                                .size(px(16.))
                                                 .text_color(rgb(0xffffff)),
                                             ),
                                     ),

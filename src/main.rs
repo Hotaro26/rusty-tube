@@ -1,4 +1,5 @@
 mod app;
+mod auth;
 mod player;
 mod youtube;
 

@@ -4,10 +4,11 @@ use smallvec::smallvec;
 use image::Frame;
 use innertube_rs::{
     FormatFilter, FormatType, HomeFeed, Innertube, QualityPreference, SearchResultItem,
+    SessionOptions,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone)]
 pub struct CategoryChip {
@@ -78,15 +79,23 @@ pub struct WatchData {
     pub total_comments_text: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AccountProfile {
+    pub name: String,
+    pub avatar_url: Option<String>,
+}
+
 pub struct YouTubeService {
     runtime: Arc<tokio::runtime::Runtime>,
-    client: Arc<OnceCell<Arc<Innertube>>>,
+    cookie: Arc<RwLock<Option<String>>>,
+    client: Arc<RwLock<Option<Arc<Innertube>>>>,
     http: reqwest::Client,
     image_cache: Arc<Mutex<HashMap<String, Arc<RenderImage>>>>,
+    channel_avatar_urls: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
 impl YouTubeService {
-    pub fn new() -> Result<Self> {
+    pub fn new(initial_cookie: Option<String>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
@@ -100,9 +109,11 @@ impl YouTubeService {
 
         Ok(Self {
             runtime: Arc::new(runtime),
-            client: Arc::new(OnceCell::new()),
+            cookie: Arc::new(RwLock::new(initial_cookie)),
+            client: Arc::new(RwLock::new(None)),
             http,
             image_cache: Arc::new(Mutex::new(HashMap::new())),
+            channel_avatar_urls: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -110,22 +121,99 @@ impl YouTubeService {
         self.runtime.clone()
     }
 
-    async fn innertube(cell: &OnceCell<Arc<Innertube>>) -> Result<Arc<Innertube>> {
-        let yt = cell
-            .get_or_try_init(|| async {
-                let client = Innertube::new()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to initialize InnerTube: {e}"))?;
-                Ok::<_, anyhow::Error>(Arc::new(client))
+    async fn innertube(
+        client_lock: &RwLock<Option<Arc<Innertube>>>,
+        cookie_lock: &RwLock<Option<String>>,
+    ) -> Result<Arc<Innertube>> {
+        {
+            let guard = client_lock.read().await;
+            if let Some(yt) = guard.as_ref() {
+                return Ok(yt.clone());
+            }
+        }
+
+        let cookie = cookie_lock.read().await.clone();
+        let yt = if cookie.is_some() {
+            Innertube::with_options(SessionOptions {
+                cookie,
+                ..Default::default()
             })
-            .await?;
-        Ok(yt.clone())
+            .await
+        } else {
+            Innertube::new().await
+        }
+        .map_err(|e| anyhow::anyhow!("Failed to initialize InnerTube: {e}"))?;
+
+        let arc = Arc::new(yt);
+        let mut guard = client_lock.write().await;
+        *guard = Some(arc.clone());
+        Ok(arc)
+    }
+
+    pub fn set_cookie_blocking(&self, cookie: Option<String>) -> Result<Option<AccountProfile>> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            {
+                let mut c = cookie_lock.write().await;
+                *c = cookie.clone();
+            }
+            {
+                let mut cli = client_lock.write().await;
+                *cli = None;
+            }
+            if cookie.is_none() {
+                return Ok(None);
+            }
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            match yt.account().get_active_account().await {
+                Ok(accounts) => {
+                    let chosen = accounts
+                        .iter()
+                        .find(|a| a.is_selected)
+                        .or_else(|| accounts.first());
+                    Ok(chosen.map(|a| AccountProfile {
+                        name: a.account_name.clone(),
+                        avatar_url: a.account_photo.as_ref().map(|u| normalize_url(u)),
+                    }))
+                }
+                Err(_) => Ok(Some(AccountProfile {
+                    name: "YouTube Account".to_string(),
+                    avatar_url: None,
+                })),
+            }
+        })
+    }
+
+    pub fn fetch_active_account_blocking(&self) -> Result<Option<AccountProfile>> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            if cookie_lock.read().await.is_none() {
+                return Ok(None);
+            }
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let accounts = yt
+                .account()
+                .get_active_account()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to fetch account: {e}"))?;
+            let chosen = accounts
+                .iter()
+                .find(|a| a.is_selected)
+                .or_else(|| accounts.first());
+            Ok(chosen.map(|a| AccountProfile {
+                name: a.account_name.clone(),
+                avatar_url: a.account_photo.as_ref().map(|u| normalize_url(u)),
+            }))
+        })
     }
 
     pub fn fetch_home_blocking(&self, params: Option<String>) -> Result<HomeData> {
-        let cell = self.client.clone();
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let yt = Self::innertube(&cell).await?;
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let feed: HomeFeed = yt
                 .get_home_feed(params.as_deref())
                 .await
@@ -173,9 +261,20 @@ impl YouTubeService {
                 .collect();
 
             // Unauthenticated YouTube home feed often returns 0 videos;
-            // fall back to Trending (and then a discovery search) so Home is populated.
+            // fall back to Trending (using server-provided Trending tabs as chips).
             if videos.is_empty() && params.is_none() {
                 if let Ok(trending) = yt.get_trending(None).await {
+                    if chips.is_empty() {
+                        chips = trending
+                            .tabs
+                            .into_iter()
+                            .map(|t| CategoryChip {
+                                text: t.title,
+                                params: t.params.map(|p| format!("trending:{p}")),
+                                is_selected: t.is_selected,
+                            })
+                            .collect();
+                    }
                     videos = trending
                         .videos
                         .into_iter()
@@ -237,32 +336,124 @@ impl YouTubeService {
                 }
             }
 
-            if chips.is_empty() {
-                chips = [
-                    "All", "Music", "Gaming", "Tech", "News", "Live", "Podcasts", "Science",
-                ]
+            Ok(HomeData { chips, videos })
+        })
+    }
+
+    pub fn fetch_trending_tab_blocking(&self, tab_params: Option<String>) -> Result<HomeData> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let trending = yt
+                .get_trending(tab_params.as_deref())
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load trending tab: {e}"))?;
+
+            let chips = trending
+                .tabs
                 .into_iter()
-                .enumerate()
-                .map(|(i, label)| CategoryChip {
-                    text: label.to_string(),
-                    params: if i == 0 {
-                        None
-                    } else {
-                        Some(format!("search:{label}"))
-                    },
-                    is_selected: i == 0,
+                .map(|t| CategoryChip {
+                    text: t.title,
+                    params: t.params.map(|p| format!("trending:{p}")),
+                    is_selected: t.is_selected,
                 })
                 .collect();
-            }
+
+            let videos = trending
+                .videos
+                .into_iter()
+                .filter(|v| !v.id.is_empty())
+                .map(|v| VideoSummary {
+                    video_id: v.id,
+                    title: v.title,
+                    author: v
+                        .author
+                        .as_ref()
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                    channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                    duration: v.duration,
+                    view_count: v.view_count,
+                    published_time: v.published_time,
+                    thumbnail_url: v
+                        .thumbnails
+                        .thumbnails
+                        .last()
+                        .or_else(|| v.thumbnails.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: v
+                        .author
+                        .as_ref()
+                        .and_then(|a| a.thumbnails.thumbnails.last())
+                        .map(|t| normalize_url(&t.url)),
+                    is_live: v.is_live,
+                })
+                .collect();
 
             Ok(HomeData { chips, videos })
         })
     }
 
-    pub fn fetch_trending_blocking(&self) -> Result<Vec<VideoSummary>> {
-        let cell = self.client.clone();
+    pub fn fetch_channel_avatar_blocking(&self, channel_id: String) -> Result<Option<Arc<RenderImage>>> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        let url_cache = self.channel_avatar_urls.clone();
+        let img_cache = self.image_cache.clone();
+        let http = self.http.clone();
+
         self.runtime.block_on(async move {
-            let yt = Self::innertube(&cell).await?;
+            let cached_url = {
+                let guard = url_cache.lock().await;
+                guard.get(&channel_id).cloned()
+            };
+
+            let avatar_url = match cached_url {
+                Some(opt) => opt,
+                None => {
+                    let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+                    let fetched = yt
+                        .get_channel(&channel_id)
+                        .await
+                        .ok()
+                        .and_then(|c| c.image)
+                        .map(|u| normalize_url(&u));
+                    let mut guard = url_cache.lock().await;
+                    guard.insert(channel_id, fetched.clone());
+                    fetched
+                }
+            };
+
+            let Some(url) = avatar_url else {
+                return Ok(None);
+            };
+
+            {
+                let guard = img_cache.lock().await;
+                if let Some(existing) = guard.get(&url) {
+                    return Ok(Some(existing.clone()));
+                }
+            }
+
+            let resp = http.get(&url).send().await?.error_for_status()?;
+            let bytes = resp.bytes().await?;
+            let decoded = image::load_from_memory(&bytes)?;
+            let mut rgba = decoded.to_rgba8();
+            for px in rgba.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+            let mut guard = img_cache.lock().await;
+            guard.insert(url, render_img.clone());
+            Ok(Some(render_img))
+        })
+    }
+
+    pub fn fetch_trending_blocking(&self) -> Result<Vec<VideoSummary>> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let feed = yt
                 .get_trending(None)
                 .await
@@ -304,9 +495,10 @@ impl YouTubeService {
     }
 
     pub fn search_blocking(&self, query: String) -> Result<Vec<VideoSummary>> {
-        let cell = self.client.clone();
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let yt = Self::innertube(&cell).await?;
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let results = yt
                 .search(&query, None)
                 .await
@@ -341,9 +533,10 @@ impl YouTubeService {
     }
 
     pub fn load_watch_blocking(&self, video_id: String) -> Result<WatchData> {
-        let cell = self.client.clone();
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let yt = Self::innertube(&cell).await?;
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
 
             let (info_res, next_res, comments_res) = tokio::join!(
                 yt.get_video_info(&video_id),

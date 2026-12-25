@@ -1,9 +1,13 @@
 pub mod cards;
 pub mod watch;
 
-use crate::app::cards::{render_compact_video_row, render_grid_video_card, render_youtube_logo};
+use crate::app::cards::{
+    render_compact_skeleton_row, render_compact_video_row, render_grid_skeleton_card,
+    render_grid_video_card, render_youtube_logo,
+};
+use crate::auth;
 use crate::player::MpvPlayer;
-use crate::youtube::{CategoryChip, VideoSummary, WatchData, YouTubeService};
+use crate::youtube::{AccountProfile, CategoryChip, VideoSummary, WatchData, YouTubeService};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,13 +15,12 @@ use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem,
 };
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Sizable as _, StyledExt as _, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode};
 use gpui_kit::{
     AnyElement, AppContext as _, AsyncWindowContext, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, RenderImage, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    div, img, prelude::FluentBuilder as _, px,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -69,7 +72,13 @@ pub struct YouTubeApp {
     pub subscribed_channels: HashSet<String>,
     pub liked_videos: HashSet<String>,
     pub thumbnails: HashMap<String, Arc<RenderImage>>,
+    pub channel_avatars: HashMap<String, Arc<RenderImage>>,
     loading_thumbs: HashSet<String>,
+    loading_channel_avatars: HashSet<String>,
+
+    pub account: Option<AccountProfile>,
+    pub login_in_progress: bool,
+    pub login_error: Option<String>,
 
     is_seeking: bool,
     last_frame_seq: u64,
@@ -80,7 +89,11 @@ pub struct YouTubeApp {
 
 impl YouTubeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let yt = Arc::new(YouTubeService::new().expect("Failed to initialize YouTubeService"));
+        let saved_cookie = auth::load_saved_cookie();
+        let has_saved_cookie = saved_cookie.is_some();
+        let yt = Arc::new(
+            YouTubeService::new(saved_cookie).expect("Failed to initialize YouTubeService"),
+        );
         let player = Arc::new(MpvPlayer::new());
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search YouTube"));
@@ -186,7 +199,12 @@ impl YouTubeApp {
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
             thumbnails: HashMap::new(),
+            channel_avatars: HashMap::new(),
             loading_thumbs: HashSet::new(),
+            loading_channel_avatars: HashSet::new(),
+            account: None,
+            login_in_progress: false,
+            login_error: None,
             is_seeking: false,
             last_frame_seq: 0,
             last_pos_tenths: 0,
@@ -194,8 +212,97 @@ impl YouTubeApp {
             _subscriptions: vec![search_sub, seek_sub, vol_sub],
         };
 
+        if has_saved_cookie {
+            app.refresh_account(cx);
+        }
         app.load_home_feed(None, cx);
         app
+    }
+
+    pub fn refresh_account(&mut self, cx: &mut Context<Self>) {
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_active_account_blocking() })
+                .await;
+            this.update(cx, |app, cx| {
+                if let Ok(Some(profile)) = res {
+                    if let Some(av) = &profile.avatar_url {
+                        app.enqueue_image(av.clone(), cx);
+                    }
+                    app.account = Some(profile);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn start_webview_login(&mut self, cx: &mut Context<Self>) {
+        if self.login_in_progress {
+            return;
+        }
+        self.login_in_progress = true;
+        self.login_error = None;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    let cookie = auth::launch_webview_login_blocking()?;
+                    let profile = yt.set_cookie_blocking(Some(cookie))?;
+                    Ok::<_, anyhow::Error>(profile)
+                })
+                .await;
+
+            this.update(cx, |app, cx| {
+                app.login_in_progress = false;
+                match res {
+                    Ok(profile) => {
+                        if let Some(p) = &profile {
+                            if let Some(av) = &p.avatar_url {
+                                app.enqueue_image(av.clone(), cx);
+                            }
+                        }
+                        app.account = profile.or_else(|| {
+                            Some(AccountProfile {
+                                name: "YouTube Account".to_string(),
+                                avatar_url: None,
+                            })
+                        });
+                        app.login_error = None;
+                        app.load_home_feed(None, cx);
+                    }
+                    Err(e) => {
+                        app.login_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let _ = auth::clear_cookie();
+        let yt = self.yt.clone();
+        self.account = None;
+        self.login_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_spawn(async move { yt.set_cookie_blocking(None) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.load_home_feed(None, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn navigate_home(&mut self, cx: &mut Context<Self>) {
@@ -247,15 +354,11 @@ impl YouTubeApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    if let Some(query) = chip_params
+                    if let Some(tab_p) = chip_params
                         .as_deref()
-                        .and_then(|p| p.strip_prefix("search:"))
+                        .and_then(|p| p.strip_prefix("trending:"))
                     {
-                        let videos = yt.search_blocking(query.to_string())?;
-                        Ok(crate::youtube::HomeData {
-                            chips: Vec::new(),
-                            videos,
-                        })
+                        yt.fetch_trending_tab_blocking(Some(tab_p.to_string()))
                     } else {
                         yt.fetch_home_blocking(chip_params)
                     }
@@ -413,8 +516,36 @@ impl YouTubeApp {
             }
             if let Some(url) = &v.avatar_url {
                 self.enqueue_image(url.clone(), cx);
+            } else if let Some(cid) = &v.channel_id {
+                self.enqueue_channel_avatar(cid.clone(), cx);
             }
         }
+    }
+
+    fn enqueue_channel_avatar(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        if self.channel_avatars.contains_key(&channel_id)
+            || self.loading_channel_avatars.contains(&channel_id)
+        {
+            return;
+        }
+        self.loading_channel_avatars.insert(channel_id.clone());
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let cid_bg = channel_id.clone();
+            let res = cx
+                .background_spawn(async move { yt.fetch_channel_avatar_blocking(cid_bg) })
+                .await;
+
+            this.update(cx, |app, cx| {
+                app.loading_channel_avatars.remove(&channel_id);
+                if let Ok(Some(img)) = res {
+                    app.channel_avatars.insert(channel_id, img);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn enqueue_image(&mut self, url: String, cx: &mut Context<Self>) {
@@ -480,30 +611,181 @@ impl YouTubeApp {
                             .child(render_youtube_logo(cx)),
                     ),
             )
-            // Center: Search bar
+            // Center: YouTube-style pill Search bar + Mic button
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .w(px(520.))
-                    .max_w(px(620.))
-                    .child(div().flex_1().child(Input::new(&self.search_input)))
+                    .gap_2p5()
                     .child(
-                        Button::new("search-submit")
-                            .outline()
-                            .icon(LucideIcon::Search)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let q = this.search_input.read(cx).value().trim().to_string();
-                                if !q.is_empty() {
-                                    this.perform_search(q, cx);
-                                }
-                            })),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .w(px(520.))
+                            .max_w(px(620.))
+                            .h(px(40.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary.opacity(0.35))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .pl_3()
+                                    .child(Input::new(&self.search_input).appearance(false)),
+                            )
+                            .child(
+                                div()
+                                    .id("search-submit")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(56.))
+                                    .h_full()
+                                    .border_l_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().secondary.opacity(0.65))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let q = this.search_input.read(cx).value().trim().to_string();
+                                        if !q.is_empty() {
+                                            this.perform_search(q, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::Search)
+                                            .size(px(18.))
+                                            .text_color(cx.theme().foreground),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("header-mic")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .rounded_full()
+                            .bg(cx.theme().secondary.opacity(0.7))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .child(
+                                Icon::new(LucideIcon::Mic)
+                                    .size(px(18.))
+                                    .text_color(cx.theme().foreground),
+                            ),
                     ),
             )
-            // Right spacer to keep search centered
-            .child(div().w(px(80.)))
+            // Right: + Create, Bell, and Profile vector/avatar
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .id("header-create")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_3()
+                            .h(px(36.))
+                            .rounded_full()
+                            .bg(cx.theme().secondary.opacity(0.7))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .child(
+                                Icon::new(LucideIcon::Plus)
+                                    .size(px(17.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Create"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("header-notifications")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.7)))
+                            .child(
+                                Icon::new(LucideIcon::Bell)
+                                    .size(px(19.))
+                                    .text_color(cx.theme().foreground),
+                            ),
+                    )
+                    .child({
+                        let avatar_img = self
+                            .account
+                            .as_ref()
+                            .and_then(|a| a.avatar_url.as_ref())
+                            .and_then(|u| self.thumbnails.get(u))
+                            .cloned();
+                        let is_signed_in = self.account.is_some();
+
+                        div()
+                            .id("header-profile")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(cx.theme().secondary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_signed_in {
+                                    this.route = Route::Settings;
+                                    cx.notify();
+                                } else {
+                                    this.start_webview_login(cx);
+                                }
+                            }))
+                            .when_some(avatar_img, |this, frame| {
+                                this.child(
+                                    img(frame)
+                                        .w_full()
+                                        .h_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                            })
+                            .when(
+                                self.account
+                                    .as_ref()
+                                    .and_then(|a| a.avatar_url.as_ref())
+                                    .and_then(|u| self.thumbnails.get(u))
+                                    .is_none(),
+                                |this| {
+                                    this.child(
+                                        Icon::new(LucideIcon::User)
+                                            .size(px(18.))
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                },
+                            )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -564,10 +846,25 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_feed_page(&self, section: NavSection, cx: &mut Context<Self>) -> AnyElement {
+    fn grid_card_width(&self, window: &Window) -> f32 {
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let sidebar_w: f32 = if self.sidebar_collapsed { 56.0 } else { 220.0 };
+        let avail_w = (viewport_w - sidebar_w - 48.0).max(300.0);
+        let cols = ((avail_w / 300.0).floor() as usize).max(1);
+        let gap_total = (cols.saturating_sub(1) as f32) * 16.0;
+        ((avail_w - gap_total) / (cols as f32)).max(240.0)
+    }
+
+    fn render_feed_page(
+        &self,
+        section: NavSection,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if section == NavSection::History {
-            return self.render_history_page(cx);
+            return self.render_history_page(window, cx);
         }
+        let card_w = self.grid_card_width(window);
 
         div()
             .id("feed-scroll")
@@ -584,19 +881,33 @@ impl YouTubeApp {
                         .flex()
                         .flex_row()
                         .flex_wrap()
-                        .gap_2()
+                        .gap_2p5()
+                        .pb_1()
                         .children(self.home_chips.iter().take(14).enumerate().map(|(i, chip)| {
                             let selected = self.active_chip == chip.params
                                 || (self.active_chip.is_none() && chip.is_selected);
                             let params = chip.params.clone();
-                            Button::new(SharedString::from(format!("chip-{i}")))
-                                .small()
-                                .when(selected, |b| b.primary())
-                                .when(!selected, |b| b.outline())
-                                .label(chip.text.clone())
+                            div()
+                                .id(SharedString::from(format!("chip-{i}")))
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_semibold()
+                                .when(selected, |s| {
+                                    s.bg(cx.theme().foreground)
+                                        .text_color(cx.theme().background)
+                                })
+                                .when(!selected, |s| {
+                                    s.bg(cx.theme().secondary)
+                                        .text_color(cx.theme().foreground)
+                                        .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.load_home_feed(params.clone(), cx);
                                 }))
+                                .child(chip.text.clone())
                         })),
                 )
             })
@@ -618,13 +929,9 @@ impl YouTubeApp {
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .py_6()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Spinner::new())
-                        .child("Loading YouTube feed…"),
+                        .flex_wrap()
+                        .gap_4()
+                        .children((0..12).map(|i| render_grid_skeleton_card(i, card_w, cx))),
                 )
             })
             .when_some(self.feed_error.clone(), |this, err| {
@@ -680,10 +987,17 @@ impl YouTubeApp {
                             let avatar = video
                                 .avatar_url
                                 .as_ref()
-                                .and_then(|u| self.thumbnails.get(u));
+                                .and_then(|u| self.thumbnails.get(u))
+                                .or_else(|| {
+                                    video
+                                        .channel_id
+                                        .as_ref()
+                                        .and_then(|id| self.channel_avatars.get(id))
+                                });
                             let v = video.clone();
                             render_grid_video_card(
                                 video,
+                                card_w,
                                 thumb,
                                 avatar,
                                 cx.listener(move |this, _, window, cx| {
@@ -697,7 +1011,8 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_history_page(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let card_w = self.grid_card_width(window);
         div()
             .id("history-scroll")
             .flex()
@@ -736,10 +1051,17 @@ impl YouTubeApp {
                             let avatar = video
                                 .avatar_url
                                 .as_ref()
-                                .and_then(|u| self.thumbnails.get(u));
+                                .and_then(|u| self.thumbnails.get(u))
+                                .or_else(|| {
+                                    video
+                                        .channel_id
+                                        .as_ref()
+                                        .and_then(|id| self.channel_avatars.get(id))
+                                });
                             let v = video.clone();
                             render_grid_video_card(
                                 video,
+                                card_w,
                                 thumb,
                                 avatar,
                                 cx.listener(move |this, _, window, cx| {
@@ -773,14 +1095,10 @@ impl YouTubeApp {
                 this.child(
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .py_6()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Spinner::new())
-                        .child("Searching YouTube…"),
+                        .flex_col()
+                        .gap_3()
+                        .max_w(px(960.))
+                        .children((0..6).map(|i| render_compact_skeleton_row(i, true, cx))),
                 )
             })
             .when_some(self.search_error.clone(), |this, err| {
@@ -822,6 +1140,12 @@ impl YouTubeApp {
 
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let is_dark = cx.theme().mode.is_dark();
+        let is_signed_in = self.account.is_some();
+        let account_name = self
+            .account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "Not signed in".to_string());
 
         div()
             .id("settings-scroll")
@@ -838,6 +1162,90 @@ impl YouTubeApp {
                     .font_bold()
                     .text_color(cx.theme().foreground)
                     .child("Settings"),
+            )
+            // Account / YouTube Login Card
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(cx.theme().radius_lg)
+                    .bg(cx.theme().secondary.opacity(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("YouTube Account"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if is_signed_in {
+                                                format!("Signed in as {account_name}")
+                                            } else {
+                                                "Sign in via WebView to load personalized feed and account cookies".to_string()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!is_signed_in, |this| {
+                                        this.child(
+                                            Button::new("settings-login")
+                                                .primary()
+                                                .small()
+                                                .loading(self.login_in_progress)
+                                                .icon(LucideIcon::User)
+                                                .label(if self.login_in_progress {
+                                                    "Signing in…"
+                                                } else {
+                                                    "Sign in with YouTube"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_webview_login(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(is_signed_in, |this| {
+                                        this.child(
+                                            Button::new("settings-logout")
+                                                .outline()
+                                                .small()
+                                                .label("Sign out")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sign_out(cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(self.login_error.clone(), |this, err| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -898,7 +1306,7 @@ impl YouTubeApp {
 impl Render for YouTubeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.route.clone() {
-            Route::Feed(section) => self.render_feed_page(section, cx),
+            Route::Feed(section) => self.render_feed_page(section, window, cx),
             Route::Search(q) => self.render_search_page(&q, cx),
             Route::Watch(_) => self.render_watch_page(window, cx),
             Route::Settings => self.render_settings_page(cx),
