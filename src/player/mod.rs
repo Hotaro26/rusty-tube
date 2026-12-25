@@ -71,6 +71,7 @@ enum PlayerCommand {
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
+    SetAudioUrl(String),
     Stop,
     Shutdown,
 }
@@ -159,6 +160,10 @@ impl MpvPlayer {
             guard.speed = clamped;
         }
         let _ = self.tx.send(PlayerCommand::SetSpeed(clamped));
+    }
+
+    pub fn set_audio_url(&self, url: String) {
+        let _ = self.tx.send(PlayerCommand::SetAudioUrl(url));
     }
 
     pub fn stop(&self) {
@@ -288,6 +293,9 @@ fn run_mpv_worker(rx: mpsc::Receiver<PlayerCommand>, snapshot: Arc<Mutex<PlayerS
                     }
                     PlayerCommand::SetSpeed(speed) => {
                         set_prop_double(mpv, "speed", speed);
+                    }
+                    PlayerCommand::SetAudioUrl(url) => {
+                        run_cmd(mpv, &["audio-add", &url, "select"]);
                     }
                     PlayerCommand::Stop => {
                         pending_audio_url = None;

@@ -1,4 +1,4 @@
-use crate::app::YouTubeApp;
+use crate::app::{PlayerSettingsTab, YouTubeApp};
 use crate::app::cards::{render_avatar, render_compact_skeleton_row, render_compact_video_row};
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -167,6 +167,173 @@ impl YouTubeApp {
                             .child(related_column),
                     ),
             )
+            // Unified Player Settings Gear Popup (Audio, Subtitles, Speed, Quality)
+            .when(self.show_player_settings, |this| {
+                let tab = self.player_settings_tab;
+                let cur_speed = self.player.snapshot().speed;
+                let speed_text = if (cur_speed - 1.0).abs() < 0.01 {
+                    "Normal".to_string()
+                } else {
+                    format!("{cur_speed}x")
+                };
+                let caption_text = if self.captions_enabled {
+                    self.selected_caption_lang
+                        .clone()
+                        .unwrap_or_else(|| "On".to_string())
+                } else {
+                    "Off".to_string()
+                };
+                let audio_text = self.selected_audio_label.clone();
+                let qual_text = self.selected_quality.clone();
+
+                this.child(
+                    div()
+                        .id("player-settings-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right_4()
+                        .flex()
+                        .flex_col()
+                        .w(px(250.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(12.))
+                        .bg(rgb(0x141414).opacity(0.88))
+                        .shadow_xl()
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(tab == PlayerSettingsTab::Root, |menu| {
+                            menu.child(
+                                settings_row("ps-quality", "Quality", &qual_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Quality;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-speed", "Playback speed", &speed_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Speed;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-audio", "Audio track", &audio_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Audio;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-subs", "Subtitles / CC", &caption_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Subtitles;
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(tab == PlayerSettingsTab::Quality, |menu| {
+                            menu.child(settings_back("Quality", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(watch.stream_options.iter().enumerate().map(|(i, opt)| {
+                                let active = opt.label == self.selected_quality;
+                                let opt_c = opt.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-q-{i}")),
+                                    opt.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_quality(&opt_c, cx);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Speed, |menu| {
+                            let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                            menu.child(settings_back("Playback speed", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(speeds.into_iter().enumerate().map(|(i, spd)| {
+                                let active = (spd - cur_speed).abs() < 0.05;
+                                let lbl = if (spd - 1.0).abs() < 0.01 {
+                                    "Normal".to_string()
+                                } else {
+                                    format!("{spd}x")
+                                };
+                                settings_opt(
+                                    SharedString::from(format!("ps-s-{i}")),
+                                    lbl,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.player.set_speed(spd);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Audio, |menu| {
+                            menu.child(settings_back("Audio track", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .when(watch.audio_tracks.is_empty(), |m| {
+                                m.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(rgb(0xaaaaaa))
+                                        .child("Default audio track"),
+                                )
+                            })
+                            .children(watch.audio_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = trk.label == self.selected_audio_label;
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-a-{i}")),
+                                    trk.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_audio_track(&trk_c, cx);
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Subtitles, |menu| {
+                            menu.child(settings_back("Subtitles / CC", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .child(settings_opt(
+                                "ps-sub-off",
+                                "Off".to_string(),
+                                !self.captions_enabled,
+                                cx.listener(|this, _, _, cx| {
+                                    this.select_caption_track(None, cx);
+                                }),
+                            ))
+                            .children(watch.caption_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = self.captions_enabled
+                                    && self.selected_caption_lang.as_deref() == Some(trk.name.as_str());
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-sub-{i}")),
+                                    trk.name.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_caption_track(Some(&trk_c), cx);
+                                    }),
+                                )
+                            }))
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -222,6 +389,7 @@ impl YouTubeApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_quality_menu = false;
                         this.show_speed_menu = false;
+                        this.show_player_settings = false;
                         this.player.toggle_play();
                         cx.notify();
                     }))
@@ -506,6 +674,7 @@ impl YouTubeApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_speed_menu = !this.show_speed_menu;
                                                 this.show_quality_menu = false;
+                                                this.show_player_settings = false;
                                                 cx.notify();
                                             }))
                                             .child(speed_label),
@@ -524,9 +693,57 @@ impl YouTubeApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_quality_menu = !this.show_quality_menu;
                                                 this.show_speed_menu = false;
+                                                this.show_player_settings = false;
                                                 cx.notify();
                                             }))
                                             .child(quality_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("player-settings-gear")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(32.))
+                                            .h(px(32.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .when(self.show_player_settings, |s| {
+                                                s.bg(rgb(0xffffff).opacity(0.22))
+                                            })
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_player_settings = !this.show_player_settings;
+                                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                                this.show_quality_menu = false;
+                                                this.show_speed_menu = false;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::Settings)
+                                                    .size(px(16.))
+                                                    .text_color(rgb(0xffffff)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("player-miniplayer")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(32.))
+                                            .h(px(32.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(0xffffff).opacity(0.16)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.activate_miniplayer(cx);
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::PictureInPicture2)
+                                                    .size(px(15.))
+                                                    .text_color(rgb(0xffffff)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -580,7 +797,7 @@ impl YouTubeApp {
             // Speed selector popover menu (painted above controls)
             .when(self.show_speed_menu, |this| {
                 let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-                let cur_speed = snapshot.speed;
+                let cur_speed = self.player.snapshot().speed;
                 this.child(
                     div()
                         .id("speed-menu-popup")
@@ -693,6 +910,173 @@ impl YouTubeApp {
                                     )
                                 })
                         })),
+                )
+            })
+            // Unified Player Settings Gear Popup (Audio, Subtitles, Speed, Quality)
+            .when(self.show_player_settings, |this| {
+                let tab = self.player_settings_tab;
+                let cur_speed = self.player.snapshot().speed;
+                let speed_text = if (cur_speed - 1.0).abs() < 0.01 {
+                    "Normal".to_string()
+                } else {
+                    format!("{cur_speed}x")
+                };
+                let caption_text = if self.captions_enabled {
+                    self.selected_caption_lang
+                        .clone()
+                        .unwrap_or_else(|| "On".to_string())
+                } else {
+                    "Off".to_string()
+                };
+                let audio_text = self.selected_audio_label.clone();
+                let qual_text = self.selected_quality.clone();
+
+                this.child(
+                    div()
+                        .id("player-settings-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right_4()
+                        .flex()
+                        .flex_col()
+                        .w(px(250.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(12.))
+                        .bg(rgb(0x141414).opacity(0.88))
+                        .shadow_xl()
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(tab == PlayerSettingsTab::Root, |menu| {
+                            menu.child(
+                                settings_row("ps-quality", "Quality", &qual_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Quality;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-speed", "Playback speed", &speed_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Speed;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-audio", "Audio track", &audio_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Audio;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-subs", "Subtitles / CC", &caption_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Subtitles;
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(tab == PlayerSettingsTab::Quality, |menu| {
+                            menu.child(settings_back("Quality", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(watch.stream_options.iter().enumerate().map(|(i, opt)| {
+                                let active = opt.label == self.selected_quality;
+                                let opt_c = opt.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-q-{i}")),
+                                    opt.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_quality(&opt_c, cx);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Speed, |menu| {
+                            let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                            menu.child(settings_back("Playback speed", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(speeds.into_iter().enumerate().map(|(i, spd)| {
+                                let active = (spd - cur_speed).abs() < 0.05;
+                                let lbl = if (spd - 1.0).abs() < 0.01 {
+                                    "Normal".to_string()
+                                } else {
+                                    format!("{spd}x")
+                                };
+                                settings_opt(
+                                    SharedString::from(format!("ps-s-{i}")),
+                                    lbl,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.player.set_speed(spd);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Audio, |menu| {
+                            menu.child(settings_back("Audio track", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .when(watch.audio_tracks.is_empty(), |m| {
+                                m.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(rgb(0xaaaaaa))
+                                        .child("Default audio track"),
+                                )
+                            })
+                            .children(watch.audio_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = trk.label == self.selected_audio_label;
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-a-{i}")),
+                                    trk.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_audio_track(&trk_c, cx);
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Subtitles, |menu| {
+                            menu.child(settings_back("Subtitles / CC", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .child(settings_opt(
+                                "ps-sub-off",
+                                "Off".to_string(),
+                                !self.captions_enabled,
+                                cx.listener(|this, _, _, cx| {
+                                    this.select_caption_track(None, cx);
+                                }),
+                            ))
+                            .children(watch.caption_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = self.captions_enabled
+                                    && self.selected_caption_lang.as_deref() == Some(trk.name.as_str());
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-sub-{i}")),
+                                    trk.name.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_caption_track(Some(&trk_c), cx);
+                                    }),
+                                )
+                            }))
+                        }),
                 )
             })
             .into_any_element()
@@ -1072,6 +1456,173 @@ impl YouTubeApp {
                             )
                     })),
             )
+            // Unified Player Settings Gear Popup (Audio, Subtitles, Speed, Quality)
+            .when(self.show_player_settings, |this| {
+                let tab = self.player_settings_tab;
+                let cur_speed = self.player.snapshot().speed;
+                let speed_text = if (cur_speed - 1.0).abs() < 0.01 {
+                    "Normal".to_string()
+                } else {
+                    format!("{cur_speed}x")
+                };
+                let caption_text = if self.captions_enabled {
+                    self.selected_caption_lang
+                        .clone()
+                        .unwrap_or_else(|| "On".to_string())
+                } else {
+                    "Off".to_string()
+                };
+                let audio_text = self.selected_audio_label.clone();
+                let qual_text = self.selected_quality.clone();
+
+                this.child(
+                    div()
+                        .id("player-settings-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right_4()
+                        .flex()
+                        .flex_col()
+                        .w(px(250.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(12.))
+                        .bg(rgb(0x141414).opacity(0.88))
+                        .shadow_xl()
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(tab == PlayerSettingsTab::Root, |menu| {
+                            menu.child(
+                                settings_row("ps-quality", "Quality", &qual_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Quality;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-speed", "Playback speed", &speed_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Speed;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-audio", "Audio track", &audio_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Audio;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-subs", "Subtitles / CC", &caption_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Subtitles;
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(tab == PlayerSettingsTab::Quality, |menu| {
+                            menu.child(settings_back("Quality", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(watch.stream_options.iter().enumerate().map(|(i, opt)| {
+                                let active = opt.label == self.selected_quality;
+                                let opt_c = opt.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-q-{i}")),
+                                    opt.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_quality(&opt_c, cx);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Speed, |menu| {
+                            let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                            menu.child(settings_back("Playback speed", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(speeds.into_iter().enumerate().map(|(i, spd)| {
+                                let active = (spd - cur_speed).abs() < 0.05;
+                                let lbl = if (spd - 1.0).abs() < 0.01 {
+                                    "Normal".to_string()
+                                } else {
+                                    format!("{spd}x")
+                                };
+                                settings_opt(
+                                    SharedString::from(format!("ps-s-{i}")),
+                                    lbl,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.player.set_speed(spd);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Audio, |menu| {
+                            menu.child(settings_back("Audio track", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .when(watch.audio_tracks.is_empty(), |m| {
+                                m.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(rgb(0xaaaaaa))
+                                        .child("Default audio track"),
+                                )
+                            })
+                            .children(watch.audio_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = trk.label == self.selected_audio_label;
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-a-{i}")),
+                                    trk.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_audio_track(&trk_c, cx);
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Subtitles, |menu| {
+                            menu.child(settings_back("Subtitles / CC", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .child(settings_opt(
+                                "ps-sub-off",
+                                "Off".to_string(),
+                                !self.captions_enabled,
+                                cx.listener(|this, _, _, cx| {
+                                    this.select_caption_track(None, cx);
+                                }),
+                            ))
+                            .children(watch.caption_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = self.captions_enabled
+                                    && self.selected_caption_lang.as_deref() == Some(trk.name.as_str());
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-sub-{i}")),
+                                    trk.name.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_caption_track(Some(&trk_c), cx);
+                                    }),
+                                )
+                            }))
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1109,6 +1660,289 @@ impl YouTubeApp {
                     cx,
                 )
             }))
+            // Unified Player Settings Gear Popup (Audio, Subtitles, Speed, Quality)
+            .when(self.show_player_settings, |this| {
+                let tab = self.player_settings_tab;
+                let cur_speed = self.player.snapshot().speed;
+                let speed_text = if (cur_speed - 1.0).abs() < 0.01 {
+                    "Normal".to_string()
+                } else {
+                    format!("{cur_speed}x")
+                };
+                let caption_text = if self.captions_enabled {
+                    self.selected_caption_lang
+                        .clone()
+                        .unwrap_or_else(|| "On".to_string())
+                } else {
+                    "Off".to_string()
+                };
+                let audio_text = self.selected_audio_label.clone();
+                let qual_text = self.selected_quality.clone();
+
+                this.child(
+                    div()
+                        .id("player-settings-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right_4()
+                        .flex()
+                        .flex_col()
+                        .w(px(250.))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(12.))
+                        .bg(rgb(0x141414).opacity(0.88))
+                        .shadow_xl()
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(tab == PlayerSettingsTab::Root, |menu| {
+                            menu.child(
+                                settings_row("ps-quality", "Quality", &qual_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Quality;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-speed", "Playback speed", &speed_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Speed;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-audio", "Audio track", &audio_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Audio;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_row("ps-subs", "Subtitles / CC", &caption_text, cx.listener(|this, _, _, cx| {
+                                    this.player_settings_tab = PlayerSettingsTab::Subtitles;
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(tab == PlayerSettingsTab::Quality, |menu| {
+                            menu.child(settings_back("Quality", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(watch.stream_options.iter().enumerate().map(|(i, opt)| {
+                                let active = opt.label == self.selected_quality;
+                                let opt_c = opt.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-q-{i}")),
+                                    opt.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_quality(&opt_c, cx);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Speed, |menu| {
+                            let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                            menu.child(settings_back("Playback speed", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .children(speeds.into_iter().enumerate().map(|(i, spd)| {
+                                let active = (spd - cur_speed).abs() < 0.05;
+                                let lbl = if (spd - 1.0).abs() < 0.01 {
+                                    "Normal".to_string()
+                                } else {
+                                    format!("{spd}x")
+                                };
+                                settings_opt(
+                                    SharedString::from(format!("ps-s-{i}")),
+                                    lbl,
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.player.set_speed(spd);
+                                        this.show_player_settings = false;
+                                        this.player_settings_tab = PlayerSettingsTab::Root;
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Audio, |menu| {
+                            menu.child(settings_back("Audio track", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .when(watch.audio_tracks.is_empty(), |m| {
+                                m.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(rgb(0xaaaaaa))
+                                        .child("Default audio track"),
+                                )
+                            })
+                            .children(watch.audio_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = trk.label == self.selected_audio_label;
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-a-{i}")),
+                                    trk.label.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_audio_track(&trk_c, cx);
+                                    }),
+                                )
+                            }))
+                        })
+                        .when(tab == PlayerSettingsTab::Subtitles, |menu| {
+                            menu.child(settings_back("Subtitles / CC", cx.listener(|this, _, _, cx| {
+                                this.player_settings_tab = PlayerSettingsTab::Root;
+                                cx.notify();
+                            })))
+                            .child(settings_opt(
+                                "ps-sub-off",
+                                "Off".to_string(),
+                                !self.captions_enabled,
+                                cx.listener(|this, _, _, cx| {
+                                    this.select_caption_track(None, cx);
+                                }),
+                            ))
+                            .children(watch.caption_tracks.iter().enumerate().map(|(i, trk)| {
+                                let active = self.captions_enabled
+                                    && self.selected_caption_lang.as_deref() == Some(trk.name.as_str());
+                                let trk_c = trk.clone();
+                                settings_opt(
+                                    SharedString::from(format!("ps-sub-{i}")),
+                                    trk.name.clone(),
+                                    active,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_caption_track(Some(&trk_c), cx);
+                                    }),
+                                )
+                            }))
+                        }),
+                )
+            })
             .into_any_element()
     }
+}
+
+fn settings_row<F>(
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+{
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_2p5()
+        .py_2()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+        .on_click(on_click)
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(rgb(0xffffff))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(rgb(0xcccccc))
+                .child(value.to_string())
+                .child(
+                    Icon::new(LucideIcon::ChevronRight)
+                        .size(px(14.))
+                        .text_color(rgb(0xcccccc)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn settings_back<F>(title: &'static str, on_click: F) -> AnyElement
+where
+    F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+{
+    div()
+        .id("ps-back")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_1p5()
+        .mb_1()
+        .rounded(px(8.))
+        .border_b_1()
+        .border_color(rgb(0xffffff).opacity(0.12))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0xffffff).opacity(0.1)))
+        .on_click(on_click)
+        .child(
+            Icon::new(LucideIcon::ChevronLeft)
+                .size(px(15.))
+                .text_color(rgb(0xffffff)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(0xffffff))
+                .child(title),
+        )
+        .into_any_element()
+}
+
+fn settings_opt<F>(
+    id: impl Into<SharedString>,
+    label: String,
+    active: bool,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+{
+    let id_str: SharedString = id.into();
+    div()
+        .id(id_str)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
+        .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+        .on_click(on_click)
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(rgb(0xffffff))
+                .child(label),
+        )
+        .when(active, |s| {
+            s.child(div().text_xs().text_color(rgb(0xff0033)).child("●"))
+        })
+        .into_any_element()
 }

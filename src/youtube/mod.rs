@@ -87,14 +87,30 @@ pub struct CaptionCue {
 }
 
 #[derive(Debug, Clone)]
+pub struct AudioTrackOption {
+    pub label: String,
+    pub url: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptionTrackOption {
+    pub language_code: String,
+    pub name: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct WatchData {
     pub detail: VideoDetail,
     pub stream_options: Vec<StreamOption>,
     pub selected_video_url: Option<String>,
     pub audio_url: Option<String>,
+    pub audio_tracks: Vec<AudioTrackOption>,
     pub related_videos: Vec<VideoSummary>,
     pub comments: Vec<CommentItem>,
     pub total_comments_text: Option<String>,
+    pub caption_tracks: Vec<CaptionTrackOption>,
     pub captions: Vec<CaptionCue>,
 }
 
@@ -675,11 +691,10 @@ impl YouTubeService {
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
 
-            let (info_res, next_res, comments_res, transcript_res) = tokio::join!(
+            let (info_res, next_res, comments_res) = tokio::join!(
                 yt.get_video_info(&video_id),
                 yt.get_watch_next(&video_id),
-                yt.get_comments(&video_id),
-                yt.get_transcript(&video_id, None)
+                yt.get_comments(&video_id)
             );
 
             let player = info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
@@ -708,6 +723,7 @@ impl YouTubeService {
                 .unwrap_or(0);
 
             let mut stream_options = Vec::new();
+            let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
             if let Some(streaming) = &player.streaming_data {
@@ -736,14 +752,27 @@ impl YouTubeService {
                                 });
                             }
                         }
-                    } else if fmt.is_audio_only() && audio_url.is_none() {
+                    } else if fmt.is_audio_only() {
                         if let Ok(url) = innertube_rs::endpoints::player::resolve_stream_url_full(
                             fmt,
                             &yt.player.decipherer,
                             yt.session.po_token.as_deref(),
                             None,
                         ) {
-                            audio_url = Some(url);
+                            let (label, is_default) = match &fmt.audio_track {
+                                Some(t) => (t.display_name.clone(), t.audio_is_default),
+                                None => ("Original".to_string(), true),
+                            };
+                            if !audio_tracks.iter().any(|a| a.label == label) {
+                                audio_tracks.push(AudioTrackOption {
+                                    label,
+                                    url: url.clone(),
+                                    is_default,
+                                });
+                            }
+                            if audio_url.is_none() || is_default {
+                                audio_url = Some(url);
+                            }
                         }
                     }
                 }
@@ -805,7 +834,7 @@ impl YouTubeService {
                                             });
                                         }
                                     }
-                                } else if fmt.is_audio_only() && audio_url.is_none() {
+                                } else if fmt.is_audio_only() {
                                     if let Ok(url) =
                                         innertube_rs::endpoints::player::resolve_stream_url_full(
                                             fmt,
@@ -814,7 +843,20 @@ impl YouTubeService {
                                             None,
                                         )
                                     {
-                                        audio_url = Some(url);
+                                        let (label, is_default) = match &fmt.audio_track {
+                                            Some(t) => (t.display_name.clone(), t.audio_is_default),
+                                            None => ("Original".to_string(), true),
+                                        };
+                                        if !audio_tracks.iter().any(|a| a.label == label) {
+                                            audio_tracks.push(AudioTrackOption {
+                                                label,
+                                                url: url.clone(),
+                                                is_default,
+                                            });
+                                        }
+                                        if audio_url.is_none() || is_default {
+                                            audio_url = Some(url);
+                                        }
                                     }
                                 }
                             }
@@ -982,22 +1024,42 @@ impl YouTubeService {
                 Err(_) => (Vec::new(), None),
             };
 
-            let captions = match transcript_res {
-                Ok(t) => t
-                    .segments
-                    .into_iter()
-                    .filter(|s| !s.text.trim().is_empty())
-                    .map(|s| CaptionCue {
-                        start_ms: s.start_ms,
-                        end_ms: if s.end_ms > s.start_ms {
-                            s.end_ms
-                        } else {
-                            s.start_ms + s.duration_ms.max(2000)
-                        },
-                        text: s.text,
-                    })
-                    .collect(),
-                Err(_) => Vec::new(),
+            let mut caption_tracks: Vec<CaptionTrackOption> = Vec::new();
+            if let Ok(val) = serde_json::to_value(&player) {
+                if let Ok(tracks) =
+                    innertube_rs::endpoints::transcript::extract_caption_tracks_from_player(&val)
+                {
+                    caption_tracks = tracks
+                        .into_iter()
+                        .map(|t| CaptionTrackOption {
+                            language_code: t.language_code,
+                            name: t.name,
+                            base_url: t.base_url,
+                        })
+                        .collect();
+                }
+            }
+            if caption_tracks.is_empty() {
+                if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
+                    if let Ok(tracks) = anon_yt.get_transcript_tracks(&video_id).await {
+                        caption_tracks = tracks
+                            .into_iter()
+                            .map(|t| CaptionTrackOption {
+                                language_code: t.language_code,
+                                name: t.name,
+                                base_url: t.base_url,
+                            })
+                            .collect();
+                    }
+                }
+            }
+
+            let captions = if let Some(first_track) = caption_tracks.first() {
+                fetch_json3_captions(&self.http, &first_track.base_url)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
 
             Ok(WatchData {
@@ -1014,12 +1076,20 @@ impl YouTubeService {
                 stream_options,
                 selected_video_url,
                 audio_url,
+                audio_tracks,
                 related_videos,
                 comments,
                 total_comments_text,
+                caption_tracks,
                 captions,
             })
         })
+    }
+
+    pub fn fetch_captions_track_blocking(&self, base_url: String) -> Result<Vec<CaptionCue>> {
+        let http = self.http.clone();
+        self.runtime
+            .block_on(async move { fetch_json3_captions(&http, &base_url).await })
     }
 
     pub fn fetch_image_blocking(&self, url: String) -> Result<Arc<RenderImage>> {
@@ -1055,6 +1125,48 @@ impl YouTubeService {
             Ok(render_img)
         })
     }
+}
+
+async fn fetch_json3_captions(http: &reqwest::Client, base_url: &str) -> Result<Vec<CaptionCue>> {
+    let url = if base_url.contains("fmt=") {
+        base_url.to_string()
+    } else if base_url.contains('?') {
+        format!("{base_url}&fmt=json3")
+    } else {
+        format!("{base_url}?fmt=json3")
+    };
+
+    let resp = http.get(&url).send().await?.error_for_status()?;
+    let bytes = resp.bytes().await?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let mut cues = Vec::new();
+
+    if let Some(events) = json.get("events").and_then(|e| e.as_array()) {
+        for ev in events {
+            let start_ms = ev.get("tStartMs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let dur_ms = ev.get("dDurationMs").and_then(|v| v.as_u64()).unwrap_or(2500);
+            let Some(segs) = ev.get("segs").and_then(|s| s.as_array()) else {
+                continue;
+            };
+            let text: String = segs
+                .iter()
+                .filter_map(|s| s.get("utf8").and_then(|u| u.as_str()))
+                .collect::<Vec<_>>()
+                .join("")
+                .replace('\n', " ")
+                .trim()
+                .to_string();
+            if !text.is_empty() {
+                cues.push(CaptionCue {
+                    start_ms,
+                    end_ms: start_ms + dur_ms,
+                    text,
+                });
+            }
+        }
+    }
+
+    Ok(cues)
 }
 
 fn normalize_url(url: &str) -> String {

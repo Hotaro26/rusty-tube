@@ -42,6 +42,15 @@ pub enum Route {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerSettingsTab {
+    Root,
+    Quality,
+    Speed,
+    Audio,
+    Subtitles,
+}
+
 pub struct YouTubeApp {
     pub yt: Arc<YouTubeService>,
     pub player: Arc<MpvPlayer>,
@@ -79,7 +88,11 @@ pub struct YouTubeApp {
     pub captions_enabled: bool,
     pub show_quality_menu: bool,
     pub show_speed_menu: bool,
+    pub show_player_settings: bool,
+    pub player_settings_tab: PlayerSettingsTab,
     pub selected_quality: String,
+    pub selected_audio_label: String,
+    pub selected_caption_lang: Option<String>,
     pub show_create_button: bool,
     pub show_notifications_button: bool,
     pub ui_scale: f32,
@@ -241,6 +254,15 @@ impl YouTubeApp {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let window_act_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active()
+                && matches!(this.route, Route::Watch(_))
+                && this.player.snapshot().is_playing
+            {
+                this.activate_miniplayer(cx);
+            }
+        });
+
         let mut app = Self {
             yt,
             player,
@@ -273,7 +295,11 @@ impl YouTubeApp {
             captions_enabled: false,
             show_quality_menu: false,
             show_speed_menu: false,
+            show_player_settings: false,
+            player_settings_tab: PlayerSettingsTab::Root,
             selected_quality: "Auto".to_string(),
+            selected_audio_label: "Original".to_string(),
+            selected_caption_lang: None,
             show_create_button: false,
             show_notifications_button: true,
             ui_scale: 1.0,
@@ -302,7 +328,7 @@ impl YouTubeApp {
             last_frame_seq: 0,
             last_pos_tenths: 0,
             _player_poll_task: poll_task,
-            _subscriptions: vec![search_sub, quick_search_sub, seek_sub, vol_sub],
+            _subscriptions: vec![search_sub, quick_search_sub, seek_sub, vol_sub, window_act_sub],
         };
 
         if has_saved_cookie {
@@ -518,6 +544,63 @@ impl YouTubeApp {
         }
     }
 
+    pub fn activate_miniplayer(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.route, Route::Watch(_)) {
+            self.stop_player_if_away();
+            self.route = Route::Feed(NavSection::Home);
+            cx.notify();
+        }
+    }
+
+    pub fn select_audio_track(
+        &mut self,
+        track: &crate::youtube::AudioTrackOption,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_audio_label = track.label.clone();
+        self.show_player_settings = false;
+        self.player_settings_tab = PlayerSettingsTab::Root;
+        self.player.set_audio_url(track.url.clone());
+        cx.notify();
+    }
+
+    pub fn select_caption_track(
+        &mut self,
+        track: Option<&crate::youtube::CaptionTrackOption>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = track else {
+            self.captions_enabled = false;
+            self.selected_caption_lang = None;
+            self.show_player_settings = false;
+            self.player_settings_tab = PlayerSettingsTab::Root;
+            cx.notify();
+            return;
+        };
+
+        self.captions_enabled = true;
+        self.selected_caption_lang = Some(t.name.clone());
+        self.show_player_settings = false;
+        self.player_settings_tab = PlayerSettingsTab::Root;
+        let base_url = t.base_url.clone();
+        let yt = self.yt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_captions_track_blocking(base_url) })
+                .await;
+            this.update(cx, |app, cx| {
+                if let (Ok(cues), Some(watch)) = (res, &mut app.watch_data) {
+                    watch.captions = cues;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn stop_player_if_away(&mut self) {
         if matches!(self.route, Route::Watch(_)) {
             if let Some(watch) = &self.watch_data {
@@ -539,6 +622,7 @@ impl YouTubeApp {
             }
             self.show_quality_menu = false;
             self.show_speed_menu = false;
+            self.show_player_settings = false;
         }
     }
 
@@ -770,6 +854,15 @@ impl YouTubeApp {
                             app.selected_quality = label;
                             app.player.load(url.clone(), watch.audio_url.clone(), None);
                         }
+                        app.selected_audio_label = watch
+                            .audio_tracks
+                            .iter()
+                            .find(|a| a.is_default)
+                            .or_else(|| watch.audio_tracks.first())
+                            .map(|a| a.label.clone())
+                            .unwrap_or_else(|| "Original".to_string());
+                        app.selected_caption_lang =
+                            watch.caption_tracks.first().map(|t| t.name.clone());
                         app.watch_data = Some(watch);
                     }
                     Err(e) => {
@@ -903,6 +996,9 @@ impl YouTubeApp {
             "c" => {
                 self.captions_enabled = !self.captions_enabled;
                 cx.notify();
+            }
+            "i" => {
+                self.activate_miniplayer(cx);
             }
             "escape" if window.is_fullscreen() => {
                 window.toggle_fullscreen();
