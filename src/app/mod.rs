@@ -558,7 +558,7 @@ impl YouTubeApp {
             yt,
             player,
             sidebar_collapsed: load_saved_sidebar_collapsed(),
-            collapsed_sidebar_style: load_saved_string("collapsed_sidebar_style", "detached"),
+            collapsed_sidebar_style: load_saved_string("collapsed_sidebar_style", "attached"),
             route: Route::Feed(NavSection::Home),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -5979,8 +5979,8 @@ impl YouTubeApp {
                                     "Collapsed Sidebar Style",
                                     SettingField::dropdown(
                                         vec![
-                                            ("detached".into(), "Detached (centered)".into()),
                                             ("attached".into(), "Attached (left edge)".into()),
+                                            ("detached".into(), "Detached (centered)".into()),
                                         ],
                                         {
                                             let r = app_entity.clone();
@@ -5997,7 +5997,7 @@ impl YouTubeApp {
                                             }
                                         },
                                     )
-                                    .default_value("detached"),
+                                    .default_value("attached"),
                                 )
                                 .description("Choose whether the collapsed sidebar active pill is centered or attached to the left edge."),
                             )

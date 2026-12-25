@@ -6,13 +6,13 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, canvas, div, img, prelude::FluentBuilder as _, px, rgb,
+    Animation, AnimationExt as _, AnyElement, Bounds, Context, Corners, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, PathBuilder,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    canvas, div, ease_in_out, img, PaintQuad, point, prelude::FluentBuilder as _, px, rgb, size,
 };
 
 impl YouTubeApp {
@@ -82,12 +82,7 @@ impl YouTubeApp {
                             .gap_2()
                             .bg(rgb(0x000000).opacity(0.45))
                             .text_color(rgb(0xffffff))
-                            .child(
-                                ProgressCircle::new("yt-watch-skeleton-loader")
-                                    .loading(true)
-                                    .with_size(px(46.))
-                                    .color(Hsla::from(rgb(0xffffff))),
-                            ),
+                            .child(youtube_loading_ring("yt-watch-skeleton-loader", 46.0)),
                     )
                 });
 
@@ -543,12 +538,7 @@ impl YouTubeApp {
                                 .gap_2()
                                 .bg(rgb(0x000000).opacity(0.28))
                                 .text_color(rgb(0xffffff))
-                                .child(
-                                    ProgressCircle::new("yt-watch-frame-loader")
-                                        .loading(true)
-                                        .with_size(px(46.))
-                                        .color(Hsla::from(rgb(0xffffff))),
-                                )
+                                .child(youtube_loading_ring("yt-watch-frame-loader", 46.0))
                                 .when_some(snapshot.error.clone(), |d, err| {
                                     d.child(div().text_xs().child(err))
                                 }),
@@ -566,12 +556,7 @@ impl YouTubeApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                ProgressCircle::new("yt-watch-buffer-loader")
-                                    .loading(true)
-                                    .with_size(px(46.))
-                                    .color(Hsla::from(rgb(0xffffff))),
-                            ),
+                            .child(youtube_loading_ring("yt-watch-buffer-loader", 46.0)),
                     )
                 },
             )
@@ -2019,6 +2004,112 @@ impl YouTubeApp {
             })
             .into_any_element()
     }
+}
+
+fn youtube_loading_ring(id: &'static str, ring_size: f32) -> AnyElement {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    use std::time::Duration;
+
+    div()
+        .id(id)
+        .w(px(ring_size))
+        .h(px(ring_size))
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1100)).repeat(),
+            move |el, delta| {
+                let sweep_start = ease_in_out(((delta - 0.45) / 0.55).clamp(0.0, 1.0));
+                let sweep_end = ease_in_out((delta / 0.75).clamp(0.0, 1.0));
+                let base_rot = delta * TAU;
+                let start_angle = base_rot + sweep_start * TAU - FRAC_PI_2;
+                let span = ((sweep_end - sweep_start).max(0.18)) * TAU * 0.78;
+                let end_angle = start_angle + span;
+
+                el.child(
+                    canvas(
+                        move |bounds: Bounds<Pixels>, _, _| bounds,
+                        move |_, bounds, window, _| {
+                            let w: f32 = bounds.size.width.into();
+                            let h: f32 = bounds.size.height.into();
+                            let cx_pt: f32 = bounds.origin.x.into();
+                            let cy_pt: f32 = bounds.origin.y.into();
+                            let center_x = cx_pt + w * 0.5;
+                            let center_y = cy_pt + h * 0.5;
+                            let stroke_w = (w.min(h) * 0.11).clamp(3.0, 5.0);
+                            let radius = (w.min(h) - stroke_w) * 0.5;
+                            if radius <= 1.0 {
+                                return;
+                            }
+
+                            let track_color: Hsla = rgb(0xffffff).opacity(0.18).into();
+                            let mut track = PathBuilder::stroke(px(stroke_w));
+                            let track_steps = 64;
+                            for i in 0..=track_steps {
+                                let a = (i as f32 / track_steps as f32) * TAU;
+                                let p = point(
+                                    px(center_x + radius * a.cos()),
+                                    px(center_y + radius * a.sin()),
+                                );
+                                if i == 0 {
+                                    track.move_to(p);
+                                } else {
+                                    track.line_to(p);
+                                }
+                            }
+                            if let Ok(path) = track.build() {
+                                window.paint_path(path, track_color);
+                            }
+
+                            let arc_color: Hsla = rgb(0xffffff).opacity(0.95).into();
+                            let mut arc = PathBuilder::stroke(px(stroke_w));
+                            let arc_steps = 48;
+                            let mut start_pt = point(px(center_x), px(center_y));
+                            let mut end_pt = start_pt;
+                            for i in 0..=arc_steps {
+                                let t = i as f32 / arc_steps as f32;
+                                let a = start_angle + t * (end_angle - start_angle);
+                                let p = point(
+                                    px(center_x + radius * a.cos()),
+                                    px(center_y + radius * a.sin()),
+                                );
+                                if i == 0 {
+                                    start_pt = p;
+                                    arc.move_to(p);
+                                } else {
+                                    arc.line_to(p);
+                                }
+                                if i == arc_steps {
+                                    end_pt = p;
+                                }
+                            }
+                            if let Ok(path) = arc.build() {
+                                window.paint_path(path, arc_color);
+                            }
+
+                            let cap_r = stroke_w * 0.5;
+                            let cap_size = size(px(stroke_w), px(stroke_w));
+                            let cap_radii = Corners::all(px(cap_r));
+                            for pt in [start_pt, end_pt] {
+                                let cap_bounds = Bounds {
+                                    origin: point(pt.x - px(cap_r), pt.y - px(cap_r)),
+                                    size: cap_size,
+                                };
+                                window.paint_quad(PaintQuad {
+                                    bounds: cap_bounds,
+                                    corner_radii: cap_radii,
+                                    background: arc_color.into(),
+                                    border_widths: gpui_kit::Edges::default(),
+                                    border_color: gpui_kit::transparent_black(),
+                                    border_style: gpui_kit::BorderStyle::default(),
+                                });
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        )
+        .into_any_element()
 }
 
 fn settings_row<F>(
