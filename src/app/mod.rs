@@ -216,6 +216,12 @@ pub struct YouTubeApp {
     pub dynamic_hover_color: bool,
     pub animated_icons: bool,
     pub menu_glass_effect: bool,
+    pub zen_mode_enabled: bool,
+    pub zen_hide_home_feed: bool,
+    pub zen_hide_comments: bool,
+    pub zen_hide_up_next: bool,
+    pub zen_hide_description: bool,
+    pub zen_hide_view_counts: bool,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
     pub logo_refresh_trigger: LogoRefreshTrigger,
@@ -240,6 +246,14 @@ pub struct YouTubeApp {
     pub playlists_scroll_handle: ScrollHandle,
     pub saving_playlist: bool,
     pub new_playlist_input: Entity<InputState>,
+    pub comment_input: Entity<InputState>,
+    pub reply_input: Entity<InputState>,
+    pub replying_to_comment_id: Option<String>,
+    pub posting_comment: bool,
+    pub posting_reply: bool,
+    pub liked_comments: HashSet<String>,
+    pub expanded_comment_replies: HashSet<String>,
+    pub loading_comment_replies: HashSet<String>,
     pub download_dir: String,
     pub downloads: Vec<DownloadItem>,
     pub download_controls: HashMap<String, DownloadControl>,
@@ -337,6 +351,10 @@ impl YouTubeApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search videos… (Enter to search, Esc to close)"));
         let new_playlist_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New playlist title…"));
+        let comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment…"));
+        let reply_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Add a reply…"));
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.5));
         let volume_slider = cx.new(|_| {
             SliderState::new()
@@ -661,6 +679,12 @@ impl YouTubeApp {
             dynamic_hover_color: load_saved_bool("dynamic_hover_color", true),
             animated_icons: saved_animated_icons,
             menu_glass_effect: load_saved_bool("menu_glass_effect", true),
+            zen_mode_enabled: load_saved_bool("zen_mode_enabled", false),
+            zen_hide_home_feed: load_saved_bool("zen_hide_home_feed", true),
+            zen_hide_comments: load_saved_bool("zen_hide_comments", true),
+            zen_hide_up_next: load_saved_bool("zen_hide_up_next", true),
+            zen_hide_description: load_saved_bool("zen_hide_description", true),
+            zen_hide_view_counts: load_saved_bool("zen_hide_view_counts", false),
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
                 "glass" => PlayerUiBg::Glass,
                 "none" => PlayerUiBg::None,
@@ -702,6 +726,14 @@ impl YouTubeApp {
             playlists_scroll_handle: ScrollHandle::new(),
             saving_playlist: false,
             new_playlist_input,
+            comment_input,
+            reply_input,
+            replying_to_comment_id: None,
+            posting_comment: false,
+            posting_reply: false,
+            liked_comments: HashSet::new(),
+            expanded_comment_replies: HashSet::new(),
+            loading_comment_replies: HashSet::new(),
             download_dir: load_saved_download_dir(),
             downloads: load_saved_downloads(),
             download_controls: HashMap::new(),
@@ -1018,6 +1050,7 @@ impl YouTubeApp {
         self.saved_video_playlists.clear();
         self.subscribed_channels.clear();
         self.liked_videos.clear();
+        self.liked_comments.clear();
         self.login_error = None;
         cx.notify();
 
@@ -1181,6 +1214,7 @@ impl YouTubeApp {
         self.saved_video_playlists.clear();
         self.subscribed_channels.clear();
         self.liked_videos.clear();
+        self.liked_comments.clear();
         self.login_error = None;
         cx.notify();
 
@@ -2086,6 +2120,9 @@ impl YouTubeApp {
         self.watch_loading = true;
         self.watch_error = None;
         self.watch_data = None;
+        self.replying_to_comment_id = None;
+        self.expanded_comment_replies.clear();
+        self.loading_comment_replies.clear();
         self.up_next_continuation = None;
         self.up_next_loading_more = false;
         self.description_expanded = false;
@@ -2328,6 +2365,259 @@ impl YouTubeApp {
             }
         })
         .detach();
+    }
+
+    pub fn submit_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.posting_comment {
+            return;
+        }
+        if self.account.is_none() {
+            self.show_toast("Sign in to comment on videos", cx);
+            return;
+        }
+        let Some(video_id) = self.watch_data.as_ref().map(|w| w.detail.video_id.clone()) else {
+            return;
+        };
+        let text = self.comment_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.posting_comment = true;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let author = self
+            .account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "You".to_string());
+        let avatar_url = self.account.as_ref().and_then(|a| a.avatar_url.clone());
+        let expected_vid = video_id.clone();
+        let text_clone = text.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.create_comment_blocking(video_id, text_clone) })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                app.posting_comment = false;
+                match res {
+                    Ok(cid) => {
+                        app.comment_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        if let Some(watch) = &mut app.watch_data {
+                            if watch.detail.video_id == expected_vid {
+                                watch.comments.insert(
+                                    0,
+                                    crate::youtube::CommentItem {
+                                        id: cid,
+                                        author,
+                                        avatar_url,
+                                        text,
+                                        published_time: Some("Just now".to_string()),
+                                        like_count: None,
+                                        is_pinned: false,
+                                        reply_count: 0,
+                                        reply_continuation_token: None,
+                                        replies: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                        app.show_toast("Comment posted", cx);
+                    }
+                    Err(e) => {
+                        app.show_toast(format!("Failed to post comment: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_comment_like(
+        &mut self,
+        video_id: String,
+        comment_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.account.is_none() {
+            self.show_toast("Sign in to like comments", cx);
+            return;
+        }
+        let was_liked = self.liked_comments.contains(&comment_id);
+        let next = !was_liked;
+        if next {
+            self.liked_comments.insert(comment_id.clone());
+        } else {
+            self.liked_comments.remove(&comment_id);
+        }
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let cid_err = comment_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.like_comment_blocking(video_id, comment_id, next) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |app, cx| {
+                    if next {
+                        app.liked_comments.remove(&cid_err);
+                    } else {
+                        app.liked_comments.insert(cid_err);
+                    }
+                    app.show_toast(format!("Comment like failed: {e}"), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn submit_comment_reply(
+        &mut self,
+        video_id: String,
+        comment_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.posting_reply {
+            return;
+        }
+        if self.account.is_none() {
+            self.show_toast("Sign in to reply to comments", cx);
+            return;
+        }
+        let text = self.reply_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.posting_reply = true;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let author = self
+            .account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "You".to_string());
+        let avatar_url = self.account.as_ref().and_then(|a| a.avatar_url.clone());
+        let expected_vid = video_id.clone();
+        let parent_cid = comment_id.clone();
+        let text_clone = text.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    yt.reply_to_comment_blocking(video_id, comment_id, text_clone)
+                })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                app.posting_reply = false;
+                match res {
+                    Ok(reply_id) => {
+                        app.reply_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        app.replying_to_comment_id = None;
+                        app.expanded_comment_replies.insert(parent_cid.clone());
+                        if let Some(watch) = &mut app.watch_data {
+                            if watch.detail.video_id == expected_vid {
+                                if let Some(parent) =
+                                    watch.comments.iter_mut().find(|c| c.id == parent_cid)
+                                {
+                                    parent.reply_count = parent.reply_count.saturating_add(1);
+                                    parent.replies.push(crate::youtube::CommentItem {
+                                        id: reply_id,
+                                        author,
+                                        avatar_url,
+                                        text,
+                                        published_time: Some("Just now".to_string()),
+                                        like_count: None,
+                                        is_pinned: false,
+                                        reply_count: 0,
+                                        reply_continuation_token: None,
+                                        replies: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                        app.show_toast("Reply posted", cx);
+                    }
+                    Err(e) => {
+                        app.show_toast(format!("Failed to post reply: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_comment_replies(
+        &mut self,
+        comment_id: String,
+        token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.expanded_comment_replies.contains(&comment_id) {
+            self.expanded_comment_replies.remove(&comment_id);
+            cx.notify();
+            return;
+        }
+        self.expanded_comment_replies.insert(comment_id.clone());
+        let already_loaded = self
+            .watch_data
+            .as_ref()
+            .and_then(|w| w.comments.iter().find(|c| c.id == comment_id))
+            .is_some_and(|c| !c.replies.is_empty());
+        if already_loaded || self.loading_comment_replies.contains(&comment_id) {
+            cx.notify();
+            return;
+        }
+        let Some(tok) = token else {
+            cx.notify();
+            return;
+        };
+        self.loading_comment_replies.insert(comment_id.clone());
+        cx.notify();
+
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_comment_replies_blocking(tok) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.loading_comment_replies.remove(&comment_id);
+                if let Ok(replies) = res {
+                    app.enqueue_comment_avatars(&replies, cx);
+                    if let Some(watch) = &mut app.watch_data {
+                        if let Some(parent) =
+                            watch.comments.iter_mut().find(|c| c.id == comment_id)
+                        {
+                            parent.replies = replies;
+                            parent.reply_continuation_token = None;
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn enqueue_comment_avatars(
+        &mut self,
+        comments: &[crate::youtube::CommentItem],
+        cx: &mut Context<Self>,
+    ) {
+        for c in comments {
+            if let Some(av) = &c.avatar_url {
+                self.enqueue_image(av.clone(), cx);
+            }
+        }
     }
 
     pub fn toggle_watch_like(&mut self, video_id: String, cx: &mut Context<Self>) {
@@ -2600,6 +2890,8 @@ impl YouTubeApp {
 
         if self.search_input.read(cx).focus_handle(cx).is_focused(window)
             || self.new_playlist_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.comment_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.reply_input.read(cx).focus_handle(cx).is_focused(window)
         {
             return;
         }
@@ -3518,6 +3810,76 @@ impl YouTubeApp {
         }
         if section == NavSection::Downloads {
             return self.render_downloads_page(window, cx);
+        }
+        if section == NavSection::Home && self.is_zen_home_hidden() {
+            return div()
+                .id("zen-home-placeholder")
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .p_8()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(56.))
+                        .h(px(56.))
+                        .rounded_full()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            Icon::new(LucideIcon::EyeOff)
+                                .size(px(26.))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .text_color(cx.theme().foreground)
+                        .child("Zen Mode Active"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Home feed is hidden to block distractions. Use search above or visit your Playlists, Downloads, or History."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            Button::new("zen-open-settings-btn")
+                                .outline()
+                                .small()
+                                .icon(LucideIcon::Settings)
+                                .label("Zen Mode Settings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_route(Route::Settings);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("zen-disable-btn")
+                                .ghost()
+                                .small()
+                                .label("Turn Off Zen Mode")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.zen_mode_enabled = false;
+                                    save_bool_setting("zen_mode_enabled", false);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element();
         }
         let (cols, card_w) = self.grid_layout(window);
         let skeleton_count = cols * 4;
@@ -6748,6 +7110,155 @@ impl YouTubeApp {
                                     .default_value("both"),
                                 )
                                 .description("Choose how clicking the RustyTube header logo refreshes the homepage."),
+                            ),
+                    ),
+                SettingPage::new("Zen Mode")
+                    .icon(LucideIcon::EyeOff)
+                    .description("Block distracting recommendations, feeds, comments, and metadata.")
+                    .group(
+                        SettingGroup::new()
+                            .title("Zen Mode")
+                            .item(
+                                SettingItem::new(
+                                    "Enable Zen Mode",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_mode_enabled
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_mode_enabled", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_mode_enabled = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Activate Zen Mode to apply the distraction-blocking toggles below."),
+                            ),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Distraction Blockers")
+                            .item(
+                                SettingItem::new(
+                                    "Hide Home Feed",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_home_feed
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_home_feed", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_home_feed = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Replace the homepage feed and category chips with a calm Zen screen."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Comments",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_comments
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_comments", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_comments = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Hide the comments section on the video player screen."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Up Next",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_up_next
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_up_next", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_up_next = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Hide the Up Next recommendations sidebar and expand the player."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Descriptions",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_description
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_description", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_description = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Hide the video description card below the player."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide View Counts",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_view_counts
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_view_counts", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_view_counts = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide view counts on the video player screen."),
                             )
                             .item(
                                 SettingItem::new(
@@ -7173,6 +7684,26 @@ impl YouTubeApp {
                     ),
             ])
             .into_any_element()
+    }
+
+    pub(crate) fn is_zen_home_hidden(&self) -> bool {
+        self.zen_mode_enabled && self.zen_hide_home_feed
+    }
+
+    pub(crate) fn is_zen_comments_hidden(&self) -> bool {
+        self.zen_mode_enabled && self.zen_hide_comments
+    }
+
+    pub(crate) fn is_zen_up_next_hidden(&self) -> bool {
+        self.zen_mode_enabled && self.zen_hide_up_next
+    }
+
+    pub(crate) fn is_zen_description_hidden(&self) -> bool {
+        self.zen_mode_enabled && self.zen_hide_description
+    }
+
+    pub(crate) fn is_zen_views_hidden(&self) -> bool {
+        self.zen_mode_enabled && self.zen_hide_view_counts
     }
 }
 

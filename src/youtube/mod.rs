@@ -61,6 +61,9 @@ pub struct CommentItem {
     pub published_time: Option<String>,
     pub like_count: Option<String>,
     pub is_pinned: bool,
+    pub reply_count: u64,
+    pub reply_continuation_token: Option<String>,
+    pub replies: Vec<CommentItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -1441,17 +1444,42 @@ impl YouTubeService {
                         .comments
                         .into_iter()
                         .take(30)
-                        .map(|thread| CommentItem {
-                            id: thread.comment.comment_id,
-                            author: thread.comment.author_name,
-                            avatar_url: thread
+                        .map(|thread| {
+                            let reply_cont = thread
                                 .comment
-                                .author_thumbnail
-                                .map(|u| normalize_url(&u)),
-                            text: thread.comment.text,
-                            published_time: thread.comment.published_time,
-                            like_count: thread.comment.like_count_text,
-                            is_pinned: thread.comment.is_pinned,
+                                .reply_continuation_token
+                                .or(thread.replies_continuation_token);
+                            let replies = thread
+                                .replies
+                                .into_iter()
+                                .map(|r| CommentItem {
+                                    id: r.comment_id,
+                                    author: r.author_name,
+                                    avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
+                                    text: r.text,
+                                    published_time: r.published_time,
+                                    like_count: r.like_count_text,
+                                    is_pinned: r.is_pinned,
+                                    reply_count: 0,
+                                    reply_continuation_token: None,
+                                    replies: Vec::new(),
+                                })
+                                .collect();
+                            CommentItem {
+                                id: thread.comment.comment_id,
+                                author: thread.comment.author_name,
+                                avatar_url: thread
+                                    .comment
+                                    .author_thumbnail
+                                    .map(|u| normalize_url(&u)),
+                                text: thread.comment.text,
+                                published_time: thread.comment.published_time,
+                                like_count: thread.comment.like_count_text,
+                                is_pinned: thread.comment.is_pinned,
+                                reply_count: thread.comment.reply_count.unwrap_or(0),
+                                reply_continuation_token: reply_cont,
+                                replies,
+                            }
                         })
                         .collect();
                     (items, c.total_comments_text)
@@ -1560,6 +1588,177 @@ impl YouTubeService {
                 caption_tracks,
                 captions,
             })
+        })
+    }
+
+    pub fn create_comment_blocking(&self, video_id: String, text: String) -> Result<String> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            if cookie_lock.read().await.is_none() {
+                return Err(anyhow::anyhow!("Sign in required to comment"));
+            }
+            let client = Self::innertube(&client_lock, &cookie_lock).await?;
+            let res = client.create_comment(&video_id, &text).await?;
+            if !res.success {
+                return Err(anyhow::anyhow!("Failed to post comment"));
+            }
+            Ok(res.comment_id.unwrap_or_else(|| {
+                format!(
+                    "local-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                )
+            }))
+        })
+    }
+
+    pub fn like_comment_blocking(
+        &self,
+        video_id: String,
+        comment_id: String,
+        like: bool,
+    ) -> Result<()> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            if cookie_lock.read().await.is_none() {
+                return Err(anyhow::anyhow!("Sign in required to like comments"));
+            }
+            let client = Self::innertube(&client_lock, &cookie_lock).await?;
+            let action_type = if like { 4 } else { 5 };
+            let encoded = innertube_rs::utils::proto::encode_comment_action_params(
+                action_type,
+                &innertube_rs::utils::proto::CommentActionParamsArgs {
+                    comment_id: Some(comment_id),
+                    video_id: Some(video_id),
+                    ..Default::default()
+                },
+            )?;
+            let payload = serde_json::json!({
+                "actions": [encoded],
+            });
+            let resp = client
+                .session
+                .post_innertube("/comment/perform_comment_action", payload)
+                .await?;
+            if !resp.status().is_success() {
+                return Err(anyhow::anyhow!(
+                    "Comment like failed (HTTP {})",
+                    resp.status()
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn reply_to_comment_blocking(
+        &self,
+        video_id: String,
+        comment_id: String,
+        text: String,
+    ) -> Result<String> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            if cookie_lock.read().await.is_none() {
+                return Err(anyhow::anyhow!("Sign in required to reply"));
+            }
+            let client = Self::innertube(&client_lock, &cookie_lock).await?;
+            let cont = innertube_rs::utils::proto::encode_comments_section_params(
+                &video_id,
+                innertube_rs::models::comments::PostCommentSort::TopComments,
+                Some(&comment_id),
+            )?;
+            let next_resp = client
+                .session
+                .post_innertube(
+                    "/next",
+                    serde_json::json!({
+                        "continuation": cont,
+                        "contentCheckOk": true,
+                        "racyCheckOk": true,
+                    }),
+                )
+                .await?;
+            let next_val: serde_json::Value = next_resp.json().await?;
+            let create_reply_params = find_json_string_field(&next_val, "createReplyParams")
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Could not resolve reply parameters for this comment")
+                })?;
+
+            let resp = client
+                .session
+                .post_innertube(
+                    "/comment/create_comment_reply",
+                    serde_json::json!({
+                        "commentText": text,
+                        "createReplyParams": create_reply_params,
+                    }),
+                )
+                .await?;
+            if !resp.status().is_success() {
+                return Err(anyhow::anyhow!(
+                    "Comment reply failed (HTTP {})",
+                    resp.status()
+                ));
+            }
+            let val: serde_json::Value = resp.json().await.unwrap_or_default();
+            let reply_id = find_json_string_field(&val, "commentId").unwrap_or_else(|| {
+                format!(
+                    "reply-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                )
+            });
+            Ok(reply_id)
+        })
+    }
+
+    pub fn fetch_comment_replies_blocking(
+        &self,
+        continuation_token: String,
+    ) -> Result<Vec<CommentItem>> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let replies = match innertube_rs::endpoints::comments::get_comment_replies(
+                &yt.session,
+                &continuation_token,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    innertube_rs::endpoints::comments::get_comment_replies(
+                        &anon.session,
+                        &continuation_token,
+                    )
+                    .await?
+                }
+            };
+            Ok(replies
+                .into_iter()
+                .map(|r| CommentItem {
+                    id: r.comment_id,
+                    author: r.author_name,
+                    avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
+                    text: r.text,
+                    published_time: r.published_time,
+                    like_count: r.like_count_text,
+                    is_pinned: r.is_pinned,
+                    reply_count: 0,
+                    reply_continuation_token: None,
+                    replies: Vec::new(),
+                })
+                .collect())
         })
     }
 
@@ -2418,6 +2617,33 @@ pub fn pick_preferred_audio_track<'a>(
             l.contains(lang_keyword) || l.starts_with(app_lang)
         })
         .or_else(|| tracks.first())
+}
+
+fn find_json_string_field(v: &serde_json::Value, key: &str) -> Option<String> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(s) = map.get(key).and_then(|x| x.as_str()) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_json_string_field(child, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_json_string_field(item, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn extract_hover_color(rgba: &image::RgbaImage) -> Option<gpui_kit::Hsla> {

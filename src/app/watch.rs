@@ -4,7 +4,9 @@ use crate::app::swipe_cue::{hover_bar_height, pop_icon_scale};
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
@@ -21,13 +23,18 @@ impl YouTubeApp {
         let viewport_w: f32 = window.viewport_size().width.into();
         let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
         let stacked = theater || viewport_w < 1020.0;
-        let up_next_col_w: f32 = if stacked {
+        let hide_up_next = self.is_zen_up_next_hidden();
+        let up_next_col_w: f32 = if stacked || hide_up_next {
             0.0
         } else {
             let max_w = (viewport_w * 0.48).clamp(320.0, 560.0);
             self.up_next_width.clamp(260.0, max_w)
         };
-        let up_next_total_w: f32 = if stacked { 0.0 } else { up_next_col_w + 24.0 };
+        let up_next_total_w: f32 = if stacked || hide_up_next {
+            0.0
+        } else {
+            up_next_col_w + 24.0
+        };
         let padding_w: f32 = 40.0;
         let player_w = (viewport_w - sidebar_w - up_next_total_w - padding_w).max(280.0);
         let player_height = px((player_w * (9.0 / 16.0)).clamp(200.0, 760.0));
@@ -136,14 +143,16 @@ impl YouTubeApp {
                     .p_5()
                     .gap_6()
                     .child(left_col)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .gap_2()
-                            .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
-                    )
+                    .when(!self.is_zen_up_next_hidden(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap_2()
+                                .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
+                        )
+                    })
                     .into_any_element();
             }
 
@@ -155,16 +164,17 @@ impl YouTubeApp {
                 .p_5()
                 .gap_3()
                 .child(left_col)
-                .child(div().w(px(8.)).flex_shrink_0())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w(px(up_next_col_w))
-                        .flex_shrink_0()
-                        .gap_2()
-                        .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
-                )
+                .when(!self.is_zen_up_next_hidden(), |d| {
+                    d.child(div().w(px(8.)).flex_shrink_0()).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(up_next_col_w))
+                            .flex_shrink_0()
+                            .gap_2()
+                            .children((0..6).map(|i| render_compact_skeleton_row(i, false, cx))),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -225,7 +235,7 @@ impl YouTubeApp {
 
         let (stacked, up_next_col_w, player_w, player_height) = self.watch_layout_metrics(window);
 
-        if !self.watch_loading && !self.up_next_loading_more {
+        if !self.watch_loading && !self.up_next_loading_more && !self.is_zen_up_next_hidden() {
             let handle = if stacked {
                 &self.watch_left_scroll_handle
             } else {
@@ -241,7 +251,8 @@ impl YouTubeApp {
         let player_viewport =
             self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);
         let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
-        let related_column = self.render_up_next(&watch, cx);
+        let hide_up_next = self.is_zen_up_next_hidden();
+        let related_column = (!hide_up_next).then(|| self.render_up_next(&watch, cx));
 
         if stacked {
             let watch_inner = div()
@@ -264,7 +275,7 @@ impl YouTubeApp {
                                 .child(player_viewport)
                                 .child(metadata_and_comments),
                         )
-                        .child(div().w_full().child(related_column)),
+                        .when_some(related_column, |d, col| d.child(div().w_full().child(col))),
                 );
 
             return div()
@@ -307,54 +318,56 @@ impl YouTubeApp {
                         d.child(Scrollbar::vertical(&self.watch_left_scroll_handle))
                     }),
             )
-            .child(
-                div()
-                    .id("watch-split-resizer")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(8.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_col_resize()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.resizing_up_next = true;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(if self.resizing_up_next { 2. } else { 1. }))
-                            .h_full()
-                            .rounded_full()
-                            .bg(if self.resizing_up_next {
-                                cx.theme().muted_foreground.opacity(0.55)
-                            } else {
-                                cx.theme().border.opacity(0.45)
+            .when_some(related_column, |d, col| {
+                d.child(
+                    div()
+                        .id("watch-split-resizer")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(8.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.resizing_up_next = true;
+                                cx.stop_propagation();
+                                cx.notify();
                             }),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .w(px(up_next_col_w))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(
-                        div()
-                            .id("watch-right-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.watch_right_scroll_handle)
-                            .child(related_column),
-                    )
-                    .when(self.show_scrollbars, |d| {
-                        d.child(Scrollbar::vertical(&self.watch_right_scroll_handle))
-                    }),
-            )
+                        )
+                        .child(
+                            div()
+                                .w(px(if self.resizing_up_next { 2. } else { 1. }))
+                                .h_full()
+                                .rounded_full()
+                                .bg(if self.resizing_up_next {
+                                    cx.theme().muted_foreground.opacity(0.55)
+                                } else {
+                                    cx.theme().border.opacity(0.45)
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(up_next_col_w))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(
+                            div()
+                                .id("watch-right-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.watch_right_scroll_handle)
+                                .child(col),
+                        )
+                        .when(self.show_scrollbars, |d| {
+                            d.child(Scrollbar::vertical(&self.watch_right_scroll_handle))
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1540,13 +1553,16 @@ impl YouTubeApp {
                                                     .text_color(cx.theme().foreground)
                                                     .child(detail.author.clone()),
                                             )
-                                            .when_some(detail.view_count.clone(), |this, views| {
-                                                this.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(format!("{views} views")),
-                                                )
+                                            .when(!self.is_zen_views_hidden(), |this| {
+                                                this.when_some(detail.view_count.clone(), |this, views| {
+                                                    let formatted = format_compact_views(&views);
+                                                    this.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(format!("{formatted} views")),
+                                                    )
+                                                })
                                             }),
                                     )
                             })
@@ -1610,9 +1626,12 @@ impl YouTubeApp {
                                             .text_color(cx.theme().foreground)
                                             .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_watch_like(video_id.clone(), cx);
-                                    }))
+                                    .on_click({
+                                        let vid = video_id.clone();
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_watch_like(vid.clone(), cx);
+                                        })
+                                    })
                                     .child({
                                         let like_pop = pop_icon_scale("watch-like-pop", is_liked, window, cx);
                                         Icon::new(LucideIcon::ThumbsUp)
@@ -1742,92 +1761,98 @@ impl YouTubeApp {
                     ),
             )
             // Collapsible description card (collapsed by default)
-            .child(
-                div()
-                    .id("description-card")
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(12.))
-                    .bg(cx.theme().secondary.opacity(0.55))
-                    .when(!self.description_expanded, |this| {
-                        this.cursor_pointer()
-                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.description_expanded = true;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .when_some(detail.view_count.clone(), |s, views| {
-                                                s.child(
+            .when(!self.is_zen_description_hidden(), |outer| {
+                outer.child(
+                    div()
+                        .id("description-card")
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(12.))
+                        .bg(cx.theme().secondary.opacity(0.55))
+                        .when(!self.description_expanded, |this| {
+                            this.cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.description_expanded = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(!self.is_zen_views_hidden(), |s| {
+                                                    s.when_some(detail.view_count.clone(), |s, views| {
+                                                        let formatted = format_compact_views(&views);
+                                                        s.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child(format!("{formatted} views")),
+                                                        )
+                                                    })
+                                                })
+                                                .child(
                                                     div()
                                                         .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(format!("{views} views")),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child("Description"),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child("Show more")
-                                            .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
-                                    ),
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Description"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child("Show more")
+                                                .child(Icon::new(LucideIcon::ChevronDown).size(px(14.))),
+                                        ),
+                                )
+                        })
+                        .when(self.description_expanded, |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child(if detail.description.is_empty() {
+                                        "No description available.".to_string()
+                                    } else {
+                                        detail.description.clone()
+                                    }),
                             )
-                    })
-                    .when(self.description_expanded, |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().foreground)
-                                .child(if detail.description.is_empty() {
-                                    "No description available.".to_string()
-                                } else {
-                                    detail.description.clone()
-                                }),
-                        )
-                        .child(
-                            div().flex().justify_start().child(
-                                Button::new("toggle-description")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(LucideIcon::ChevronUp)
-                                    .label("Show less")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.description_expanded = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
-                    }),
-            )
+                            .child(
+                                div().flex().justify_start().child(
+                                    Button::new("toggle-description")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(LucideIcon::ChevronUp)
+                                        .label("Show less")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.description_expanded = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            })
             // Comments section (collapsible on smaller viewports just like description)
-            .child({
+            .when(!self.is_zen_comments_hidden(), |outer| {
+                outer.child({
                 let is_small_view = f32::from(window.viewport_size().width) < 1020.0;
                 let comments_title = watch
                     .total_comments_text
@@ -1940,6 +1965,54 @@ impl YouTubeApp {
                                     )
                                 }),
                         )
+                        .when(self.account.is_some(), |col| {
+                            let acc_avatar = self
+                                .account
+                                .as_ref()
+                                .and_then(|a| a.avatar_url.as_ref())
+                                .and_then(|u| self.thumbnails.get(u));
+                            let acc_init = self
+                                .account
+                                .as_ref()
+                                .and_then(|a| a.name.chars().next())
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "U".to_string());
+                            let posting = self.posting_comment;
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .pb_2()
+                                    .child(render_avatar(acc_avatar, &acc_init, 32.0, cx))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.comment_input)),
+                                    )
+                                    .child(
+                                        Button::new("post-comment-btn")
+                                            .primary()
+                                            .small()
+                                            .disabled(posting)
+                                            .label(if posting { "Posting…" } else { "Comment" })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_comment(window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(self.account.is_none(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .pb_1()
+                                    .child("Sign in to add comments, like, and reply."),
+                            )
+                        })
                         .children(watch.comments.iter().map(|comment| {
                             let c_avatar = comment
                                 .avatar_url
@@ -1951,6 +2024,35 @@ impl YouTubeApp {
                                 .next()
                                 .map(|c| c.to_uppercase().to_string())
                                 .unwrap_or_else(|| "U".to_string());
+                            let c_id = comment.id.clone();
+                            let c_id_like = c_id.clone();
+                            let c_id_reply = c_id.clone();
+                            let c_id_submit = c_id.clone();
+                            let c_id_replies = c_id.clone();
+                            let vid_like = video_id.clone();
+                            let vid_reply = video_id.clone();
+                            let c_liked = self.liked_comments.contains(&c_id);
+                            let c_like_pop = pop_icon_scale(
+                                SharedString::from(format!("comment-like-pop-{}", c_id)),
+                                c_liked,
+                                window,
+                                cx,
+                            );
+                            let is_replying =
+                                self.replying_to_comment_id.as_deref() == Some(c_id.as_str());
+                            let replies_expanded = self.expanded_comment_replies.contains(&c_id);
+                            let replies_loading = self.loading_comment_replies.contains(&c_id);
+                            let reply_tok = comment.reply_continuation_token.clone();
+                            let has_replies = comment.reply_count > 0
+                                || !comment.replies.is_empty()
+                                || reply_tok.is_some();
+                            let reply_count_label = if comment.reply_count > 0 {
+                                format!("{} replies", comment.reply_count)
+                            } else if !comment.replies.is_empty() {
+                                format!("{} replies", comment.replies.len())
+                            } else {
+                                "Replies".to_string()
+                            };
 
                             div()
                                 .id(SharedString::from(format!("comment-{}", comment.id)))
@@ -1965,7 +2067,7 @@ impl YouTubeApp {
                                         .flex_col()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap_0p5()
+                                        .gap_1()
                                         .child(
                                             div()
                                                 .flex()
@@ -1997,26 +2099,329 @@ impl YouTubeApp {
                                                 .text_color(cx.theme().foreground)
                                                 .child(comment.text.clone()),
                                         )
-                                        .when_some(comment.like_count.clone(), |this, likes| {
-                                            this.child(
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_3()
+                                                .pt_0p5()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "comment-like-{}",
+                                                            c_id
+                                                        )))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .text_color(if c_liked {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        })
+                                                        .hover(|s| {
+                                                            s.bg(cx.theme().secondary.opacity(0.6))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.toggle_comment_like(
+                                                                    vid_like.clone(),
+                                                                    c_id_like.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(LucideIcon::ThumbsUp)
+                                                                .size(px(13.0 * c_like_pop)),
+                                                        )
+                                                        .when_some(
+                                                            comment.like_count.clone(),
+                                                            |d, likes| d.child(likes),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "comment-reply-btn-{}",
+                                                            c_id
+                                                        )))
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .hover(|s| {
+                                                            s.bg(cx.theme().secondary.opacity(0.6))
+                                                                .text_color(cx.theme().foreground)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if this.account.is_none() {
+                                                                    this.show_toast(
+                                                                        "Sign in to reply to comments",
+                                                                        cx,
+                                                                    );
+                                                                    return;
+                                                                }
+                                                                if this
+                                                                    .replying_to_comment_id
+                                                                    .as_deref()
+                                                                    == Some(c_id_reply.as_str())
+                                                                {
+                                                                    this.replying_to_comment_id =
+                                                                        None;
+                                                                } else {
+                                                                    this.replying_to_comment_id =
+                                                                        Some(c_id_reply.clone());
+                                                                    this.reply_input.update(
+                                                                        cx,
+                                                                        |inp, cx| {
+                                                                            inp.set_value(
+                                                                                "",
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                            inp.focus(window, cx);
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Reply"),
+                                                ),
+                                        )
+                                        .when(is_replying, |col| {
+                                            let posting_rep = self.posting_reply;
+                                            col.child(
                                                 div()
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap_1()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
+                                                    .gap_2()
+                                                    .pt_1()
                                                     .child(
-                                                        Icon::new(LucideIcon::ThumbsUp)
-                                                            .size(px(12.)),
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(Input::new(&self.reply_input)),
                                                     )
-                                                    .child(likes),
+                                                    .child(
+                                                        Button::new("cancel-reply-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.replying_to_comment_id =
+                                                                        None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("submit-reply-btn")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .disabled(posting_rep)
+                                                            .label(if posting_rep {
+                                                                "Replying…"
+                                                            } else {
+                                                                "Reply"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.submit_comment_reply(
+                                                                        vid_reply.clone(),
+                                                                        c_id_submit.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
                                             )
+                                        })
+                                        .when(has_replies, |col| {
+                                            col.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "comment-replies-toggle-{}",
+                                                        c_id
+                                                    )))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().primary)
+                                                    .hover(|s| {
+                                                        s.bg(cx.theme().primary.opacity(0.12))
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_comment_replies(
+                                                                c_id_replies.clone(),
+                                                                reply_tok.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(Icon::new(if replies_expanded {
+                                                        LucideIcon::ChevronUp
+                                                    } else {
+                                                        LucideIcon::ChevronDown
+                                                    }).size(px(13.)))
+                                                    .child(if replies_expanded {
+                                                        format!("Hide {reply_count_label}")
+                                                    } else {
+                                                        reply_count_label
+                                                    }),
+                                            )
+                                        })
+                                        .when(replies_expanded, |col| {
+                                            col.when(replies_loading && comment.replies.is_empty(), |c| {
+                                                c.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .pl_4()
+                                                        .child("Loading replies…"),
+                                                )
+                                            })
+                                            .children(comment.replies.iter().map(|rep| {
+                                                let r_avatar = rep
+                                                    .avatar_url
+                                                    .as_ref()
+                                                    .and_then(|u| self.thumbnails.get(u));
+                                                let r_init = rep
+                                                    .author
+                                                    .chars()
+                                                    .next()
+                                                    .map(|c| c.to_uppercase().to_string())
+                                                    .unwrap_or_else(|| "U".to_string());
+                                                let r_id = rep.id.clone();
+                                                let r_id_like = r_id.clone();
+                                                let vid_rep_like = video_id.clone();
+                                                let r_liked = self.liked_comments.contains(&r_id);
+                                                let r_pop = pop_icon_scale(
+                                                    SharedString::from(format!(
+                                                        "reply-like-pop-{}",
+                                                        r_id
+                                                    )),
+                                                    r_liked,
+                                                    window,
+                                                    cx,
+                                                );
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "reply-{}",
+                                                        rep.id
+                                                    )))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap_2p5()
+                                                    .items_start()
+                                                    .pl_4()
+                                                    .pt_1p5()
+                                                    .child(render_avatar(r_avatar, &r_init, 24.0, cx))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_semibold()
+                                                                            .text_color(cx.theme().foreground)
+                                                                            .child(rep.author.clone()),
+                                                                    )
+                                                                    .when_some(
+                                                                        rep.published_time.clone(),
+                                                                        |d, t| {
+                                                                            d.child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(cx.theme().muted_foreground)
+                                                                                    .child(t),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .child(rep.text.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "reply-like-{}",
+                                                                        r_id
+                                                                    )))
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .pt_0p5()
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .text_color(if r_liked {
+                                                                        cx.theme().primary
+                                                                    } else {
+                                                                        cx.theme().muted_foreground
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.toggle_comment_like(
+                                                                                vid_rep_like.clone(),
+                                                                                r_id_like.clone(),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        Icon::new(LucideIcon::ThumbsUp)
+                                                                            .size(px(12.0 * r_pop)),
+                                                                    )
+                                                                    .when_some(
+                                                                        rep.like_count.clone(),
+                                                                        |d, likes| d.child(likes),
+                                                                    ),
+                                                            ),
+                                                    )
+                                            }))
                                         }),
                                 )
                         }))
                         .into_any_element()
                 }
+            })
             })
             .into_any_element()
     }
@@ -2303,4 +2708,58 @@ where
             s.child(div().text_xs().text_color(rgb(0xff0033)).child("●"))
         })
         .into_any_element()
+}
+
+pub(crate) fn format_compact_views(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let num_part = lower
+        .strip_suffix("views")
+        .or_else(|| lower.strip_suffix("view"))
+        .unwrap_or(&lower)
+        .trim()
+        .replace([',', ' '], "");
+
+    let Ok(count) = num_part.parse::<u64>() else {
+        return trimmed.to_string();
+    };
+
+    let format_unit = |val: f64, suffix: &str| -> String {
+        if val >= 10.0 {
+            format!("{}{suffix}", val.round() as u64)
+        } else {
+            let rounded = (val * 10.0).round() / 10.0;
+            if (rounded.fract()).abs() < f64::EPSILON {
+                format!("{}{suffix}", rounded as u64)
+            } else {
+                format!("{rounded:.1}{suffix}")
+            }
+        }
+    };
+
+    if count >= 1_000_000_000 {
+        format_unit(count as f64 / 1_000_000_000.0, "B")
+    } else if count >= 1_000_000 {
+        format_unit(count as f64 / 1_000_000.0, "M")
+    } else if count >= 1_000 {
+        format_unit(count as f64 / 1_000.0, "K")
+    } else {
+        count.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_compact_views;
+
+    #[test]
+    fn formats_compact_view_counts() {
+        assert_eq!(format_compact_views("420"), "420");
+        assert_eq!(format_compact_views("1250"), "1.3K");
+        assert_eq!(format_compact_views("327698"), "328K");
+        assert_eq!(format_compact_views("1,234,567"), "1.2M");
+        assert_eq!(format_compact_views("15400000"), "15M");
+        assert_eq!(format_compact_views("2500000000"), "2.5B");
+        assert_eq!(format_compact_views("1.4M"), "1.4M");
+    }
 }
