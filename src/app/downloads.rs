@@ -143,14 +143,44 @@ pub fn load_saved_downloads() -> Vec<DownloadItem> {
         let Some(obj) = v.as_object() else {
             continue;
         };
+        let status_str = obj
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("completed");
         let file_path = obj
             .get("file_path")
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string();
-        if file_path.is_empty() || !std::path::Path::new(&file_path).exists() {
+        if status_str == "completed"
+            && (file_path.is_empty() || !std::path::Path::new(&file_path).exists())
+        {
             continue;
         }
+        let status = if status_str == "paused" {
+            let progress = obj
+                .get("paused_progress")
+                .and_then(|n| n.as_f64())
+                .unwrap_or(0.0) as f32;
+            let downloaded_bytes = obj
+                .get("paused_downloaded_bytes")
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            let total_bytes = obj.get("paused_total_bytes").and_then(|n| n.as_u64());
+            let stage = obj
+                .get("paused_stage")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Paused")
+                .to_string();
+            DownloadStatus::Paused {
+                progress,
+                downloaded_bytes,
+                total_bytes,
+                stage,
+            }
+        } else {
+            DownloadStatus::Completed
+        };
         let file_size_bytes = std::fs::metadata(&file_path)
             .map(|m| m.len())
             .unwrap_or_else(|_| {
@@ -214,7 +244,7 @@ pub fn load_saved_downloads() -> Vec<DownloadItem> {
                 .map(|s| s.to_string()),
             file_path,
             file_size_bytes,
-            status: DownloadStatus::Completed,
+            status,
         });
     }
     items
@@ -229,10 +259,56 @@ pub fn save_completed_downloads(items: &[DownloadItem]) {
     }
     let arr: Vec<serde_json::Value> = items
         .iter()
-        .filter(|it| matches!(it.status, DownloadStatus::Completed))
+        .filter(|it| {
+            matches!(
+                it.status,
+                DownloadStatus::Completed
+                    | DownloadStatus::Paused { .. }
+                    | DownloadStatus::Downloading { .. }
+            )
+        })
         .map(|it| {
             let mut m = serde_json::Map::new();
             m.insert("id".into(), serde_json::Value::String(it.id.clone()));
+            match &it.status {
+                DownloadStatus::Paused {
+                    progress,
+                    downloaded_bytes,
+                    total_bytes,
+                    stage,
+                }
+                | DownloadStatus::Downloading {
+                    progress,
+                    downloaded_bytes,
+                    total_bytes,
+                    stage,
+                } => {
+                    m.insert("status".into(), serde_json::Value::String("paused".into()));
+                    if let Some(num) = serde_json::Number::from_f64(*progress as f64) {
+                        m.insert("paused_progress".into(), serde_json::Value::Number(num));
+                    }
+                    m.insert(
+                        "paused_downloaded_bytes".into(),
+                        serde_json::Value::Number((*downloaded_bytes).into()),
+                    );
+                    if let Some(tb) = total_bytes {
+                        m.insert(
+                            "paused_total_bytes".into(),
+                            serde_json::Value::Number((*tb).into()),
+                        );
+                    }
+                    m.insert(
+                        "paused_stage".into(),
+                        serde_json::Value::String(stage.clone()),
+                    );
+                }
+                _ => {
+                    m.insert(
+                        "status".into(),
+                        serde_json::Value::String("completed".into()),
+                    );
+                }
+            }
             m.insert(
                 "video_id".into(),
                 serde_json::Value::String(it.video_id.clone()),
@@ -391,8 +467,159 @@ impl YouTubeApp {
                     };
                 }
             }
+            save_completed_downloads(&self.downloads);
             cx.notify();
+            return;
         }
+
+        // Restored paused download from a previous session: re-resolve streams & resume
+        let Some(item) = self.downloads.iter().find(|d| d.id == id).cloned() else {
+            return;
+        };
+        if !matches!(item.status, DownloadStatus::Paused { .. }) {
+            return;
+        }
+        let dl_id = item.id.clone();
+        let control = DownloadControl::default();
+        self.download_controls.insert(dl_id.clone(), control.clone());
+        if let Some(entry) = self.downloads.iter_mut().find(|d| d.id == id) {
+            entry.status = DownloadStatus::Preparing;
+        }
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let vid = item.video_id.clone();
+        let target_quality = item.quality_label.clone();
+        let target_audio = item.audio_label.clone();
+        let dir = std::path::PathBuf::from(&self.download_dir);
+        let safe_title = sanitize_filename(&item.title);
+        let progress = Arc::new(Mutex::new(ProgressSnapshot {
+            stage: "Resuming download...".to_string(),
+            ..Default::default()
+        }));
+        let progress_bg = progress.clone();
+        let control_bg = control.clone();
+
+        std::thread::spawn(move || {
+            let res = yt.load_watch_blocking(vid).map_err(|e| e.to_string()).and_then(|watch| {
+                let stream = watch
+                    .stream_options
+                    .iter()
+                    .find(|s| s.label == target_quality)
+                    .or_else(|| watch.stream_options.first())
+                    .cloned()
+                    .ok_or_else(|| "No video stream found".to_string())?;
+                let audio_url = if stream.is_muxed {
+                    None
+                } else if let Some(lbl) = &target_audio {
+                    watch
+                        .audio_tracks
+                        .iter()
+                        .find(|a| &a.label == lbl)
+                        .map(|a| a.url.clone())
+                        .or(watch.audio_url.clone())
+                } else {
+                    watch.audio_url.clone()
+                };
+                run_download_job(
+                    &yt,
+                    &dir,
+                    &safe_title,
+                    &stream.label,
+                    &stream.url,
+                    audio_url.as_deref(),
+                    None,
+                    &progress_bg,
+                    &control_bg,
+                )
+            });
+            let mut guard = progress_bg.lock().unwrap();
+            match res {
+                Ok((final_path, size)) => {
+                    guard.file_path = Some(final_path);
+                    guard.file_size_bytes = size;
+                    guard.progress = 1.0;
+                    guard.muxing = false;
+                    guard.done = true;
+                }
+                Err(err) => {
+                    guard.error = Some(err);
+                    guard.muxing = false;
+                    guard.done = true;
+                }
+            }
+        });
+
+        let poll_id = dl_id.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+                let snap = {
+                    let g = progress.lock().unwrap();
+                    (
+                        g.progress,
+                        g.downloaded_bytes,
+                        g.total_bytes,
+                        g.stage.clone(),
+                        g.muxing,
+                        g.done,
+                        g.file_path.clone(),
+                        g.file_size_bytes,
+                        g.error.clone(),
+                    )
+                };
+                let finished = this
+                    .update(cx, |app, cx| {
+                        let Some(entry) = app.downloads.iter_mut().find(|d| d.id == poll_id) else {
+                            return true;
+                        };
+                        if snap.5 {
+                            app.download_controls.remove(&poll_id);
+                            if let Some(err) = snap.8.clone() {
+                                entry.status = DownloadStatus::Failed(err.clone());
+                                app.show_toast(format!("Download failed: {err}"), cx);
+                            } else {
+                                if let Some(path) = snap.6.clone() {
+                                    entry.file_path = path;
+                                }
+                                entry.file_size_bytes = snap.7;
+                                entry.status = DownloadStatus::Completed;
+                                let completed_title = entry.title.clone();
+                                save_completed_downloads(&app.downloads);
+                                app.show_toast(format!("Download complete: {completed_title}"), cx);
+                            }
+                            cx.notify();
+                            return true;
+                        }
+                        if snap.4 {
+                            entry.status = DownloadStatus::Muxing;
+                        } else if control.paused.load(Ordering::Relaxed) {
+                            entry.status = DownloadStatus::Paused {
+                                progress: snap.0,
+                                downloaded_bytes: snap.1,
+                                total_bytes: snap.2,
+                                stage: snap.3,
+                            };
+                        } else {
+                            entry.status = DownloadStatus::Downloading {
+                                progress: snap.0,
+                                downloaded_bytes: snap.1,
+                                total_bytes: snap.2,
+                                stage: snap.3,
+                            };
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn open_download_modal(&mut self, mut summary: VideoSummary, cx: &mut Context<Self>) {

@@ -4267,16 +4267,27 @@ impl YouTubeApp {
             .inset_0()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.video_context_menu = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, window, cx| {
                     this.video_context_menu = None;
                     this.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 this.video_context_menu = None;
                 this.focus_handle.focus(window, cx);
+                cx.stop_propagation();
                 cx.notify();
             }))
             .child(
