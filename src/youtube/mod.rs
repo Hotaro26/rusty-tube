@@ -797,29 +797,37 @@ impl YouTubeService {
             let player =
                 player_res.map_err(|e| anyhow::anyhow!("Failed to load fast video info: {e}"))?;
 
-            let is_live = player
-                .video_details
+            let mut is_live = player.video_details.as_ref().is_some_and(|d| {
+                d.is_live.unwrap_or(false)
+                    || (d.length_seconds.parse::<u64>().unwrap_or(0) == 0
+                        && d.is_live_content.unwrap_or(false))
+            });
+            let mut hls_url_opt = player
+                .streaming_data
                 .as_ref()
-                .is_some_and(|d| d.is_live.unwrap_or(false));
+                .and_then(|s| s.hls_manifest_url.clone());
+            if is_live && hls_url_opt.is_none() {
+                hls_url_opt = resolve_live_hls_url(&yt, &video_id).await;
+            }
+            if is_live || hls_url_opt.is_some() {
+                if let Some(hls_url) = hls_url_opt {
+                    tracing::info!(video_id = %video_id, "Using HLS manifest for live stream (fast)");
+                    return Ok((
+                        vec![StreamOption {
+                            label: "Live (Auto)".to_string(),
+                            url: hls_url,
+                            height: 1080,
+                            is_muxed: true,
+                        }],
+                        None,
+                    ));
+                }
+            }
             let mut stream_options = Vec::new();
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
             if let Some(streaming) = &player.streaming_data {
-                if is_live {
-                    if let Some(hls_url) = &streaming.hls_manifest_url {
-                        tracing::info!(video_id = %video_id, "Using HLS manifest for live stream (fast)");
-                        return Ok((
-                            vec![StreamOption {
-                                label: "Live (Auto)".to_string(),
-                                url: hls_url.clone(),
-                                height: 1080,
-                                is_muxed: true,
-                            }],
-                            None,
-                        ));
-                    }
-                }
                 let mut adaptive = streaming.adaptive_formats.clone();
                 adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
                 for fmt in &adaptive {
@@ -1029,26 +1037,37 @@ impl YouTubeService {
                 .as_ref()
                 .and_then(|d| d.length_seconds.parse::<u64>().ok())
                 .unwrap_or(0);
-            let is_live = details
-                .as_ref()
-                .is_some_and(|d| d.is_live.unwrap_or(false));
+            let mut is_live = details.as_ref().is_some_and(|d| {
+                d.is_live.unwrap_or(false)
+                    || (duration_seconds == 0 && d.is_live_content.unwrap_or(false))
+            });
 
             let mut stream_options = Vec::new();
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
-            if let Some(streaming) = &player.streaming_data {
-                if is_live {
-                    if let Some(hls_url) = &streaming.hls_manifest_url {
-                        tracing::info!(video_id = %video_id, "Using HLS manifest for live stream");
-                        stream_options.push(StreamOption {
-                            label: "Live (Auto)".to_string(),
-                            url: hls_url.clone(),
-                            height: 1080,
-                            is_muxed: true,
-                        });
-                    }
+            let mut hls_url_opt = player
+                .streaming_data
+                .as_ref()
+                .and_then(|s| s.hls_manifest_url.clone());
+            if is_live && hls_url_opt.is_none() {
+                let hls_yt = anon_yt_opt.as_ref().unwrap_or(&yt);
+                hls_url_opt = resolve_live_hls_url(hls_yt, &video_id).await;
+            }
+            if is_live || hls_url_opt.is_some() {
+                if let Some(hls_url) = hls_url_opt {
+                    is_live = true;
+                    tracing::info!(video_id = %video_id, "Using HLS manifest for live stream");
+                    stream_options.push(StreamOption {
+                        label: "Live (Auto)".to_string(),
+                        url: hls_url,
+                        height: 1080,
+                        is_muxed: true,
+                    });
                 }
+            }
+
+            if let Some(streaming) = &player.streaming_data {
                 let mut adaptive = streaming.adaptive_formats.clone();
                 adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
 
@@ -1931,6 +1950,25 @@ fn extract_saved_playlists(v: &serde_json::Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+async fn resolve_live_hls_url(yt: &Innertube, video_id: &str) -> Option<String> {
+    for client_name in ["IOS", "VISIONOS", "WEB"] {
+        let opts = GetVideoInfoOptions {
+            client: Some(client_name.to_string()),
+            ..Default::default()
+        };
+        if let Ok(info) = yt.get_basic_info(video_id, Some(&opts)).await {
+            if let Some(hls) = info
+                .player_response
+                .streaming_data
+                .and_then(|s| s.hls_manifest_url)
+            {
+                return Some(hls);
+            }
+        }
+    }
+    None
 }
 
 async fn resolve_fallback_streams_async(

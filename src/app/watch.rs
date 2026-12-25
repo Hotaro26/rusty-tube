@@ -417,7 +417,8 @@ impl YouTubeApp {
             .first()
             .cloned()
             .or_else(|| watch.related_videos.first().cloned());
-        let progress = if watch.detail.is_live {
+        let is_live = watch.detail.is_live || self.selected_quality.starts_with("Live");
+        let progress = if is_live {
             1.0
         } else if let Some(preview) = self.seek_preview_frac.filter(|_| self.is_seeking) {
             preview.clamp(0.0, 1.0)
@@ -884,7 +885,7 @@ impl YouTubeApp {
                                                     ),
                                             ),
                                     )
-                                    .when(watch.detail.is_live, |d| {
+                                    .when(is_live, |d| {
                                         d.child(
                                             div()
                                                 .flex()
@@ -909,7 +910,7 @@ impl YouTubeApp {
                                                 ),
                                         )
                                     })
-                                    .when(!watch.detail.is_live, |d| {
+                                    .when(!is_live, |d| {
                                         d.child(
                                             div()
                                                 .pl_1()
