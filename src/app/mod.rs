@@ -512,10 +512,10 @@ impl YouTubeApp {
                 "none" => PlayerUiBg::None,
                 _ => PlayerUiBg::Solid,
             },
-            quick_search_bg: match load_saved_string("quick_search_bg", "blurred").as_str() {
-                "solid" => QuickSearchBg::Solid,
+            quick_search_bg: match load_saved_string("quick_search_bg", "solid").as_str() {
+                "blurred" => QuickSearchBg::Blurred,
                 "translucent" => QuickSearchBg::Translucent,
-                _ => QuickSearchBg::Blurred,
+                _ => QuickSearchBg::Solid,
             },
             logo_refresh_trigger: match load_saved_string("logo_refresh_trigger", "both").as_str() {
                 "double_click" => LogoRefreshTrigger::DoubleClick,
@@ -1439,6 +1439,39 @@ impl YouTubeApp {
             .ok();
         })
         .detach();
+    }
+
+    pub fn build_diagnostics_report(&self) -> String {
+        let logs = crate::captured_logs();
+        format!(
+            "RustyTube Diagnostics Report\nVersion: v0.1.0\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\n\n--- Logs ---\n{}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            self.default_quality_pref,
+            self.player_ui_bg,
+            self.quick_search_bg,
+            self.auto_hide_controls,
+            self.auto_hide_delay_secs,
+            self.account.is_some(),
+            if logs.is_empty() {
+                "(no logs recorded yet)".to_string()
+            } else {
+                logs
+            }
+        )
+    }
+
+    pub fn save_logs_to_file(&self) -> Result<std::path::PathBuf, String> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = std::path::PathBuf::from(&self.download_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create log folder: {e}"))?;
+        let path = dir.join(format!("rustytube-logs-{ts}.txt"));
+        std::fs::write(&path, self.build_diagnostics_report())
+            .map_err(|e| format!("Failed to write log file: {e}"))?;
+        Ok(path)
     }
 
     pub fn set_and_save_volume(&mut self, volume: f64) {
@@ -4527,9 +4560,9 @@ impl YouTubeApp {
                                         },
                                         move |val, cx| {
                                             let next = match val.as_ref() {
-                                                "solid" => QuickSearchBg::Solid,
+                                                "blurred" => QuickSearchBg::Blurred,
                                                 "translucent" => QuickSearchBg::Translucent,
-                                                _ => QuickSearchBg::Blurred,
+                                                _ => QuickSearchBg::Solid,
                                             };
                                             save_string_setting("quick_search_bg", val.as_ref());
                                             qs_bg_write.update(cx, |this, cx| {
@@ -4538,7 +4571,7 @@ impl YouTubeApp {
                                             });
                                         },
                                     )
-                                    .default_value("blurred"),
+                                    .default_value("solid"),
                                 )
                                 .description("Choose blurred glass, translucent, or solid background for Ctrl+K Quick Search."),
                             ),
@@ -4849,6 +4882,88 @@ impl YouTubeApp {
                                                     .child(desc),
                                             )
                                     }))
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Diagnostics")
+                            .item(SettingItem::render({
+                                let logs_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let save_app = logs_app.clone();
+                                    let copy_app = logs_app.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Save Application Logs"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Export runtime & player logs to share when reporting issues."),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("copy-logs-btn")
+                                                        .rounded_full()
+                                                        .small()
+                                                        .outline()
+                                                        .icon(LucideIcon::Copy)
+                                                        .label("Copy")
+                                                        .on_click(move |_, _, cx| {
+                                                            copy_app.update(cx, |this, cx| {
+                                                                let report = this.build_diagnostics_report();
+                                                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(report));
+                                                                this.show_toast("Logs copied to clipboard", cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("save-logs-btn")
+                                                        .rounded_full()
+                                                        .small()
+                                                        .primary()
+                                                        .icon(LucideIcon::Download)
+                                                        .label("Save Logs")
+                                                        .on_click(move |_, _, cx| {
+                                                            save_app.update(cx, |this, cx| {
+                                                                match this.save_logs_to_file() {
+                                                                    Ok(path) => {
+                                                                        this.show_toast(
+                                                                            format!("Saved logs to {}", path.display()),
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.show_toast(e, cx);
+                                                                    }
+                                                                }
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                }
                             })),
                     ),
             ])

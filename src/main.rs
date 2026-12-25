@@ -10,7 +10,70 @@ use gpui_kit::{
     WindowOptions, px,
 };
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+fn log_buffer() -> &'static Mutex<VecDeque<String>> {
+    LOG_BUFFER.get_or_init(|| Mutex::new(VecDeque::with_capacity(3000)))
+}
+
+struct TeeLogWriter {
+    line_buf: Vec<u8>,
+}
+
+impl Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        self.line_buf.extend_from_slice(buf);
+        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&self.line_buf[..pos]).into_owned();
+            self.line_buf.drain(..=pos);
+            if let Ok(mut guard) = log_buffer().lock() {
+                if guard.len() >= 3000 {
+                    guard.pop_front();
+                }
+                guard.push_back(line);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.line_buf.is_empty() {
+            let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+            self.line_buf.clear();
+            if let Ok(mut guard) = log_buffer().lock() {
+                if guard.len() >= 3000 {
+                    guard.pop_front();
+                }
+                guard.push_back(line);
+            }
+        }
+        std::io::stderr().flush()
+    }
+}
+
+struct TeeLogMakeWriter;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogMakeWriter {
+    type Writer = TeeLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeLogWriter {
+            line_buf: Vec::new(),
+        }
+    }
+}
+
+pub fn captured_logs() -> String {
+    log_buffer()
+        .lock()
+        .map(|g| g.iter().cloned().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
 
 fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
     let bytes = include_bytes!("../assets/rustytube-128.png");
@@ -37,7 +100,11 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(TeeLogMakeWriter)
+        .init();
 
     gpui_kit::application()
         .with_assets(AppAssets)
