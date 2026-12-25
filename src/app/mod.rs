@@ -21,7 +21,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement as _,
     Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
-    div, img, point, prelude::FluentBuilder as _, px, rgb,
+    div, img, point, prelude::FluentBuilder as _, px, relative, rgb,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,6 +56,7 @@ pub struct YouTubeApp {
     pub show_quick_search: bool,
     pub quick_search_loading: bool,
     pub quick_search_results: Vec<VideoSummary>,
+    quick_search_task: Option<Task<()>>,
 
     pub home_chips: Vec<CategoryChip>,
     pub active_chip: Option<String>,
@@ -146,11 +147,36 @@ impl YouTubeApp {
 
         let quick_search_sub =
             cx.subscribe_in(&quick_search_input, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let query = state.read(cx).value().trim().to_string();
-                    if !query.is_empty() {
-                        this.perform_quick_search(query, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let query = state.read(cx).value().trim().to_string();
+                        if !query.is_empty() {
+                            this.quick_search_task = None;
+                            this.perform_quick_search(query, cx);
+                        }
                     }
+                    InputEvent::Change => {
+                        let query = state.read(cx).value().trim().to_string();
+                        if query.is_empty() {
+                            this.quick_search_task = None;
+                            this.quick_search_loading = false;
+                            this.quick_search_results.clear();
+                            cx.notify();
+                            return;
+                        }
+                        this.quick_search_loading = true;
+                        cx.notify();
+                        this.quick_search_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(280))
+                                .await;
+                            this.update(cx, |app, cx| {
+                                app.perform_quick_search(query, cx);
+                            })
+                            .ok();
+                        }));
+                    }
+                    _ => {}
                 }
             });
 
@@ -212,6 +238,9 @@ impl YouTubeApp {
             }
         });
 
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
         let mut app = Self {
             yt,
             player,
@@ -224,6 +253,7 @@ impl YouTubeApp {
             show_quick_search: false,
             quick_search_loading: false,
             quick_search_results: Vec::new(),
+            quick_search_task: None,
             home_chips: Vec::new(),
             active_chip: None,
             feed_videos: Vec::new(),
@@ -251,7 +281,7 @@ impl YouTubeApp {
             notifications_loading: false,
             unseen_notifications_count: 0,
             notifications: Vec::new(),
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             history: Vec::new(),
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
@@ -504,6 +534,8 @@ impl YouTubeApp {
                     is_live: false,
                 });
                 self.miniplayer_active = true;
+            } else if self.miniplayer_video.is_some() {
+                self.miniplayer_active = true;
             }
             self.show_quality_menu = false;
             self.show_speed_menu = false;
@@ -692,6 +724,7 @@ impl YouTubeApp {
         let video_id = summary.video_id.clone();
         self.miniplayer_active = false;
         self.miniplayer_drag_offset = None;
+        self.miniplayer_video = Some(summary.clone());
         self.history.retain(|v| v.video_id != video_id);
         self.history.insert(0, summary);
         if self.history.len() > 50 {
@@ -1454,13 +1487,14 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn grid_card_width(&self, window: &Window) -> f32 {
+    fn grid_layout(&self, window: &Window) -> (usize, f32) {
         let viewport_w: f32 = window.viewport_size().width.into();
         let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
-        let avail_w = (viewport_w - sidebar_w - 48.0).max(300.0);
-        let cols = ((avail_w / 300.0).floor() as usize).max(1);
+        let avail_w = (viewport_w - sidebar_w - 48.0).max(340.0);
+        let cols = ((avail_w / 340.0).floor() as usize).max(1);
         let gap_total = (cols.saturating_sub(1) as f32) * 16.0;
-        ((avail_w - gap_total) / (cols as f32)).max(240.0)
+        let card_w = ((avail_w - gap_total) / (cols as f32)).max(260.0);
+        (cols, card_w)
     }
 
     fn render_feed_page(
@@ -1472,7 +1506,8 @@ impl YouTubeApp {
         if section == NavSection::History {
             return self.render_history_page(window, cx);
         }
-        let card_w = self.grid_card_width(window);
+        let (cols, card_w) = self.grid_layout(window);
+        let skeleton_count = cols * 4;
 
         if section == NavSection::Home
             && !self.feed_loading
@@ -1554,7 +1589,7 @@ impl YouTubeApp {
                         .w_full()
                         .flex_shrink_0()
                         .gap_4()
-                        .children((0..16).map(|i| render_grid_skeleton_card(i, card_w, cx))),
+                        .children((0..skeleton_count).map(|i| render_grid_skeleton_card(i, card_w, cx))),
                 )
             })
             .when_some(self.feed_error.clone(), |this, err| {
@@ -1659,7 +1694,7 @@ impl YouTubeApp {
     }
 
     fn render_history_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let card_w = self.grid_card_width(window);
+        let (_, card_w) = self.grid_layout(window);
         div()
             .id("history-scroll")
             .flex()
@@ -2013,7 +2048,7 @@ impl YouTubeApp {
             .items_start()
             .justify_center()
             .pt(px(84.))
-            .bg(rgb(0x000000).opacity(0.55))
+            .bg(rgb(0x000000).opacity(0.68))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_quick_search = false;
                 cx.notify();
@@ -2026,7 +2061,7 @@ impl YouTubeApp {
                     .w(px(620.))
                     .max_h(px(500.))
                     .rounded(px(16.))
-                    .bg(cx.theme().popover.opacity(0.88))
+                    .bg(cx.theme().popover.opacity(0.86))
                     .shadow_xl()
                     .border_1()
                     .border_color(cx.theme().border)
@@ -2329,11 +2364,12 @@ impl YouTubeApp {
                 div()
                     .w_full()
                     .h(px(3.))
+                    .overflow_hidden()
                     .bg(cx.theme().secondary)
                     .child(
                         div()
                             .h_full()
-                            .w(px(card_w * progress))
+                            .w(relative(progress))
                             .bg(rgb(0xff0033)),
                     ),
             )
