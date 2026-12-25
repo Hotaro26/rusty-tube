@@ -1,0 +1,1407 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::empty::{
+    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, relative, rgb,
+};
+
+use crate::app::{Route, YouTubeApp, load_saved_string, save_string_setting};
+use crate::youtube::{
+    AudioTrackOption, CaptionTrackOption, StreamOption, VideoDetail, VideoSummary, WatchData,
+    YouTubeService, pick_preferred_audio_track,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadStatus {
+    Preparing,
+    Downloading {
+        progress: f32,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        stage: String,
+    },
+    Muxing,
+    Completed,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadItem {
+    pub id: String,
+    pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub quality_label: String,
+    pub audio_label: Option<String>,
+    pub subtitle_label: Option<String>,
+    pub file_path: String,
+    pub file_size_bytes: u64,
+    pub status: DownloadStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadModalState {
+    pub summary: VideoSummary,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub stream_options: Vec<StreamOption>,
+    pub audio_tracks: Vec<AudioTrackOption>,
+    pub fallback_audio_url: Option<String>,
+    pub caption_tracks: Vec<CaptionTrackOption>,
+    pub selected_stream_idx: usize,
+    pub selected_audio_idx: Option<usize>,
+    pub selected_caption_idx: Option<usize>,
+}
+
+#[derive(Default)]
+struct ProgressSnapshot {
+    progress: f32,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    stage: String,
+    muxing: bool,
+    done: bool,
+    file_path: Option<String>,
+    file_size_bytes: u64,
+    error: Option<String>,
+}
+
+pub fn default_download_dir() -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        let downloads = home_path.join("Downloads");
+        if downloads.exists() {
+            return downloads.join("RustyTube").to_string_lossy().to_string();
+        }
+        return home_path.join("RustyTube").to_string_lossy().to_string();
+    }
+    "/tmp/RustyTube".to_string()
+}
+
+pub fn load_saved_download_dir() -> String {
+    let saved = load_saved_string("download_dir", "");
+    if saved.trim().is_empty() {
+        default_download_dir()
+    } else {
+        saved
+    }
+}
+
+pub fn save_download_dir(dir: &str) {
+    save_string_setting("download_dir", dir.trim());
+}
+
+fn downloads_db_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("youtube-gpui")
+            .join("downloads.json")
+    })
+}
+
+pub fn load_saved_downloads() -> Vec<DownloadItem> {
+    let Some(path) = downloads_db_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&raw) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for v in arr {
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        let file_path = obj
+            .get("file_path")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if file_path.is_empty() || !std::path::Path::new(&file_path).exists() {
+            continue;
+        }
+        let file_size_bytes = std::fs::metadata(&file_path)
+            .map(|m| m.len())
+            .unwrap_or_else(|_| {
+                obj.get("file_size_bytes")
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0)
+            });
+        items.push(DownloadItem {
+            id: obj
+                .get("id")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            video_id: obj
+                .get("video_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            title: obj
+                .get("title")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Downloaded Video")
+                .to_string(),
+            author: obj
+                .get("author")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            quality_label: obj
+                .get("quality_label")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Video")
+                .to_string(),
+            audio_label: obj
+                .get("audio_label")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            subtitle_label: obj
+                .get("subtitle_label")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            file_path,
+            file_size_bytes,
+            status: DownloadStatus::Completed,
+        });
+    }
+    items
+}
+
+pub fn save_completed_downloads(items: &[DownloadItem]) {
+    let Some(path) = downloads_db_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let arr: Vec<serde_json::Value> = items
+        .iter()
+        .filter(|it| matches!(it.status, DownloadStatus::Completed))
+        .map(|it| {
+            let mut m = serde_json::Map::new();
+            m.insert("id".into(), serde_json::Value::String(it.id.clone()));
+            m.insert(
+                "video_id".into(),
+                serde_json::Value::String(it.video_id.clone()),
+            );
+            m.insert("title".into(), serde_json::Value::String(it.title.clone()));
+            m.insert(
+                "author".into(),
+                serde_json::Value::String(it.author.clone()),
+            );
+            m.insert(
+                "quality_label".into(),
+                serde_json::Value::String(it.quality_label.clone()),
+            );
+            if let Some(a) = &it.audio_label {
+                m.insert("audio_label".into(), serde_json::Value::String(a.clone()));
+            }
+            if let Some(s) = &it.subtitle_label {
+                m.insert(
+                    "subtitle_label".into(),
+                    serde_json::Value::String(s.clone()),
+                );
+            }
+            m.insert(
+                "file_path".into(),
+                serde_json::Value::String(it.file_path.clone()),
+            );
+            m.insert(
+                "file_size_bytes".into(),
+                serde_json::Value::Number(it.file_size_bytes.into()),
+            );
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Array(arr)) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "video".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * MB;
+    if bytes as f64 >= GB {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn modal_from_watch(summary: VideoSummary, watch: &WatchData) -> DownloadModalState {
+    let app_lang = crate::youtube::detect_app_language();
+    let pref_audio = pick_preferred_audio_track(&watch.audio_tracks, &app_lang)
+        .and_then(|t| watch.audio_tracks.iter().position(|x| x.label == t.label));
+    let selected_audio_idx = pref_audio.or_else(|| {
+        if watch.audio_tracks.is_empty() {
+            None
+        } else {
+            Some(0)
+        }
+    });
+
+    DownloadModalState {
+        summary,
+        loading: false,
+        error: if watch.stream_options.is_empty() {
+            Some("No downloadable video streams found for this video".to_string())
+        } else {
+            None
+        },
+        stream_options: watch.stream_options.clone(),
+        audio_tracks: watch.audio_tracks.clone(),
+        fallback_audio_url: watch.audio_url.clone(),
+        caption_tracks: watch.caption_tracks.clone(),
+        selected_stream_idx: 0,
+        selected_audio_idx,
+        selected_caption_idx: None,
+    }
+}
+
+impl YouTubeApp {
+    pub fn open_download_modal(&mut self, summary: VideoSummary, cx: &mut Context<Self>) {
+        if let Some(watch) = &self.watch_data {
+            if watch.detail.video_id == summary.video_id && !watch.stream_options.is_empty() {
+                self.download_modal = Some(modal_from_watch(summary, watch));
+                cx.notify();
+                return;
+            }
+        }
+
+        let vid = summary.video_id.clone();
+        self.download_modal = Some(DownloadModalState {
+            summary,
+            loading: true,
+            error: None,
+            stream_options: Vec::new(),
+            audio_tracks: Vec::new(),
+            fallback_audio_url: None,
+            caption_tracks: Vec::new(),
+            selected_stream_idx: 0,
+            selected_audio_idx: None,
+            selected_caption_idx: None,
+        });
+        cx.notify();
+
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.load_watch_blocking(vid) })
+                .await;
+            this.update(cx, |app, cx| {
+                let Some(modal) = app.download_modal.as_mut() else {
+                    return;
+                };
+                modal.loading = false;
+                match res {
+                    Ok(watch) => {
+                        let summary = modal.summary.clone();
+                        *modal = modal_from_watch(summary, &watch);
+                    }
+                    Err(e) => {
+                        modal.error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn start_selected_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(modal) = self.download_modal.clone() else {
+            return;
+        };
+        let Some(stream) = modal.stream_options.get(modal.selected_stream_idx).cloned() else {
+            return;
+        };
+
+        let audio_opt = modal
+            .selected_audio_idx
+            .and_then(|i| modal.audio_tracks.get(i))
+            .cloned();
+        let audio_url = if stream.is_muxed {
+            None
+        } else {
+            audio_opt
+                .as_ref()
+                .map(|a| a.url.clone())
+                .or_else(|| modal.fallback_audio_url.clone())
+        };
+        let audio_label = audio_opt.as_ref().map(|a| a.label.clone());
+
+        let caption_opt = modal
+            .selected_caption_idx
+            .and_then(|i| modal.caption_tracks.get(i))
+            .cloned();
+        let subtitle_label = caption_opt.as_ref().map(|c| c.name.clone());
+
+        let dl_id = format!(
+            "dl-{}-{}",
+            modal.summary.video_id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+
+        let dir = PathBuf::from(&self.download_dir);
+        let safe_title = sanitize_filename(&modal.summary.title);
+        let base_file = dir.join(format!("{safe_title} [{}].mp4", stream.label));
+
+        let item = DownloadItem {
+            id: dl_id.clone(),
+            video_id: modal.summary.video_id.clone(),
+            title: modal.summary.title.clone(),
+            author: modal.summary.author.clone(),
+            quality_label: stream.label.clone(),
+            audio_label: audio_label.clone(),
+            subtitle_label: subtitle_label.clone(),
+            file_path: base_file.to_string_lossy().to_string(),
+            file_size_bytes: 0,
+            status: DownloadStatus::Preparing,
+        };
+
+        self.downloads.insert(0, item);
+        self.download_modal = None;
+        self.focus_handle.focus(window, cx);
+        gpui_kit::component::WindowExt::push_notification(
+            window,
+            format!("Downloading {} ({})", modal.summary.title, stream.label),
+            cx,
+        );
+        cx.notify();
+
+        let progress = Arc::new(Mutex::new(ProgressSnapshot {
+            stage: "Starting download...".to_string(),
+            ..Default::default()
+        }));
+        let progress_bg = progress.clone();
+        let yt = self.yt.clone();
+        let video_url = stream.url.clone();
+        let title_for_file = safe_title;
+        let quality_for_file = stream.label.clone();
+
+        std::thread::spawn(move || {
+            let res = run_download_job(
+                &yt,
+                &dir,
+                &title_for_file,
+                &quality_for_file,
+                &video_url,
+                audio_url.as_deref(),
+                caption_opt.as_ref(),
+                &progress_bg,
+            );
+            let mut guard = progress_bg.lock().unwrap();
+            match res {
+                Ok((final_path, size)) => {
+                    guard.file_path = Some(final_path);
+                    guard.file_size_bytes = size;
+                    guard.progress = 1.0;
+                    guard.muxing = false;
+                    guard.done = true;
+                }
+                Err(err) => {
+                    guard.error = Some(err);
+                    guard.muxing = false;
+                    guard.done = true;
+                }
+            }
+        });
+
+        let poll_id = dl_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+
+                let snap = {
+                    let g = progress.lock().unwrap();
+                    (
+                        g.progress,
+                        g.downloaded_bytes,
+                        g.total_bytes,
+                        g.stage.clone(),
+                        g.muxing,
+                        g.done,
+                        g.file_path.clone(),
+                        g.file_size_bytes,
+                        g.error.clone(),
+                    )
+                };
+
+                let finished = this
+                    .update_in(cx, |app, window, cx| {
+                        let Some(entry) = app.downloads.iter_mut().find(|d| d.id == poll_id) else {
+                            return true;
+                        };
+                        if snap.5 {
+                            if let Some(err) = snap.8.clone() {
+                                entry.status = DownloadStatus::Failed(err.clone());
+                                gpui_kit::component::WindowExt::push_notification(
+                                    window,
+                                    format!("Download failed: {err}"),
+                                    cx,
+                                );
+                            } else {
+                                if let Some(path) = snap.6.clone() {
+                                    entry.file_path = path;
+                                }
+                                entry.file_size_bytes = snap.7;
+                                entry.status = DownloadStatus::Completed;
+                                let completed_title = entry.title.clone();
+                                save_completed_downloads(&app.downloads);
+                                gpui_kit::component::WindowExt::push_notification(
+                                    window,
+                                    format!("Download complete: {completed_title}"),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                            return true;
+                        }
+
+                        if snap.4 {
+                            entry.status = DownloadStatus::Muxing;
+                        } else {
+                            entry.status = DownloadStatus::Downloading {
+                                progress: snap.0,
+                                downloaded_bytes: snap.1,
+                                total_bytes: snap.2,
+                                stage: snap.3,
+                            };
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(true);
+
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn play_downloaded_video(
+        &mut self,
+        item: &DownloadItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !std::path::Path::new(&item.file_path).exists() {
+            gpui_kit::component::WindowExt::push_notification(
+                window,
+                "Downloaded file not found on disk",
+                cx,
+            );
+            return;
+        }
+        self.miniplayer_active = false;
+        self.miniplayer_drag_offset = None;
+        self.miniplayer_video = Some(VideoSummary {
+            video_id: item.video_id.clone(),
+            title: item.title.clone(),
+            author: item.author.clone(),
+            channel_id: None,
+            duration: None,
+            view_count: None,
+            published_time: None,
+            thumbnail_url: None,
+            avatar_url: None,
+            is_live: false,
+        });
+        self.watch_loading = false;
+        self.watch_error = None;
+        self.watch_data = Some(WatchData {
+            detail: VideoDetail {
+                video_id: item.video_id.clone(),
+                title: item.title.clone(),
+                author: item.author.clone(),
+                channel_id: String::new(),
+                author_avatar: None,
+                view_count: Some("Downloaded locally".to_string()),
+                description: format!("Local file: {}", item.file_path),
+                duration_seconds: 0,
+            },
+            stream_options: vec![StreamOption {
+                label: item.quality_label.clone(),
+                url: item.file_path.clone(),
+                height: 1080,
+                is_muxed: true,
+            }],
+            selected_video_url: Some(item.file_path.clone()),
+            audio_url: None,
+            audio_tracks: Vec::new(),
+            related_videos: Vec::new(),
+            comments: Vec::new(),
+            total_comments_text: None,
+            caption_tracks: Vec::new(),
+            captions: Vec::new(),
+        });
+        self.selected_quality = item.quality_label.clone();
+        self.set_route(Route::Watch(item.video_id.clone()));
+        self.player.load(item.file_path.clone(), None, None);
+        cx.notify();
+    }
+
+    pub fn delete_downloaded_item(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.downloads.iter().position(|d| d.id == id) {
+            let item = self.downloads.remove(pos);
+            let _ = std::fs::remove_file(&item.file_path);
+            save_completed_downloads(&self.downloads);
+            cx.notify();
+        }
+    }
+
+    pub fn render_download_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(modal) = self.download_modal.as_ref() else {
+            return div().into_any_element();
+        };
+
+        div()
+            .id("download-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x000000).opacity(0.68))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.download_modal = None;
+                this.focus_handle.focus(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("download-modal-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(440.))
+                    .max_h(px(560.))
+                    .p_5()
+                    .gap_3p5()
+                    .rounded(px(16.))
+                    .backdrop_blur(px(26.))
+                    .backdrop_saturate(1.35)
+                    .bg(cx.theme().popover.opacity(0.92))
+                    .shadow_xl()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(LucideIcon::Download)
+                                            .size(px(18.))
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("Download Video"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("dl-modal-close")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(cx.theme().secondary))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.download_modal = None;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::X)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().foreground),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .line_clamp(2)
+                            .child(modal.summary.title.clone()),
+                    )
+                    .when(modal.loading, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .py_6()
+                                .child(Spinner::new())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Fetching available qualities, audio tracks, and subtitles..."),
+                                ),
+                        )
+                    })
+                    .when_some(modal.error.clone(), |card, err| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err),
+                        )
+                    })
+                    .when(!modal.loading && modal.error.is_none(), |card| {
+                        card.child(
+                            div()
+                                .id("dl-modal-options")
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .max_h(px(340.))
+                                .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                // Video Quality
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Quality"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(modal.stream_options.iter().enumerate().map(|(i, opt)| {
+                                                    let active = modal.selected_stream_idx == i;
+                                                    div()
+                                                        .id(SharedString::from(format!("dl-q-{i}")))
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        .rounded_full()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .cursor_pointer()
+                                                        .when(active, |s| {
+                                                            s.bg(cx.theme().foreground)
+                                                                .text_color(cx.theme().background)
+                                                        })
+                                                        .when(!active, |s| {
+                                                            s.bg(cx.theme().secondary)
+                                                                .text_color(cx.theme().foreground)
+                                                                .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Some(m) = this.download_modal.as_mut() {
+                                                                m.selected_stream_idx = i;
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child(opt.label.clone())
+                                                })),
+                                        ),
+                                )
+                                // Audio Track
+                                .when(!modal.audio_tracks.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Audio Track"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap_1p5()
+                                                    .children(modal.audio_tracks.iter().enumerate().map(|(i, trk)| {
+                                                        let active = modal.selected_audio_idx == Some(i);
+                                                        div()
+                                                            .id(SharedString::from(format!("dl-a-{i}")))
+                                                            .px_3()
+                                                            .py_1p5()
+                                                            .rounded_full()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .cursor_pointer()
+                                                            .when(active, |s| {
+                                                                s.bg(cx.theme().foreground)
+                                                                    .text_color(cx.theme().background)
+                                                            })
+                                                            .when(!active, |s| {
+                                                                s.bg(cx.theme().secondary)
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                if let Some(m) = this.download_modal.as_mut() {
+                                                                    m.selected_audio_idx = Some(i);
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                            .child(trk.label.clone())
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                // Subtitles
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Subtitles"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child({
+                                                    let active = modal.selected_caption_idx.is_none();
+                                                    div()
+                                                        .id("dl-sub-none")
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        .rounded_full()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .cursor_pointer()
+                                                        .when(active, |s| {
+                                                            s.bg(cx.theme().foreground)
+                                                                .text_color(cx.theme().background)
+                                                        })
+                                                        .when(!active, |s| {
+                                                            s.bg(cx.theme().secondary)
+                                                                .text_color(cx.theme().foreground)
+                                                                .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Some(m) = this.download_modal.as_mut() {
+                                                                m.selected_caption_idx = None;
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child("No subtitles")
+                                                })
+                                                .children(modal.caption_tracks.iter().enumerate().map(|(i, trk)| {
+                                                    let active = modal.selected_caption_idx == Some(i);
+                                                    div()
+                                                        .id(SharedString::from(format!("dl-sub-{i}")))
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        .rounded_full()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .cursor_pointer()
+                                                        .when(active, |s| {
+                                                            s.bg(cx.theme().foreground)
+                                                                .text_color(cx.theme().background)
+                                                        })
+                                                        .when(!active, |s| {
+                                                            s.bg(cx.theme().secondary)
+                                                                .text_color(cx.theme().foreground)
+                                                                .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Some(m) = this.download_modal.as_mut() {
+                                                                m.selected_caption_idx = Some(i);
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child(trk.name.clone())
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(format!("Save to: {}", self.download_dir)),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("dl-cancel")
+                                    .outline()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.download_modal = None;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!modal.loading && modal.error.is_none(), |card| {
+                                card.child(
+                                    Button::new("dl-start")
+                                        .primary()
+                                        .small()
+                                        .icon(LucideIcon::Download)
+                                        .label("Download")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_selected_download(window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn render_downloads_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let dir_display = self.download_dir.clone();
+        let dir_open = self.download_dir.clone();
+
+        let inner = div()
+            .id("downloads-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.downloads_scroll_handle)
+            .p_6()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_bold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Downloads"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Saved in: {dir_display}")),
+                            ),
+                    )
+                    .child(
+                        Button::new("downloads-open-folder")
+                            .outline()
+                            .small()
+                            .icon(LucideIcon::FolderOpen)
+                            .label("Open Folder")
+                            .on_click(move |_, _, _| {
+                                let _ = std::fs::create_dir_all(&dir_open);
+                                let _ = std::process::Command::new("xdg-open")
+                                    .arg(&dir_open)
+                                    .spawn();
+                            }),
+                    ),
+            )
+            .when(self.downloads.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py_12()
+                        .child(
+                            Empty::new().header(
+                                EmptyHeader::new()
+                                    .media(
+                                        EmptyMedia::new()
+                                            .with_variant(EmptyMediaVariant::Icon)
+                                            .child(
+                                                Icon::new(LucideIcon::Download)
+                                                    .size(px(22.))
+                                                    .text_color(cx.theme().foreground),
+                                            ),
+                                    )
+                                    .title(EmptyTitle::new().child("No downloads yet"))
+                                    .description(EmptyDescription::new().child(
+                                        "Click Download on any video or right-click a card to save videos offline.",
+                                    )),
+                            ),
+                        ),
+                )
+            })
+            .when(!self.downloads.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .max_w(px(960.))
+                        .children(self.downloads.iter().enumerate().map(|(i, item)| {
+                            let item_play = item.clone();
+                            let item_del = item.id.clone();
+                            let meta_parts = [
+                                Some(item.author.clone()).filter(|s| !s.is_empty()),
+                                Some(item.quality_label.clone()),
+                                item.audio_label.clone(),
+                                item.subtitle_label.clone().map(|s| format!("CC: {s}")),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+
+                            div()
+                                .id(SharedString::from(format!("dl-card-{i}")))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_4()
+                                .rounded(px(12.))
+                                .bg(cx.theme().secondary.opacity(0.45))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate()
+                                                        .child(item.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .truncate()
+                                                        .child(meta_parts),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(
+                                                    matches!(item.status, DownloadStatus::Completed),
+                                                    |btns| {
+                                                        btns.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(cx.theme().muted_foreground)
+                                                                .child(format_bytes(item.file_size_bytes)),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(format!("dl-play-{i}")))
+                                                                .primary()
+                                                                .xsmall()
+                                                                .icon(LucideIcon::Play)
+                                                                .label("Play")
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.play_downloaded_video(&item_play, window, cx);
+                                                                })),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!("dl-del-{i}")))
+                                                        .outline()
+                                                        .xsmall()
+                                                        .icon(LucideIcon::Trash)
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.delete_downloaded_item(&item_del, cx);
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                .when_some(
+                                    match &item.status {
+                                        DownloadStatus::Preparing => Some((0.0_f32, "Preparing...".to_string())),
+                                        DownloadStatus::Downloading {
+                                            progress,
+                                            downloaded_bytes,
+                                            total_bytes,
+                                            stage,
+                                        } => {
+                                            let pct = (progress * 100.0).round() as i32;
+                                            let size_txt = match total_bytes {
+                                                Some(tot) if *tot > 0 => format!(
+                                                    "{} / {} ({pct}%)",
+                                                    format_bytes(*downloaded_bytes),
+                                                    format_bytes(*tot)
+                                                ),
+                                                _ => format_bytes(*downloaded_bytes),
+                                            };
+                                            Some((*progress, format!("{stage} · {size_txt}")))
+                                        }
+                                        DownloadStatus::Muxing => Some((0.96_f32, "Muxing audio & subtitles with ffmpeg...".to_string())),
+                                        _ => None,
+                                    },
+                                    |card, (pct, label)| {
+                                        card.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(6.))
+                                                        .rounded_full()
+                                                        .overflow_hidden()
+                                                        .bg(cx.theme().secondary)
+                                                        .child(
+                                                            div()
+                                                                .h_full()
+                                                                .rounded_full()
+                                                                .w(relative(pct.clamp(0.02, 1.0)))
+                                                                .bg(rgb(0xff0033)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(label),
+                                                ),
+                                        )
+                                    },
+                                )
+                                .when_some(
+                                    match &item.status {
+                                        DownloadStatus::Failed(err) => Some(err.clone()),
+                                        _ => None,
+                                    },
+                                    |card, err| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(format!("Error: {err}")),
+                                        )
+                                    },
+                                )
+                        })),
+                )
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .child(inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.downloads_scroll_handle))
+            })
+            .into_any_element()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_download_job(
+    yt: &YouTubeService,
+    dir: &std::path::Path,
+    title: &str,
+    quality: &str,
+    video_url: &str,
+    audio_url: Option<&str>,
+    caption: Option<&CaptionTrackOption>,
+    progress: &Arc<Mutex<ProgressSnapshot>>,
+) -> Result<(String, u64), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create folder: {e}"))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_video = dir.join(format!(".tmp_{stamp}_video"));
+    let tmp_audio = dir.join(format!(".tmp_{stamp}_audio"));
+    let tmp_srt = dir.join(format!(".tmp_{stamp}_subs.srt"));
+
+    let rt = yt.runtime();
+    let http = yt.http_client();
+
+    let has_audio = audio_url.is_some();
+    let video_weight = if has_audio { 0.78_f32 } else { 0.96_f32 };
+
+    download_url_to_file(
+        &rt,
+        &http,
+        video_url,
+        &tmp_video,
+        "Downloading video",
+        0.0,
+        video_weight,
+        progress,
+    )?;
+
+    if let Some(aurl) = audio_url {
+        download_url_to_file(
+            &rt,
+            &http,
+            aurl,
+            &tmp_audio,
+            "Downloading audio",
+            video_weight,
+            0.95 - video_weight,
+            progress,
+        )?;
+    }
+
+    let mut has_subs = false;
+    if let Some(cap) = caption {
+        if let Ok(cues) = yt.fetch_captions_track_blocking(cap.base_url.clone()) {
+            let srt = YouTubeService::captions_to_srt(&cues);
+            if !srt.is_empty() && std::fs::write(&tmp_srt, srt).is_ok() {
+                has_subs = true;
+            }
+        }
+    }
+
+    {
+        let mut g = progress.lock().unwrap();
+        g.muxing = true;
+        g.stage = "Muxing streams...".to_string();
+    }
+
+    let base_name = format!("{title} [{quality}]");
+    let mp4_out = unique_output_path(dir, &base_name, "mp4");
+    let mkv_out = unique_output_path(dir, &base_name, "mkv");
+
+    let final_path = if has_audio || has_subs {
+        let mut args: Vec<String> = vec![
+            "-y".into(),
+            "-i".into(),
+            tmp_video.to_string_lossy().to_string(),
+        ];
+        if has_audio {
+            args.push("-i".into());
+            args.push(tmp_audio.to_string_lossy().to_string());
+        }
+        if has_subs {
+            args.push("-i".into());
+            args.push(tmp_srt.to_string_lossy().to_string());
+        }
+        args.push("-c".into());
+        args.push("copy".into());
+        if has_subs {
+            args.push("-c:s".into());
+            args.push("mov_text".into());
+        }
+        args.push(mp4_out.to_string_lossy().to_string());
+
+        let mp4_ok = std::process::Command::new("ffmpeg")
+            .args(&args)
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+        if mp4_ok {
+            mp4_out
+        } else {
+            // Fallback to MKV container (supports VP9/AV1 + Opus + SRT losslessly with -c copy)
+            let mut mkv_args: Vec<String> = vec![
+                "-y".into(),
+                "-i".into(),
+                tmp_video.to_string_lossy().to_string(),
+            ];
+            if has_audio {
+                mkv_args.push("-i".into());
+                mkv_args.push(tmp_audio.to_string_lossy().to_string());
+            }
+            if has_subs {
+                mkv_args.push("-i".into());
+                mkv_args.push(tmp_srt.to_string_lossy().to_string());
+            }
+            mkv_args.push("-c".into());
+            mkv_args.push("copy".into());
+            mkv_args.push(mkv_out.to_string_lossy().to_string());
+
+            let out = std::process::Command::new("ffmpeg")
+                .args(&mkv_args)
+                .output()
+                .map_err(|e| format!("ffmpeg execution failed: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let _ = std::fs::remove_file(&tmp_video);
+                let _ = std::fs::remove_file(&tmp_audio);
+                let _ = std::fs::remove_file(&tmp_srt);
+                return Err(format!("ffmpeg mux failed: {}", err.lines().last().unwrap_or("unknown error")));
+            }
+            mkv_out
+        }
+    } else {
+        std::fs::rename(&tmp_video, &mp4_out)
+            .map_err(|e| format!("Failed to save video file: {e}"))?;
+        mp4_out
+    };
+
+    let _ = std::fs::remove_file(&tmp_video);
+    let _ = std::fs::remove_file(&tmp_audio);
+    let _ = std::fs::remove_file(&tmp_srt);
+
+    let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    Ok((final_path.to_string_lossy().to_string(), size))
+}
+
+fn unique_output_path(dir: &std::path::Path, base: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{base}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..1000 {
+        let cand = dir.join(format!("{base} ({n}).{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{base}_{}.{ext}", std::process::id()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_url_to_file(
+    rt: &Arc<tokio::runtime::Runtime>,
+    http: &reqwest::Client,
+    url: &str,
+    dest: &std::path::Path,
+    stage: &str,
+    base_progress: f32,
+    weight: f32,
+    progress: &Arc<Mutex<ProgressSnapshot>>,
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    rt.block_on(async {
+        let mut resp = http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("HTTP error: {e}"))?;
+
+        let total = resp.content_length();
+        let mut file = std::fs::File::create(dest)
+            .map_err(|e| format!("Failed to create temp file: {e}"))?;
+        let mut downloaded = 0u64;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Stream read failed: {e}"))?
+        {
+            file.write_all(&chunk)
+                .map_err(|e| format!("File write failed: {e}"))?;
+            downloaded += chunk.len() as u64;
+            let frac = total
+                .filter(|&t| t > 0)
+                .map(|t| (downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                .unwrap_or(0.5);
+            let mut g = progress.lock().unwrap();
+            g.downloaded_bytes = downloaded;
+            g.total_bytes = total;
+            g.stage = stage.to_string();
+            g.progress = base_progress + frac * weight;
+        }
+        Ok(())
+    })
+}

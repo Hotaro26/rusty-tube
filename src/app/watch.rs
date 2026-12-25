@@ -1340,7 +1340,19 @@ impl YouTubeApp {
                                     )
                                     .child("Save")
                             })
-                            .child(
+                            .child({
+                                let dl_summary = crate::youtube::VideoSummary {
+                                    video_id: detail.video_id.clone(),
+                                    title: detail.title.clone(),
+                                    author: detail.author.clone(),
+                                    channel_id: Some(detail.channel_id.clone()),
+                                    duration: None,
+                                    view_count: detail.view_count.clone(),
+                                    published_time: None,
+                                    thumbnail_url: None,
+                                    avatar_url: detail.author_avatar.clone(),
+                                    is_live: false,
+                                };
                                 div()
                                     .id("watch-download")
                                     .flex()
@@ -1356,17 +1368,16 @@ impl YouTubeApp {
                                     .bg(cx.theme().secondary)
                                     .text_color(cx.theme().foreground)
                                     .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_download_wip_modal = true;
-                                        cx.notify();
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_download_modal(dl_summary.clone(), cx);
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::Download)
                                             .size(px(16.))
                                             .text_color(cx.theme().foreground),
                                     )
-                                    .child("Download"),
-                            )
+                                    .child("Download")
+                            })
                             .child(
                                 div()
                                     .id("watch-copy-url")

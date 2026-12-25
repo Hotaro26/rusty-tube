@@ -183,6 +183,10 @@ impl YouTubeService {
         self.runtime.clone()
     }
 
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http.clone()
+    }
+
     async fn innertube(
         client_lock: &RwLock<Option<Arc<Innertube>>>,
         cookie_lock: &RwLock<Option<String>>,
@@ -1103,6 +1107,28 @@ impl YouTubeService {
         let http = self.http.clone();
         self.runtime
             .block_on(async move { fetch_json3_captions(&http, &base_url).await })
+    }
+
+    pub fn captions_to_srt(cues: &[CaptionCue]) -> String {
+        fn fmt_ts(ms: u64) -> String {
+            let h = ms / 3_600_000;
+            let m = (ms % 3_600_000) / 60_000;
+            let s = (ms % 60_000) / 1_000;
+            let rem = ms % 1_000;
+            format!("{h:02}:{m:02}:{s:02},{rem:03}")
+        }
+        let mut out = String::new();
+        for (i, c) in cues.iter().enumerate() {
+            let end = c.end_ms.max(c.start_ms + 500);
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                i + 1,
+                fmt_ts(c.start_ms),
+                fmt_ts(end),
+                c.text
+            ));
+        }
+        out
     }
 
     pub fn fetch_image_blocking(&self, url: String) -> Result<Arc<RenderImage>> {

@@ -1,10 +1,15 @@
 pub mod cards;
+pub mod downloads;
 pub mod swipe_cue;
 pub mod watch;
 
 use crate::app::cards::{
     render_compact_skeleton_row, render_compact_video_row, render_grid_skeleton_card,
     render_grid_video_card, render_youtube_logo,
+};
+use crate::app::downloads::{
+    DownloadItem, DownloadModalState, default_download_dir, load_saved_download_dir,
+    load_saved_downloads, save_download_dir,
 };
 use crate::app::swipe_cue::{SwipeCue, SwipeTurned, pop_icon_scale};
 use crate::auth;
@@ -15,9 +20,6 @@ use crate::youtube::{
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::empty::{
-    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
-};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
@@ -112,6 +114,7 @@ pub struct YouTubeApp {
     search_scroll_handle: ScrollHandle,
     history_scroll_handle: ScrollHandle,
     notifications_scroll_handle: ScrollHandle,
+    downloads_scroll_handle: ScrollHandle,
     pub watch_left_scroll_handle: ScrollHandle,
     pub watch_right_scroll_handle: ScrollHandle,
 
@@ -148,7 +151,9 @@ pub struct YouTubeApp {
     pub playlists_error: Option<String>,
     pub saving_playlist: bool,
     pub new_playlist_input: Entity<InputState>,
-    pub show_download_wip_modal: bool,
+    pub download_dir: String,
+    pub downloads: Vec<DownloadItem>,
+    pub download_modal: Option<DownloadModalState>,
     pub show_notifications_menu: bool,
     pub notifications_loading: bool,
     pub unseen_notifications_count: u64,
@@ -356,6 +361,7 @@ impl YouTubeApp {
             search_scroll_handle: ScrollHandle::new(),
             history_scroll_handle: ScrollHandle::new(),
             notifications_scroll_handle: ScrollHandle::new(),
+            downloads_scroll_handle: ScrollHandle::new(),
             watch_left_scroll_handle: ScrollHandle::new(),
             watch_right_scroll_handle: ScrollHandle::new(),
             search_videos: Vec::new(),
@@ -394,7 +400,9 @@ impl YouTubeApp {
             playlists_error: None,
             saving_playlist: false,
             new_playlist_input,
-            show_download_wip_modal: false,
+            download_dir: load_saved_download_dir(),
+            downloads: load_saved_downloads(),
+            download_modal: None,
             show_notifications_menu: false,
             notifications_loading: false,
             unseen_notifications_count: 0,
@@ -1159,9 +1167,9 @@ impl YouTubeApp {
             return;
         }
 
-        if self.show_download_wip_modal {
+        if self.download_modal.is_some() {
             if key == "escape" {
-                self.show_download_wip_modal = false;
+                self.download_modal = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
@@ -2653,6 +2661,7 @@ impl YouTubeApp {
 
         let v_play_next = menu.video.clone();
         let v_save = menu.video.clone();
+        let v_dl = menu.video.clone();
         let v_copy = menu.video.video_id.clone();
         let glass = self.menu_glass_effect;
         let card_bg = if glass {
@@ -2777,10 +2786,9 @@ impl YouTubeApp {
                             .rounded(px(9.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.video_context_menu = None;
-                                this.show_download_wip_modal = true;
-                                cx.notify();
+                                this.open_download_modal(v_dl.clone(), cx);
                             }))
                             .child(
                                 Icon::new(LucideIcon::Download)
@@ -3178,78 +3186,6 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_download_wip_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("download-wip-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x000000).opacity(0.68))
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_download_wip_modal = false;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("download-wip-card")
-                    .flex()
-                    .flex_col()
-                    .w(px(340.))
-                    .p_5()
-                    .gap_3()
-                    .rounded(px(16.))
-                    .bg(cx.theme().popover)
-                    .shadow_xl()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2p5()
-                            .child(
-                                Icon::new(LucideIcon::Download)
-                                    .size(px(18.))
-                                    .text_color(cx.theme().foreground),
-                            )
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Download (Work in Progress)"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Offline video downloading is currently a work in progress and will be implemented in a future update."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .pt_1()
-                            .child(
-                                Button::new("download-wip-ok")
-                                    .primary()
-                                    .small()
-                                    .label("OK")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_download_wip_modal = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_miniplayer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.player.snapshot();
         let vp = window.viewport_size();
@@ -3488,49 +3424,6 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_downloads_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("downloads-page")
-            .flex()
-            .flex_col()
-            .size_full()
-            .p_6()
-            .gap_4()
-            .child(
-                div()
-                    .text_xl()
-                    .font_bold()
-                    .text_color(cx.theme().foreground)
-                    .child("Downloads"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Empty::new().header(
-                            EmptyHeader::new()
-                                .media(
-                                    EmptyMedia::new()
-                                        .with_variant(EmptyMediaVariant::Icon)
-                                        .child(
-                                            Icon::new(LucideIcon::Download)
-                                                .size(px(22.))
-                                                .text_color(cx.theme().foreground),
-                                        ),
-                                )
-                                .title(EmptyTitle::new().child("No downloads yet"))
-                                .description(EmptyDescription::new().child(
-                                    "Offline video downloads will appear here once implemented.",
-                                )),
-                        ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let app_entity = cx.entity();
         let account_app = app_entity.clone();
@@ -3552,6 +3445,8 @@ impl YouTubeApp {
         let menu_glass_write = app_entity.clone();
         let qs_bg_read = app_entity.clone();
         let qs_bg_write = app_entity.clone();
+        let dl_dir_read = app_entity.clone();
+        let dl_dir_write = app_entity.clone();
 
         Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
@@ -3944,6 +3839,35 @@ impl YouTubeApp {
                                 .description("Choose blurred glass, translucent, or solid background for Ctrl+K Quick Search."),
                             ),
                     ),
+                SettingPage::new("Downloads")
+                    .icon(LucideIcon::Download)
+                    .description("Configure where downloaded videos and subtitles are stored.")
+                    .group(
+                        SettingGroup::new()
+                            .title("Storage")
+                            .item(
+                                SettingItem::new(
+                                    "Download Directory",
+                                    SettingField::input(
+                                        move |cx| dl_dir_read.read(cx).download_dir.clone().into(),
+                                        move |val, cx| {
+                                            let next = if val.trim().is_empty() {
+                                                default_download_dir()
+                                            } else {
+                                                val.trim().to_string()
+                                            };
+                                            save_download_dir(&next);
+                                            dl_dir_write.update(cx, |this, cx| {
+                                                this.download_dir = next.clone();
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(default_download_dir()),
+                                )
+                                .description("Folder path where downloaded videos are saved (defaults to ~/Downloads/RustyTube)."),
+                            ),
+                    ),
             ])
             .into_any_element()
     }
@@ -4090,8 +4014,8 @@ impl Render for YouTubeApp {
             .when(self.show_save_playlist_modal, |this| {
                 this.child(self.render_save_playlist_modal(cx))
             })
-            .when(self.show_download_wip_modal, |this| {
-                this.child(self.render_download_wip_modal(cx))
+            .when(self.download_modal.is_some(), |this| {
+                this.child(self.render_download_modal(cx))
             })
             .when_some(self.video_context_menu.clone(), |this, menu| {
                 this.child(self.render_video_context_menu(&menu, window, cx))
