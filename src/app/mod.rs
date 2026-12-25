@@ -5271,7 +5271,7 @@ impl Render for YouTubeApp {
                     .overflow_hidden()
                     .child({
                         let hidden = if let Some(started) = self.route_entrance {
-                            let span = 0.22_f32;
+                            let span = 0.16_f32;
                             let elapsed = started.elapsed().as_secs_f32();
                             if elapsed < span {
                                 window.request_animation_frame();
@@ -5287,8 +5287,7 @@ impl Render for YouTubeApp {
                         div()
                             .size_full()
                             .opacity((1.0 - hidden).clamp(0.0, 1.0))
-                            .pt(px(14.0 * hidden))
-                            .px(px(10.0 * hidden))
+                            .pt(px(8.0 * hidden))
                             .child(content)
                     })
                     .child(self.swipe_cue.clone()),
