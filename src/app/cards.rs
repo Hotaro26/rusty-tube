@@ -4,7 +4,7 @@ use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt as _};
 use gpui_kit::{
-    AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    AnyElement, Hsla, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
     RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
     Window, div, img, prelude::FluentBuilder as _, px, rgb, svg,
 };
@@ -20,6 +20,7 @@ pub fn render_grid_video_card<F>(
     card_width: f32,
     thumbnail: Option<&Arc<RenderImage>>,
     avatar: Option<&Arc<RenderImage>>,
+    hover_color: Option<Hsla>,
     on_open: F,
     on_right_click: Option<RightClickHandler>,
     on_channel_click: Option<ChannelClickHandler>,
@@ -41,16 +42,20 @@ where
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "Y".to_string());
 
+    let hover_bg = hover_color
+        .map(|c| c.opacity(0.22))
+        .unwrap_or_else(|| cx.theme().secondary.opacity(0.45));
+
     div()
         .id(id)
         .flex()
         .flex_col()
-        .gap_2p5()
+        .gap_2()
         .w(px(card_width))
         .cursor_pointer()
         .rounded(px(12.))
         .p_1()
-        .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(on_open)
         .when_some(on_right_click, |d, cb| {
             d.on_mouse_down(gpui_kit::MouseButton::Right, move |ev, w, cx| {
@@ -242,6 +247,7 @@ pub fn render_compact_video_row<F>(
     video: &VideoSummary,
     thumbnail: Option<&Arc<RenderImage>>,
     large: bool,
+    hover_color: Option<Hsla>,
     on_open: F,
     on_right_click: Option<RightClickHandler>,
     cx: &gpui_kit::App,
@@ -256,6 +262,10 @@ where
     let duration = video.duration.clone();
     let is_live = is_video_live(video);
 
+    let hover_bg = hover_color
+        .map(|c| c.opacity(0.22))
+        .unwrap_or_else(|| cx.theme().secondary.opacity(0.45));
+
     div()
         .id(id)
         .flex()
@@ -265,7 +275,7 @@ where
         .p_1p5()
         .rounded(cx.theme().radius_lg)
         .cursor_pointer()
-        .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+        .hover(move |s| s.bg(hover_bg))
         .on_click(on_open)
         .when_some(on_right_click, |d, cb| {
             d.on_mouse_down(gpui_kit::MouseButton::Right, move |ev, w, cx| {

@@ -506,6 +506,7 @@ fn run_mpv_worker(
         let mut size_arr: [c_int; 2] = [RENDER_WIDTH as c_int, RENDER_HEIGHT as c_int];
         let mut pending_audio_url: Option<String> = None;
         let mut pending_seek_secs: Option<f64> = None;
+        let mut active_seek_target: Option<(f64, std::time::Instant)> = None;
         let mut active_epoch: u64 = 0;
         let mut file_loaded = false;
         let mut user_muted = initial_muted;
@@ -533,6 +534,7 @@ fn run_mpv_worker(
                         frames_since_unbuffer = 0;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
+                        active_seek_target = None;
                         let ua = user_agent_for_stream_url(&video_url);
                         set_opt(mpv, "user-agent", ua);
                         set_prop_str(mpv, "user-agent", ua);
@@ -549,6 +551,7 @@ fn run_mpv_worker(
                         pending_pause.store(-1, Ordering::Release);
                     }
                     PlayerCommand::Seek(secs) => {
+                        active_seek_target = Some((secs, std::time::Instant::now()));
                         let target = format!("{secs:.3}");
                         run_cmd(mpv, &["seek", &target, "absolute"]);
                     }
@@ -574,6 +577,7 @@ fn run_mpv_worker(
                         frames_since_unbuffer = 0;
                         pending_audio_url = None;
                         pending_seek_secs = None;
+                        active_seek_target = None;
                         run_cmd(mpv, &["stop"]);
                     }
                     PlayerCommand::Shutdown => break 'main,
@@ -752,7 +756,18 @@ fn run_mpv_worker(
                     }
                     g.is_loading = frames_rendered_since_load == 0;
                     g.is_buffering = paused_for_cache || seeking;
-                    g.position_secs = pos;
+                    if let Some((target_secs, started)) = active_seek_target {
+                        if (!seeking && (pos - target_secs).abs() < 2.0)
+                            || started.elapsed() >= Duration::from_millis(1200)
+                        {
+                            active_seek_target = None;
+                            g.position_secs = pos;
+                        } else {
+                            g.position_secs = target_secs;
+                        }
+                    } else {
+                        g.position_secs = pos;
+                    }
                     g.duration_secs = dur;
                     g.buffered_secs = buffered.max(pos);
                 }

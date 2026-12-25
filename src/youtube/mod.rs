@@ -157,7 +157,7 @@ pub struct YouTubeService {
     client: Arc<RwLock<Option<Arc<Innertube>>>>,
     anon_client: Arc<RwLock<Option<Arc<Innertube>>>>,
     http: reqwest::Client,
-    image_cache: Arc<Mutex<HashMap<String, Arc<RenderImage>>>>,
+    image_cache: Arc<Mutex<HashMap<String, (Arc<RenderImage>, Option<gpui_kit::Hsla>)>>>,
     channel_avatar_urls: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 
@@ -678,7 +678,7 @@ impl YouTubeService {
 
             {
                 let guard = img_cache.lock().await;
-                if let Some(existing) = guard.get(&url) {
+                if let Some((existing, _)) = guard.get(&url) {
                     return Ok(Some(existing.clone()));
                 }
             }
@@ -692,7 +692,7 @@ impl YouTubeService {
             }
             let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
             let mut guard = img_cache.lock().await;
-            guard.insert(url, render_img.clone());
+            guard.insert(url, (render_img.clone(), None));
             Ok(Some(render_img))
         })
     }
@@ -1732,6 +1732,13 @@ impl YouTubeService {
     }
 
     pub fn fetch_image_blocking(&self, url: String) -> Result<Arc<RenderImage>> {
+        self.fetch_image_with_color_blocking(url).map(|(img, _)| img)
+    }
+
+    pub fn fetch_image_with_color_blocking(
+        &self,
+        url: String,
+    ) -> Result<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
         let cache = self.image_cache.clone();
         let http = self.http.clone();
         self.runtime.block_on(async move {
@@ -1753,6 +1760,7 @@ impl YouTubeService {
 
             let decoded = image::load_from_memory(&bytes).context("Failed to decode image")?;
             let mut rgba = decoded.to_rgba8();
+            let accent = extract_hover_color(&rgba);
             // GPUI RenderImage expects BGRA pixel layout.
             for px in rgba.pixels_mut() {
                 px.0.swap(0, 2);
@@ -1760,8 +1768,9 @@ impl YouTubeService {
             let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
 
             let mut guard = cache.lock().await;
-            guard.insert(url, render_img.clone());
-            Ok(render_img)
+            let entry = (render_img, accent);
+            guard.insert(url, entry.clone());
+            Ok(entry)
         })
     }
 
@@ -2409,6 +2418,70 @@ pub fn pick_preferred_audio_track<'a>(
             l.contains(lang_keyword) || l.starts_with(app_lang)
         })
         .or_else(|| tracks.first())
+}
+
+fn extract_hover_color(rgba: &image::RgbaImage) -> Option<gpui_kit::Hsla> {
+    let mut best_score = -1.0_f32;
+    let mut best_hsl: Option<(f32, f32, f32)> = None;
+    let mut r_sum = 0.0_f32;
+    let mut g_sum = 0.0_f32;
+    let mut b_sum = 0.0_f32;
+    let mut count = 0.0_f32;
+
+    for px in rgba.pixels().step_by(23) {
+        let [r, g, b, a] = px.0;
+        if a < 128 {
+            continue;
+        }
+        let rf = r as f32 / 255.0;
+        let gf = g as f32 / 255.0;
+        let bf = b as f32 / 255.0;
+        r_sum += rf;
+        g_sum += gf;
+        b_sum += bf;
+        count += 1.0;
+
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        let l = (max + min) * 0.5;
+        if !(0.08..=0.90).contains(&l) {
+            continue;
+        }
+        let d = max - min;
+        if d <= 0.001 {
+            continue;
+        }
+        let s = if l > 0.5 {
+            d / (2.0 - max - min)
+        } else {
+            d / (max + min)
+        };
+        let mut h = if (max - rf).abs() < 1e-6 {
+            (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+        } else if (max - gf).abs() < 1e-6 {
+            (bf - rf) / d + 2.0
+        } else {
+            (rf - gf) / d + 4.0
+        };
+        h /= 6.0;
+
+        let score = s * 2.0 + (0.45 - (l - 0.48).abs());
+        if score > best_score {
+            best_score = score;
+            best_hsl = Some((h, s, l));
+        }
+    }
+
+    if let Some((h, s, l)) = best_hsl {
+        let light_s = s.clamp(0.32, 0.72);
+        let light_l = (l + 0.20).clamp(0.50, 0.74);
+        return Some(gpui_kit::hsla(h, light_s, light_l, 1.0));
+    }
+    if count > 0.0 {
+        let avg_l = ((r_sum + g_sum + b_sum) / (3.0 * count) + 0.25).clamp(0.50, 0.72);
+        return Some(gpui_kit::hsla(0.0, 0.0, avg_l, 1.0));
+    }
+    None
 }
 
 fn normalize_url(url: &str) -> String {

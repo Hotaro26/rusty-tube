@@ -30,7 +30,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode};
 use gpui_kit::{
     AnyElement, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, NavigationDirection,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, NavigationDirection,
     ObjectFit, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollEvent, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
     Task, Window, div, img, point, prelude::FluentBuilder as _, px, relative, rgb,
@@ -201,6 +201,7 @@ pub struct YouTubeApp {
     pub show_notifications_button: bool,
     pub show_scrollbars: bool,
     pub show_skeletons: bool,
+    pub dynamic_hover_color: bool,
     pub menu_glass_effect: bool,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
@@ -243,6 +244,7 @@ pub struct YouTubeApp {
     pub saved_video_playlists: HashMap<String, HashSet<String>>,
     pub pending_watch_sub_status: HashMap<String, bool>,
     pub thumbnails: HashMap<String, Arc<RenderImage>>,
+    pub thumbnail_colors: HashMap<String, Hsla>,
     pub channel_avatars: HashMap<String, Arc<RenderImage>>,
     loading_thumbs: HashSet<String>,
     loading_channel_avatars: HashSet<String>,
@@ -640,6 +642,7 @@ impl YouTubeApp {
             show_notifications_button: load_saved_bool("show_notifications_button", true),
             show_scrollbars: load_saved_bool("show_scrollbars", true),
             show_skeletons: saved_show_skeletons,
+            dynamic_hover_color: load_saved_bool("dynamic_hover_color", true),
             menu_glass_effect: load_saved_bool("menu_glass_effect", true),
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
                 "glass" => PlayerUiBg::Glass,
@@ -698,6 +701,7 @@ impl YouTubeApp {
             saved_video_playlists: HashMap::new(),
             pending_watch_sub_status: HashMap::new(),
             thumbnails: HashMap::new(),
+            thumbnail_colors: HashMap::new(),
             channel_avatars: HashMap::new(),
             loading_thumbs: HashSet::new(),
             loading_channel_avatars: HashSet::new(),
@@ -2679,6 +2683,17 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn video_hover_color(&self, video: &VideoSummary) -> Option<Hsla> {
+        if !self.dynamic_hover_color {
+            return None;
+        }
+        video
+            .thumbnail_url
+            .as_ref()
+            .and_then(|u| self.thumbnail_colors.get(u))
+            .copied()
+    }
+
     fn enqueue_image(&mut self, url: String, cx: &mut Context<Self>) {
         if self.thumbnails.contains_key(&url) || self.loading_thumbs.contains(&url) {
             return;
@@ -2688,12 +2703,15 @@ impl YouTubeApp {
         cx.spawn(async move |this, cx| {
             let url_bg = url.clone();
             let res = cx
-                .background_spawn(async move { yt.fetch_image_blocking(url_bg) })
+                .background_spawn(async move { yt.fetch_image_with_color_blocking(url_bg) })
                 .await;
 
             this.update(cx, |app, cx| {
                 app.loading_thumbs.remove(&url);
-                if let Ok(img) = res {
+                if let Ok((img, color)) = res {
+                    if let Some(c) = color {
+                        app.thumbnail_colors.insert(url.clone(), c);
+                    }
                     app.thumbnails.insert(url, img);
                     cx.notify();
                 }
@@ -3542,6 +3560,7 @@ impl YouTubeApp {
                         .flex()
                         .flex_row()
                         .flex_wrap()
+                        .items_start()
                         .gap_4()
                         .children(self.feed_videos.iter().map(|video| {
                             let thumb = video
@@ -3560,6 +3579,7 @@ impl YouTubeApp {
                                 });
                             let v = video.clone();
                             let v_rc = video.clone();
+                            let hover_c = self.video_hover_color(video);
                             let ch_click = video.channel_id.clone().map(|cid| {
                                 let cname = video.author.clone();
                                 let cav = video.avatar_url.clone();
@@ -3577,6 +3597,7 @@ impl YouTubeApp {
                                 card_w,
                                 thumb,
                                 avatar,
+                                hover_c,
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_video(v.clone(), window, cx);
                                 }),
@@ -3883,6 +3904,7 @@ impl YouTubeApp {
                                     });
                                 let v = video.clone();
                                 let v_rc = video.clone();
+                                let hover_c = self.video_hover_color(video);
                                 let ch_click = video.channel_id.clone().map(|cid| {
                                     let cname = video.author.clone();
                                     let cav = video.avatar_url.clone();
@@ -3900,6 +3922,7 @@ impl YouTubeApp {
                                     card_w,
                                     thumb,
                                     avatar,
+                                    hover_c,
                                     cx.listener(move |this, _, window, cx| {
                                         this.open_video(v.clone(), window, cx);
                                     }),
@@ -4110,6 +4133,7 @@ impl YouTubeApp {
                         .flex()
                         .flex_row()
                         .flex_wrap()
+                        .items_start()
                         .gap_4()
                         .children((0..8).map(|i| render_grid_skeleton_card(800 + i, card_w, cx))),
                 )
@@ -4153,11 +4177,13 @@ impl YouTubeApp {
                                             .and_then(|u| self.thumbnails.get(u));
                                         let v = video.clone();
                                         let v_rc = video.clone();
+                                        let hover_c = self.video_hover_color(video);
                                         render_grid_video_card(
                                             video,
                                             card_w,
                                             thumb,
                                             av,
+                                            hover_c,
                                             cx.listener(move |this, _, window, cx| {
                                                 this.open_video(v.clone(), window, cx);
                                             }),
@@ -4226,6 +4252,7 @@ impl YouTubeApp {
                         .flex()
                         .flex_row()
                         .flex_wrap()
+                        .items_start()
                         .gap_4()
                         .children(self.history.iter().map(|video| {
                             let thumb = video
@@ -4244,6 +4271,7 @@ impl YouTubeApp {
                                 });
                             let v = video.clone();
                             let v_rc = video.clone();
+                            let hover_c = self.video_hover_color(video);
                             let ch_click = video.channel_id.clone().map(|cid| {
                                 let cname = video.author.clone();
                                 let cav = video.avatar_url.clone();
@@ -4261,6 +4289,7 @@ impl YouTubeApp {
                                 card_w,
                                 thumb,
                                 avatar,
+                                hover_c,
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_video(v.clone(), window, cx);
                                 }),
@@ -4346,11 +4375,13 @@ impl YouTubeApp {
                                         .and_then(|u| self.thumbnails.get(u));
                                     let v = video.clone();
                                     let v_rc = video.clone();
+                                    let hover_c = self.video_hover_color(video);
                                     render_compact_video_row(
                                         "search-row",
                                         video,
                                         thumb,
                                         true,
+                                        hover_c,
                                         cx.listener(move |this, _, window, cx| {
                                             this.open_video(v.clone(), window, cx);
                                         }),
@@ -4735,11 +4766,13 @@ impl YouTubeApp {
                                         .as_ref()
                                         .and_then(|u| self.thumbnails.get(u));
                                     let v = video.clone();
+                                    let hover_c = self.video_hover_color(video);
                                     render_compact_video_row(
                                         "quick-search",
                                         video,
                                         thumb,
                                         false,
+                                        hover_c,
                                         cx.listener(move |this, _, window, cx| {
                                             this.show_quick_search = false;
                                             this.focus_handle.focus(window, cx);
@@ -6034,6 +6067,29 @@ impl YouTubeApp {
                                             }),
                                     )
                             }))
+                            .item(
+                                SettingItem::new(
+                                    "Dynamic Hover Color",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).dynamic_hover_color
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("dynamic_hover_color", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.dynamic_hover_color = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Extract a lighter accent color from each video thumbnail for hover highlights."),
+                            )
                             .item(SettingItem::render(move |_, _, cx| {
                                 let cur_scale = scale_app.read(cx).ui_scale;
                                 div()

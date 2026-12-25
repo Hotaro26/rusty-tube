@@ -2028,6 +2028,7 @@ impl YouTubeApp {
                     .thumbnail_url
                     .as_ref()
                     .and_then(|u| self.thumbnails.get(u));
+                let hover_c = self.video_hover_color(video);
                 let v = video.clone();
                 let v_rc = video.clone();
                 render_compact_video_row(
@@ -2035,6 +2036,7 @@ impl YouTubeApp {
                     video,
                     thumb,
                     false,
+                    hover_c,
                     cx.listener(move |this, _, window, cx| {
                         this.open_video(v.clone(), window, cx);
                     }),

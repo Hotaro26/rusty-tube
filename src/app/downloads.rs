@@ -1705,11 +1705,13 @@ impl YouTubeApp {
                             let item_play = item.clone();
                             let item_id_ctx = item.id.clone();
                             let v_rc = summary.clone();
+                            let hover_c = self.video_hover_color(&summary);
                             render_grid_video_card(
                                 &summary,
                                 card_w,
                                 thumb,
                                 avatar,
+                                hover_c,
                                 cx.listener(move |this, _, window, cx| {
                                     this.play_downloaded_video(&item_play, window, cx);
                                 }),
