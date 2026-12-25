@@ -1109,7 +1109,11 @@ impl YouTubeApp {
                         Button::new("toggle-sidebar")
                             .ghost()
                             .small()
-                            .icon(LucideIcon::Menu)
+                            .icon(if self.sidebar_collapsed {
+                                LucideIcon::PanelLeftOpen
+                            } else {
+                                LucideIcon::PanelLeftClose
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_collapsed = !this.sidebar_collapsed;
                                 cx.notify();
@@ -2125,7 +2129,20 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_quick_search_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_quick_search_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target_p = if self.show_quick_search { 1.0_f32 } else { 0.0_f32 };
+        let anim_p = gpui_kit::base::spring(
+            "quick-search-modal-anim",
+            target_p,
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+        if anim_p <= 0.01 {
+            return div().into_any_element();
+        }
+        let top_pad = px(56.0 + 28.0 * anim_p);
+
         div()
             .id("quick-search-backdrop")
             .absolute()
@@ -2133,8 +2150,8 @@ impl YouTubeApp {
             .flex()
             .items_start()
             .justify_center()
-            .pt(px(84.))
-            .bg(rgb(0x000000).opacity(0.68))
+            .pt(top_pad)
+            .bg(rgb(0x000000).opacity(0.62 * anim_p))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_quick_search = false;
                 cx.notify();
@@ -2147,10 +2164,10 @@ impl YouTubeApp {
                     .w(px(620.))
                     .max_h(px(500.))
                     .rounded(px(16.))
-                    .bg(cx.theme().popover.opacity(0.86))
+                    .bg(cx.theme().popover.opacity(0.88 * anim_p))
                     .shadow_xl()
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(rgb(0xffffff).opacity(0.14 * anim_p))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
@@ -2843,9 +2860,7 @@ impl Render for YouTubeApp {
                 .child(self.render_notifications_sidebar(window, cx))
             }),
             )
-            .when(self.show_quick_search, |this| {
-                this.child(self.render_quick_search_modal(cx))
-            })
+            .child(self.render_quick_search_modal(window, cx))
             .when(
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),
                 |this| this.child(self.render_miniplayer(window, cx)),
