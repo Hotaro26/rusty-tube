@@ -318,6 +318,7 @@ impl YouTubeApp {
         div()
             .id("youtube-player-box")
             .relative()
+            .flex_shrink_0()
             .w_full()
             .when_some(height, |s, h| s.h(h))
             .when(height.is_none(), |s| s.h_full())
