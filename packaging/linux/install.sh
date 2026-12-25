@@ -22,7 +22,9 @@ if [[ -f "${ICON_SVG_SRC}" ]]; then
   install -m 644 "${ICON_SVG_SRC}" "${HOME}/.local/share/icons/hicolor/scalable/apps/com.hotaro26.rustytube.svg"
 fi
 if [[ -f "${DESKTOP_SRC}" ]]; then
-  install -m 644 "${DESKTOP_SRC}" "${HOME}/.local/share/applications/com.hotaro26.rustytube.desktop"
+  sed "s|^Exec=youtube-gpui$|Exec=${HOME}/.local/bin/youtube-gpui|" "${DESKTOP_SRC}" \
+    > "${HOME}/.local/share/applications/com.hotaro26.rustytube.desktop"
+  chmod 644 "${HOME}/.local/share/applications/com.hotaro26.rustytube.desktop"
 fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
