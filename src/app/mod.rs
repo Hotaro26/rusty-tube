@@ -2275,11 +2275,13 @@ impl YouTubeApp {
             .left(px(cur_x.clamp(8.0, (vp_w - card_w - 8.0).max(8.0))))
             .top(px(cur_y.clamp(8.0, (vp_h - card_h - 8.0).max(8.0))))
             .w(px(card_w))
+            .max_w(px(card_w))
             .flex()
             .flex_col()
             .rounded(px(12.))
             .overflow_hidden()
             .bg(cx.theme().popover)
+            .shadow_xl()
             .border_1()
             .border_color(cx.theme().border)
             .on_mouse_down(
@@ -2296,9 +2298,15 @@ impl YouTubeApp {
                     .relative()
                     .w_full()
                     .h(px(191.))
+                    .overflow_hidden()
                     .bg(rgb(0x0f0f0f))
                     .when_some(snap.frame.clone(), |this, frame| {
-                        this.child(img(frame).size_full().object_fit(ObjectFit::Cover))
+                        this.child(
+                            img(frame)
+                                .size_full()
+                                .rounded_t(px(11.))
+                                .object_fit(ObjectFit::Cover),
+                        )
                     })
                     .child(
                         div()
@@ -2445,18 +2453,26 @@ impl YouTubeApp {
                             ),
                     ),
             )
-            // Thin bottom progress bar
+            // Thin bottom progress bar (caged inside rounded card)
             .child(
                 div()
                     .w_full()
-                    .h(px(3.))
-                    .overflow_hidden()
-                    .bg(cx.theme().secondary)
+                    .px_2p5()
+                    .pb_2()
                     .child(
                         div()
-                            .h_full()
-                            .w(relative(progress))
-                            .bg(rgb(0xff0033)),
+                            .w_full()
+                            .h(px(3.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(cx.theme().secondary)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(relative(progress))
+                                    .bg(rgb(0xff0033)),
+                            ),
                     ),
             )
             .into_any_element()
