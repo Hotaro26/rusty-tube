@@ -505,6 +505,7 @@ fn run_mpv_worker(
         let mut user_muted = initial_muted;
         let mut temp_muted_for_frame = false;
         let mut frames_rendered_since_load: u32 = 0;
+        let mut frames_since_unbuffer: u32 = 0;
 
         'main: loop {
             while let Ok(cmd) = rx.try_recv() {
@@ -519,6 +520,7 @@ fn run_mpv_worker(
                         file_loaded = false;
                         temp_muted_for_frame = true;
                         frames_rendered_since_load = 0;
+                        frames_since_unbuffer = 0;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
                         let ua = user_agent_for_stream_url(&video_url);
@@ -559,6 +561,7 @@ fn run_mpv_worker(
                         file_loaded = false;
                         temp_muted_for_frame = false;
                         frames_rendered_since_load = 0;
+                        frames_since_unbuffer = 0;
                         pending_audio_url = None;
                         pending_seek_secs = None;
                         run_cmd(mpv, &["stop"]);
@@ -674,6 +677,7 @@ fn run_mpv_worker(
                                 g.is_loading = false;
                             }
                             frames_rendered_since_load = frames_rendered_since_load.saturating_add(1);
+                            frames_since_unbuffer = frames_since_unbuffer.saturating_add(1);
                         }
                     }
                 }
@@ -688,19 +692,41 @@ fn run_mpv_worker(
             let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
             let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
 
+            let buffer_ahead = (buffered - pos).max(0.0);
             if (paused_for_cache || seeking) && file_loaded && !temp_muted_for_frame {
+                tracing::info!(
+                    paused_for_cache,
+                    seeking,
+                    pos,
+                    buffered,
+                    buffer_ahead,
+                    frames = frames_rendered_since_load,
+                    "mpv re-muting audio while buffering/seeking"
+                );
                 temp_muted_for_frame = true;
+                frames_since_unbuffer = 0;
                 set_prop_flag(mpv, "mute", true);
             } else if temp_muted_for_frame
                 && file_loaded
                 && active_epoch == playback_epoch.load(Ordering::Acquire)
                 && frames_rendered_since_load >= 8
+                && frames_since_unbuffer >= 4
                 && !paused_for_cache
                 && !seeking
                 && !paused
                 && pos > 0.15
-                && (buffered >= 0.8 || (dur > 0.0 && pos + 0.6 >= dur))
+                && (buffer_ahead >= 0.8 || (dur > 0.0 && pos + 0.6 >= dur))
             {
+                tracing::info!(
+                    pos,
+                    dur,
+                    buffered,
+                    buffer_ahead,
+                    frames = frames_rendered_since_load,
+                    frames_since_unbuffer,
+                    user_muted,
+                    "mpv unmuting audio after video frames and buffer ready"
+                );
                 temp_muted_for_frame = false;
                 set_prop_flag(mpv, "mute", user_muted);
             }

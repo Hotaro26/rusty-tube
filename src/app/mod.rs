@@ -179,6 +179,7 @@ pub struct YouTubeApp {
     stream_fallback_attempted: bool,
     fast_stream_started: bool,
     buffering_since: Option<std::time::Instant>,
+    last_quality_step_down: Option<std::time::Instant>,
     pub auto_hide_controls: bool,
     pub auto_hide_delay_secs: f32,
     pub auto_hide_slider: Entity<SliderState>,
@@ -233,6 +234,7 @@ pub struct YouTubeApp {
     pub subscribed_channels: HashSet<String>,
     pub liked_videos: HashSet<String>,
     pub saved_video_playlists: HashMap<String, HashSet<String>>,
+    pub pending_watch_sub_status: HashMap<String, bool>,
     pub thumbnails: HashMap<String, Arc<RenderImage>>,
     pub channel_avatars: HashMap<String, Arc<RenderImage>>,
     loading_thumbs: HashSet<String>,
@@ -473,15 +475,21 @@ impl YouTubeApp {
                             });
                         }
 
-                        // Auto quality adaptive step-down if buffering/stalling persists
+                        // Auto quality adaptive step-down if genuine mid-playback buffering persists
+                        let cooldown_ok = app
+                            .last_quality_step_down
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
                         if app.default_quality_pref == "auto"
                             && !app.manual_quality_override
                             && matches!(app.route, Route::Watch(_))
                             && !app.watch_loading
+                            && !app.is_seeking
+                            && !snap.is_loading
+                            && cooldown_ok
                         {
-                            if snap.is_buffering || (snap.is_loading && !snap.is_playing) {
+                            if snap.is_buffering {
                                 let since = *app.buffering_since.get_or_insert_with(std::time::Instant::now);
-                                if since.elapsed() >= Duration::from_millis(2500) {
+                                if since.elapsed() >= Duration::from_millis(6000) {
                                     app.buffering_since = None;
                                     app.step_down_auto_quality(cx);
                                 }
@@ -650,6 +658,7 @@ impl YouTubeApp {
             stream_fallback_attempted: false,
             fast_stream_started: false,
             buffering_since: None,
+            last_quality_step_down: None,
             auto_hide_controls: saved_auto_hide,
             auto_hide_delay_secs: saved_auto_hide_delay,
             auto_hide_slider,
@@ -720,6 +729,7 @@ impl YouTubeApp {
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
             saved_video_playlists: HashMap::new(),
+            pending_watch_sub_status: HashMap::new(),
             thumbnails: HashMap::new(),
             channel_avatars: HashMap::new(),
             loading_thumbs: HashSet::new(),
@@ -1907,6 +1917,7 @@ impl YouTubeApp {
         self.stream_fallback_attempted = false;
         self.fast_stream_started = false;
         self.buffering_since = None;
+        self.last_quality_step_down = None;
         self.last_player_activity = std::time::Instant::now();
         self.controls_auto_hidden = false;
 
@@ -2021,6 +2032,15 @@ impl YouTubeApp {
                             .unwrap_or_else(|| "Original".to_string());
                         app.selected_caption_lang =
                             watch.caption_tracks.first().map(|t| t.name.clone());
+                        if let Some(subbed) = app.pending_watch_sub_status.remove(&watch.detail.video_id) {
+                            if !watch.detail.channel_id.is_empty() {
+                                if subbed {
+                                    app.subscribed_channels.insert(watch.detail.channel_id.clone());
+                                } else {
+                                    app.subscribed_channels.remove(&watch.detail.channel_id);
+                                }
+                            }
+                        }
                         app.watch_data = Some(watch);
                     }
                     Err(e) => {
@@ -2102,9 +2122,13 @@ impl YouTubeApp {
                             } else {
                                 app.subscribed_channels.remove(&watch.detail.channel_id);
                             }
+                        } else {
+                            app.pending_watch_sub_status
+                                .insert(expected_vid.clone(), status.is_subscribed);
                         }
-                    } else if matches!(&app.route, Route::Watch(cur) if *cur == expected_vid) {
-                        // Store channel subscription once watch_data lands if needed
+                    } else {
+                        app.pending_watch_sub_status
+                            .insert(expected_vid.clone(), status.is_subscribed);
                         if let Some(h) = app.history.iter().find(|v| v.video_id == expected_vid) {
                             if let Some(cid) = &h.channel_id {
                                 if status.is_subscribed {
@@ -2217,17 +2241,23 @@ impl YouTubeApp {
         let Some(watch) = &self.watch_data else {
             return;
         };
-        let Some(cur_idx) = watch
+        let Some(cur) = watch
             .stream_options
             .iter()
-            .position(|o| o.label == self.selected_quality)
+            .find(|o| o.label == self.selected_quality)
         else {
             return;
         };
-        if cur_idx + 1 >= watch.stream_options.len() {
+        let cur_height = cur.height;
+        let Some(next) = watch
+            .stream_options
+            .iter()
+            .find(|o| o.height < cur_height)
+            .cloned()
+        else {
             return;
-        }
-        let next = watch.stream_options[cur_idx + 1].clone();
+        };
+        self.last_quality_step_down = Some(std::time::Instant::now());
         self.selected_quality = next.label.clone();
         let audio = if next.is_muxed {
             None

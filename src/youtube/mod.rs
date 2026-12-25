@@ -359,6 +359,13 @@ impl YouTubeService {
                 })
                 .collect();
 
+            tracing::info!(
+                videos = videos.len(),
+                signed_in = is_signed_in,
+                fresh,
+                "Fetched home feed from YouTube"
+            );
+
             // Unauthenticated YouTube home feed often returns 0 videos;
             // fall back to Trending (using server-provided Trending tabs as chips).
             if videos.is_empty() && params.is_none() {
@@ -1619,12 +1626,14 @@ impl YouTubeService {
         video_id: String,
     ) -> Result<WatchAccountStatus> {
         let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let client = client_lock
-                .read()
-                .await
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("Not signed in"))?;
+            let has_cookie = cookie_lock.read().await.is_some();
+            if !has_cookie {
+                tracing::info!(video_id = %video_id, "fetch_watch_account_status skipped: no cookie");
+                return Err(anyhow::anyhow!("Not signed in"));
+            }
+            let client = Self::innertube(&client_lock, &cookie_lock).await?;
 
             let next_payload = serde_json::json!({
                 "videoId": video_id,
@@ -1643,15 +1652,43 @@ impl YouTubeService {
             );
 
             let mut status = WatchAccountStatus::default();
-            if let Ok(resp) = next_res {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    extract_watch_account_flags(&val, &mut status);
+            match next_res {
+                Ok(resp) => {
+                    let http_status = resp.status();
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(val) => {
+                            extract_watch_account_flags(&val, &mut status);
+                            tracing::info!(
+                                video_id = %video_id,
+                                http_status = %http_status,
+                                is_liked = status.is_liked,
+                                is_subscribed = status.is_subscribed,
+                                has_framework_updates = val.get("frameworkUpdates").is_some(),
+                                "fetch_watch_account_status /next parsed"
+                            );
+                        }
+                        Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /next json error: {e}"),
+                    }
                 }
+                Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /next request error: {e}"),
             }
-            if let Ok(resp) = pl_res {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    extract_saved_playlists(&val, &mut status.saved_playlist_ids);
+            match pl_res {
+                Ok(resp) => {
+                    let http_status = resp.status();
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(val) => {
+                            extract_saved_playlists(&val, &mut status.saved_playlist_ids);
+                            tracing::info!(
+                                video_id = %video_id,
+                                http_status = %http_status,
+                                saved_count = status.saved_playlist_ids.len(),
+                                "fetch_watch_account_status /playlist/get_add_to_playlist parsed"
+                            );
+                        }
+                        Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /playlist json error: {e}"),
+                    }
                 }
+                Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /playlist request error: {e}"),
             }
             Ok(status)
         })
@@ -1717,6 +1754,16 @@ fn extract_watch_account_flags(v: &serde_json::Value, out: &mut WatchAccountStat
                     .and_then(|x| x.as_bool())
                 {
                     out.is_subscribed = b;
+                }
+            }
+            if let Some(sub_entity) = map.get("subscriptionStateEntity") {
+                if let Some(b) = sub_entity.get("subscribed").and_then(|x| x.as_bool()) {
+                    out.is_subscribed = b;
+                }
+            }
+            if let Some(like_entity) = map.get("likeStatusEntity") {
+                if like_entity.get("likeStatus").and_then(|s| s.as_str()) == Some("LIKE") {
+                    out.is_liked = true;
                 }
             }
             if let Some(like_btn) = map.get("likeButtonRenderer") {
