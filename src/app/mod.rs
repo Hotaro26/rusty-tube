@@ -164,6 +164,7 @@ pub struct YouTubeApp {
     pub subtitle_font_size: f32,
     pub subtitle_bg_enabled: bool,
     pub subtitle_bg_opacity: f32,
+    pub subtitle_position: String,
     pub subtitle_size_slider: Entity<SliderState>,
     pub subtitle_opacity_slider: Entity<SliderState>,
     pub show_quality_menu: bool,
@@ -225,6 +226,8 @@ pub struct YouTubeApp {
     loading_channel_avatars: HashSet<String>,
 
     pub account: Option<AccountProfile>,
+    pub saved_accounts: Vec<auth::SavedAccount>,
+    pub active_account_id: Option<String>,
     pub login_in_progress: bool,
     pub login_error: Option<String>,
     pub is_listening: bool,
@@ -253,12 +256,23 @@ pub struct YouTubeApp {
     last_frame_seq: u64,
     last_pos_tenths: u64,
     _player_poll_task: Task<()>,
+    _account_refresh_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl YouTubeApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let saved_cookie = auth::load_saved_cookie();
+        let accounts_store = auth::load_accounts_store();
+        let active_acc = accounts_store
+            .active_id
+            .as_ref()
+            .and_then(|id| accounts_store.accounts.iter().find(|a| &a.id == id))
+            .cloned()
+            .or_else(|| accounts_store.accounts.first().cloned());
+        let saved_cookie = active_acc
+            .as_ref()
+            .map(|a| a.cookie.clone())
+            .or_else(auth::load_saved_cookie);
         let has_saved_cookie = saved_cookie.is_some();
         let yt = Arc::new(
             YouTubeService::new(saved_cookie).expect("Failed to initialize YouTubeService"),
@@ -270,6 +284,7 @@ impl YouTubeApp {
         let saved_sub_size = load_saved_f32("subtitle_font_size", 15.0).clamp(12.0, 36.0);
         let saved_sub_bg = load_saved_bool("subtitle_bg_enabled", true);
         let saved_sub_opacity = load_saved_f32("subtitle_bg_opacity", 0.78).clamp(0.0, 1.0);
+        let saved_sub_position = load_saved_string("subtitle_position", "bottom");
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
@@ -477,6 +492,23 @@ impl YouTubeApp {
         focus_handle.focus(window, cx);
 
         let swipe_cue = cx.new(SwipeCue::new);
+        let account_refresh_task = cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(600))
+                    .await;
+                let ok = this
+                    .update_in(cx, |app, _, cx| {
+                        if app.account.is_some() || app.active_account_id.is_some() {
+                            app.refresh_account(cx);
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
         let swipe_sub = cx.subscribe_in(
             &swipe_cue,
             window,
@@ -531,6 +563,7 @@ impl YouTubeApp {
             subtitle_font_size: saved_sub_size,
             subtitle_bg_enabled: saved_sub_bg,
             subtitle_bg_opacity: saved_sub_opacity,
+            subtitle_position: saved_sub_position,
             subtitle_size_slider,
             subtitle_opacity_slider,
             show_quality_menu: false,
@@ -607,6 +640,8 @@ impl YouTubeApp {
             loading_thumbs: HashSet::new(),
             loading_channel_avatars: HashSet::new(),
             account: None,
+            saved_accounts: accounts_store.accounts,
+            active_account_id: accounts_store.active_id,
             login_in_progress: false,
             login_error: None,
             is_listening: false,
@@ -633,6 +668,7 @@ impl YouTubeApp {
             last_frame_seq: 0,
             last_pos_tenths: 0,
             _player_poll_task: poll_task,
+            _account_refresh_task: account_refresh_task,
             _subscriptions: vec![
                 search_sub,
                 quick_search_sub,
@@ -649,6 +685,21 @@ impl YouTubeApp {
             window.set_rem_size(px(16.0 * app.ui_scale));
         }
 
+        for acc in &app.saved_accounts.clone() {
+            if let Some(av_url) = &acc.avatar_url {
+                if let Some(cached) = auth::load_cached_avatar_image(&acc.id) {
+                    app.thumbnails.insert(av_url.clone(), cached);
+                } else {
+                    app.enqueue_image(av_url.clone(), cx);
+                }
+            }
+        }
+        if let Some(acc) = active_acc {
+            app.account = Some(AccountProfile {
+                name: acc.name.clone(),
+                avatar_url: acc.avatar_url.clone(),
+            });
+        }
         if has_saved_cookie {
             app.refresh_account(cx);
         }
@@ -730,15 +781,61 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn cache_account_avatar(
+        &mut self,
+        account_id: String,
+        url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let bytes_res = cx
+                .background_spawn(async move {
+                    let http = yt.http_client();
+                    yt.runtime().block_on(async move {
+                        let resp = http.get(&url).send().await.ok()?.error_for_status().ok()?;
+                        let bytes = resp.bytes().await.ok()?;
+                        Some((url, bytes.to_vec()))
+                    })
+                })
+                .await;
+            if let Some((url, bytes)) = bytes_res {
+                auth::save_cached_avatar_bytes(&account_id, &bytes);
+                if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                    let rgba = dyn_img.into_rgba8();
+                    let render_img = Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![
+                        image::Frame::new(rgba)
+                    ]));
+                    let _ = this.update(cx, |app, cx| {
+                        app.thumbnails.insert(url, render_img);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn refresh_account(&mut self, cx: &mut Context<Self>) {
         let yt = self.yt.clone();
+        let active_id = self.active_account_id.clone();
         let saved_av = auth::load_saved_avatar();
         if let Some(av) = &saved_av {
-            self.enqueue_image(av.clone(), cx);
-            self.account = Some(AccountProfile {
-                name: "YouTube Account".to_string(),
-                avatar_url: Some(av.clone()),
-            });
+            if let Some(aid) = &active_id {
+                if let Some(cached) = auth::load_cached_avatar_image(aid) {
+                    self.thumbnails.insert(av.clone(), cached);
+                } else {
+                    self.enqueue_image(av.clone(), cx);
+                }
+            } else {
+                self.enqueue_image(av.clone(), cx);
+            }
+            if self.account.is_none() {
+                self.account = Some(AccountProfile {
+                    name: "YouTube Account".to_string(),
+                    avatar_url: Some(av.clone()),
+                });
+            }
         }
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -749,8 +846,18 @@ impl YouTubeApp {
                     if profile.avatar_url.is_none() {
                         profile.avatar_url = saved_av.clone();
                     }
+                    let store = auth::update_active_account_meta(
+                        &profile.name,
+                        profile.avatar_url.as_deref(),
+                    );
+                    app.saved_accounts = store.accounts;
+                    app.active_account_id = store.active_id.clone();
                     if let Some(av) = &profile.avatar_url {
-                        app.enqueue_image(av.clone(), cx);
+                        if let Some(aid) = &store.active_id {
+                            app.cache_account_avatar(aid.clone(), av.clone(), cx);
+                        } else {
+                            app.enqueue_image(av.clone(), cx);
+                        }
                     }
                     app.account = Some(profile);
                     app.load_notifications(cx);
@@ -791,6 +898,14 @@ impl YouTubeApp {
     }
 
     pub fn start_webview_login(&mut self, cx: &mut Context<Self>) {
+        self.start_webview_login_with_mode(false, cx);
+    }
+
+    pub fn start_add_account_login(&mut self, cx: &mut Context<Self>) {
+        self.start_webview_login_with_mode(true, cx);
+    }
+
+    fn start_webview_login_with_mode(&mut self, fresh: bool, cx: &mut Context<Self>) {
         if self.login_in_progress {
             return;
         }
@@ -802,8 +917,8 @@ impl YouTubeApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    let (cookie, webview_avatar) = auth::launch_webview_login_blocking()?;
-                    let mut profile = yt.set_cookie_blocking(Some(cookie))?;
+                    let (cookie, webview_avatar) = auth::launch_webview_login_blocking(fresh)?;
+                    let mut profile = yt.set_cookie_blocking(Some(cookie.clone()))?;
                     if let Some(ref mut p) = profile {
                         if p.avatar_url.is_none() {
                             p.avatar_url = webview_avatar.clone();
@@ -814,17 +929,29 @@ impl YouTubeApp {
                             avatar_url: webview_avatar,
                         });
                     }
-                    Ok::<_, anyhow::Error>(profile)
+                    let name = profile
+                        .as_ref()
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "YouTube Account".to_string());
+                    let av = profile.as_ref().and_then(|p| p.avatar_url.clone());
+                    let store = auth::upsert_account(name, av, cookie);
+                    Ok::<_, anyhow::Error>((profile, store))
                 })
                 .await;
 
             this.update(cx, |app, cx| {
                 app.login_in_progress = false;
                 match res {
-                    Ok(profile) => {
+                    Ok((profile, store)) => {
+                        app.saved_accounts = store.accounts;
+                        app.active_account_id = store.active_id.clone();
                         if let Some(p) = &profile {
                             if let Some(av) = &p.avatar_url {
-                                app.enqueue_image(av.clone(), cx);
+                                if let Some(aid) = &app.active_account_id {
+                                    app.cache_account_avatar(aid.clone(), av.clone(), cx);
+                                } else {
+                                    app.enqueue_image(av.clone(), cx);
+                                }
                             }
                         }
                         app.account = profile.or_else(|| {
@@ -834,6 +961,8 @@ impl YouTubeApp {
                             })
                         });
                         app.login_error = None;
+                        app.notifications.clear();
+                        app.unseen_notifications_count = 0;
                         app.load_notifications(cx);
                         app.load_home_feed(None, cx);
                     }
@@ -848,7 +977,71 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn switch_account(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let Some((store, acc)) = auth::switch_active_account(&account_id) else {
+            return;
+        };
+        self.saved_accounts = store.accounts;
+        self.active_account_id = store.active_id;
+        self.account = Some(AccountProfile {
+            name: acc.name.clone(),
+            avatar_url: acc.avatar_url.clone(),
+        });
+        if let Some(av) = &acc.avatar_url {
+            if let Some(cached) = auth::load_cached_avatar_image(&acc.id) {
+                self.thumbnails.insert(av.clone(), cached);
+            } else {
+                self.cache_account_avatar(acc.id.clone(), av.clone(), cx);
+            }
+        }
+        self.notifications.clear();
+        self.unseen_notifications_count = 0;
+        self.user_playlists.clear();
+        self.show_toast(format!("Switched to {}", acc.name), cx);
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let cookie = acc.cookie;
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_spawn(async move { yt.set_cookie_blocking(Some(cookie)) })
+                .await;
+            this.update(cx, |app, cx| {
+                app.refresh_account(cx);
+                app.load_home_feed(None, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn remove_account(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let was_active = self.active_account_id.as_deref() == Some(account_id.as_str());
+        let (store, next_active) = auth::remove_saved_account(&account_id);
+        self.saved_accounts = store.accounts;
+        self.active_account_id = store.active_id;
+        if was_active {
+            if let Some(acc) = next_active {
+                self.switch_account(acc.id, cx);
+            } else {
+                self.sign_out(cx);
+            }
+        } else {
+            self.show_toast("Removed account", cx);
+            cx.notify();
+        }
+    }
+
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        if let Some(aid) = self.active_account_id.clone() {
+            let (store, next_active) = auth::remove_saved_account(&aid);
+            self.saved_accounts = store.accounts;
+            self.active_account_id = store.active_id;
+            if let Some(next) = next_active {
+                self.switch_account(next.id, cx);
+                return;
+            }
+        }
         let _ = auth::clear_cookie();
         let yt = self.yt.clone();
         self.account = None;
@@ -4253,35 +4446,67 @@ impl YouTubeApp {
                                                             .child("Sign in via WebView to load personalized feeds, playlists, and notifications."),
                                                     ),
                                             )
-                                            .child(if !is_signed_in {
-                                                Button::new("settings-login")
-                                                    .primary()
-                                                    .small()
-                                                    .loading(login_in_progress)
-                                                    .icon(LucideIcon::User)
-                                                    .label(if login_in_progress {
-                                                        "Signing in..."
-                                                    } else {
-                                                        "Sign in with YouTube"
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(!is_signed_in, |row| {
+                                                        row.child(
+                                                            Button::new("settings-login")
+                                                                .primary()
+                                                                .small()
+                                                                .loading(login_in_progress)
+                                                                .icon(LucideIcon::User)
+                                                                .label(if login_in_progress {
+                                                                    "Signing in..."
+                                                                } else {
+                                                                    "Sign in with YouTube"
+                                                                })
+                                                                .on_click({
+                                                                    let b = btn_app.clone();
+                                                                    move |_, _, cx| {
+                                                                        b.update(cx, |this, cx| {
+                                                                            this.start_webview_login(cx);
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
                                                     })
-                                                    .on_click(move |_, _, cx| {
-                                                        btn_app.update(cx, |this, cx| {
-                                                            this.start_webview_login(cx);
-                                                        });
-                                                    })
-                                                    .into_any_element()
-                                            } else {
-                                                Button::new("settings-logout")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Sign out")
-                                                    .on_click(move |_, _, cx| {
-                                                        btn_app.update(cx, |this, cx| {
-                                                            this.sign_out(cx);
-                                                        });
-                                                    })
-                                                    .into_any_element()
-                                            }),
+                                                    .when(is_signed_in, |row| {
+                                                        row.child(
+                                                            Button::new("settings-add-account")
+                                                                .outline()
+                                                                .small()
+                                                                .loading(login_in_progress)
+                                                                .icon(LucideIcon::Plus)
+                                                                .label("Add Account")
+                                                                .on_click({
+                                                                    let b = btn_app.clone();
+                                                                    move |_, _, cx| {
+                                                                        b.update(cx, |this, cx| {
+                                                                            this.start_add_account_login(cx);
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("settings-logout")
+                                                                .outline()
+                                                                .small()
+                                                                .label("Sign out")
+                                                                .on_click({
+                                                                    let b = btn_app.clone();
+                                                                    move |_, _, cx| {
+                                                                        b.update(cx, |this, cx| {
+                                                                            this.sign_out(cx);
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                    }),
+                                            ),
                                     )
                                     .when_some(login_error, |this, err| {
                                         this.child(
@@ -4291,6 +4516,117 @@ impl YouTubeApp {
                                                 .child(err),
                                         )
                                     })
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Saved Accounts")
+                            .item(SettingItem::render({
+                                let acc_list_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let app = acc_list_app.read(cx);
+                                    let accounts = app.saved_accounts.clone();
+                                    let active_id = app.active_account_id.clone();
+                                    if accounts.is_empty() {
+                                        return div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("No saved accounts yet. Sign in to add your first account.")
+                                            .into_any_element();
+                                    }
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .w_full()
+                                        .children(accounts.into_iter().enumerate().map(|(idx, acc)| {
+                                            let is_active = active_id.as_deref() == Some(acc.id.as_str());
+                                            let av = acc
+                                                .avatar_url
+                                                .as_ref()
+                                                .and_then(|u| app.thumbnails.get(u))
+                                                .cloned();
+                                            let init = acc
+                                                .name
+                                                .chars()
+                                                .next()
+                                                .map(|c| c.to_uppercase().to_string())
+                                                .unwrap_or_else(|| "U".to_string());
+                                            let switch_app = acc_list_app.clone();
+                                            let rem_app = acc_list_app.clone();
+                                            let switch_id = acc.id.clone();
+                                            let rem_id = acc.id.clone();
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .p_2()
+                                                .rounded(px(10.))
+                                                .bg(cx.theme().secondary.opacity(if is_active { 0.6 } else { 0.3 }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .child(crate::app::cards::render_avatar(av.as_ref(), &init, 32.0, cx))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_medium()
+                                                                        .text_color(cx.theme().foreground)
+                                                                        .child(acc.name),
+                                                                )
+                                                                .when(is_active, |c| {
+                                                                    c.child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(cx.theme().muted_foreground)
+                                                                            .child("Active session"),
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(!is_active, |r| {
+                                                            r.child(
+                                                                Button::new(SharedString::from(format!("acc-switch-{idx}")))
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .label("Switch")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        switch_app.update(cx, |this, cx| {
+                                                                            this.switch_account(switch_id.clone(), cx);
+                                                                        });
+                                                                    }),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            Button::new(SharedString::from(format!("acc-del-{idx}")))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(LucideIcon::Trash)
+                                                                .on_click(move |_, _, cx| {
+                                                                    rem_app.update(cx, |this, cx| {
+                                                                        this.remove_account(rem_id.clone(), cx);
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                        }))
+                                        .into_any_element()
+                                }
                             })),
                     ),
                 SettingPage::new("Appearance")
@@ -4538,7 +4874,35 @@ impl YouTubeApp {
                                                 .child(gpui_kit::component::slider::Slider::new(&slider)),
                                         )
                                 }
-                            })),
+                            }))
+                            .item(
+                                SettingItem::new(
+                                    "Subtitle Position",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("bottom".into(), "Bottom".into()),
+                                            ("middle".into(), "Center".into()),
+                                            ("top".into(), "Top".into()),
+                                        ],
+                                        {
+                                            let pos_r = app_entity.clone();
+                                            move |cx| pos_r.read(cx).subtitle_position.clone().into()
+                                        },
+                                        {
+                                            let pos_w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_string_setting("subtitle_position", val.as_ref());
+                                                pos_w.update(cx, |this, cx| {
+                                                    this.subtitle_position = val.to_string();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value("bottom"),
+                                )
+                                .description("Choose where live subtitles appear on the video player."),
+                            ),
                     )
                     .group(
                         SettingGroup::new()
@@ -4659,7 +5023,35 @@ impl YouTubeApp {
                                                 .child(gpui_kit::component::slider::Slider::new(&slider)),
                                         )
                                 }
-                            })),
+                            }))
+                            .item(
+                                SettingItem::new(
+                                    "Subtitle Position",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("bottom".into(), "Bottom".into()),
+                                            ("middle".into(), "Center".into()),
+                                            ("top".into(), "Top".into()),
+                                        ],
+                                        {
+                                            let pos_r = app_entity.clone();
+                                            move |cx| pos_r.read(cx).subtitle_position.clone().into()
+                                        },
+                                        {
+                                            let pos_w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_string_setting("subtitle_position", val.as_ref());
+                                                pos_w.update(cx, |this, cx| {
+                                                    this.subtitle_position = val.to_string();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value("bottom"),
+                                )
+                                .description("Choose where live subtitles appear on the video player."),
+                            ),
                     ),
                 SettingPage::new("Interface")
                     .icon(LucideIcon::Settings)

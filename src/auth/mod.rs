@@ -1,9 +1,14 @@
 use anyhow::{Context as _, Result, bail};
+use gpui_kit::RenderImage;
+use image::Frame;
+use smallvec::smallvec;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 const LOGIN_WEBVIEW_PY: &str = r#"
+import sys
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('WebKit2', '4.1')
@@ -12,7 +17,7 @@ from gi.repository import Gtk, WebKit2, GLib
 AUTH_COOKIE_NAMES = {'SAPISID', '__Secure-3PAPISID', 'SID', '__Secure-3PSID'}
 
 class YouTubeLoginWindow:
-    def __init__(self):
+    def __init__(self, fresh=False):
         self.extracted = None
         self.win = Gtk.Window(title='Sign in to YouTube')
         self.win.set_default_size(520, 720)
@@ -25,7 +30,7 @@ class YouTubeLoginWindow:
         header.pack_end(btn)
         self.win.set_titlebar(header)
 
-        ctx = WebKit2.WebContext.get_default()
+        ctx = WebKit2.WebContext.new_ephemeral() if fresh else WebKit2.WebContext.get_default()
         self.cookie_mgr = ctx.get_cookie_manager()
 
         settings = WebKit2.Settings()
@@ -86,7 +91,7 @@ class YouTubeLoginWindow:
         print('COOKIES:' + self.extracted, flush=True)
         self.win.destroy()
 
-app = YouTubeLoginWindow()
+app = YouTubeLoginWindow(fresh='--fresh' in sys.argv)
 Gtk.main()
 "#;
 
@@ -156,10 +161,239 @@ pub fn clear_cookie() -> Result<()> {
     Ok(())
 }
 
-pub fn launch_webview_login_blocking() -> Result<(String, Option<String>)> {
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(LOGIN_WEBVIEW_PY)
+#[derive(Clone, Debug)]
+pub struct SavedAccount {
+    pub id: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub cookie: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountsStore {
+    pub active_id: Option<String>,
+    pub accounts: Vec<SavedAccount>,
+}
+
+fn config_dir() -> PathBuf {
+    cookie_file_path()
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf()
+}
+
+pub fn accounts_file_path() -> PathBuf {
+    config_dir().join("accounts.json")
+}
+
+pub fn avatar_cache_path(account_id: &str) -> PathBuf {
+    let safe: String = account_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    config_dir().join(format!("avatar_cache_{safe}.bin"))
+}
+
+pub fn save_cached_avatar_bytes(account_id: &str, bytes: &[u8]) {
+    let path = avatar_cache_path(account_id);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, bytes);
+}
+
+pub fn load_cached_avatar_image(account_id: &str) -> Option<Arc<RenderImage>> {
+    let bytes = fs::read(avatar_cache_path(account_id)).ok()?;
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let rgba = dyn_img.into_rgba8();
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba)])))
+}
+
+pub fn load_accounts_store() -> AccountsStore {
+    let path = accounts_file_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let active_id = val
+                .get("active_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let mut accounts = Vec::new();
+            if let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(cookie) = item.get("cookie").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("YouTube Account")
+                        .to_string();
+                    let avatar_url = item
+                        .get("avatar_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    accounts.push(SavedAccount {
+                        id: id.to_string(),
+                        name,
+                        avatar_url,
+                        cookie: cookie.to_string(),
+                    });
+                }
+            }
+            if !accounts.is_empty() || active_id.is_none() {
+                return AccountsStore { active_id, accounts };
+            }
+        }
+    }
+
+    // Migrate legacy single cookies.txt if accounts.json doesn't exist yet
+    if let Some(cookie) = load_saved_cookie() {
+        let av = load_saved_avatar();
+        let acc = SavedAccount {
+            id: "account-1".to_string(),
+            name: "YouTube Account".to_string(),
+            avatar_url: av,
+            cookie,
+        };
+        let store = AccountsStore {
+            active_id: Some(acc.id.clone()),
+            accounts: vec![acc],
+        };
+        let _ = save_accounts_store(&store);
+        return store;
+    }
+
+    AccountsStore::default()
+}
+
+pub fn save_accounts_store(store: &AccountsStore) -> Result<()> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir).context("Failed to create config directory")?;
+    let json = serde_json::json!({
+        "active_id": store.active_id,
+        "accounts": store.accounts.iter().map(|a| serde_json::json!({
+            "id": a.id,
+            "name": a.name,
+            "avatar_url": a.avatar_url,
+            "cookie": a.cookie,
+        })).collect::<Vec<_>>(),
+    });
+    fs::write(accounts_file_path(), serde_json::to_string_pretty(&json)?)
+        .context("Failed to save accounts")?;
+    Ok(())
+}
+
+pub fn upsert_account(
+    name: String,
+    avatar_url: Option<String>,
+    cookie: String,
+) -> AccountsStore {
+    let mut store = load_accounts_store();
+    if let Some(existing) = store
+        .accounts
+        .iter_mut()
+        .find(|a| a.cookie == cookie || (!name.is_empty() && name != "YouTube Account" && a.name == name))
+    {
+        existing.name = name;
+        if avatar_url.is_some() {
+            existing.avatar_url = avatar_url.clone();
+        }
+        existing.cookie = cookie.clone();
+        store.active_id = Some(existing.id.clone());
+    } else {
+        let next_num = store.accounts.len() + 1;
+        let id = format!(
+            "account-{}-{}",
+            next_num,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+        store.accounts.push(SavedAccount {
+            id: id.clone(),
+            name,
+            avatar_url: avatar_url.clone(),
+            cookie: cookie.clone(),
+        });
+        store.active_id = Some(id);
+    }
+    let _ = save_cookie(&cookie);
+    if let Some(av) = &avatar_url {
+        let _ = save_avatar(av);
+    }
+    let _ = save_accounts_store(&store);
+    store
+}
+
+pub fn update_active_account_meta(name: &str, avatar_url: Option<&str>) -> AccountsStore {
+    let mut store = load_accounts_store();
+    if let Some(active_id) = store.active_id.clone() {
+        if let Some(acc) = store.accounts.iter_mut().find(|a| a.id == active_id) {
+            if !name.is_empty() {
+                acc.name = name.to_string();
+            }
+            if let Some(av) = avatar_url {
+                acc.avatar_url = Some(av.to_string());
+                let _ = save_avatar(av);
+            }
+        }
+        let _ = save_accounts_store(&store);
+    }
+    store
+}
+
+pub fn switch_active_account(id: &str) -> Option<(AccountsStore, SavedAccount)> {
+    let mut store = load_accounts_store();
+    let acc = store.accounts.iter().find(|a| a.id == id)?.clone();
+    store.active_id = Some(acc.id.clone());
+    let _ = save_cookie(&acc.cookie);
+    if let Some(av) = &acc.avatar_url {
+        let _ = save_avatar(av);
+    }
+    let _ = save_accounts_store(&store);
+    Some((store, acc))
+}
+
+pub fn remove_saved_account(id: &str) -> (AccountsStore, Option<SavedAccount>) {
+    let mut store = load_accounts_store();
+    let _ = fs::remove_file(avatar_cache_path(id));
+    store.accounts.retain(|a| a.id != id);
+    if store.active_id.as_deref() == Some(id) {
+        if let Some(next) = store.accounts.first().cloned() {
+            store.active_id = Some(next.id.clone());
+            let _ = save_cookie(&next.cookie);
+            if let Some(av) = &next.avatar_url {
+                let _ = save_avatar(av);
+            }
+            let _ = save_accounts_store(&store);
+            return (store, Some(next));
+        } else {
+            store.active_id = None;
+            let _ = clear_cookie();
+            let _ = save_accounts_store(&store);
+            return (store, None);
+        }
+    }
+    let _ = save_accounts_store(&store);
+    let active = store
+        .active_id
+        .as_ref()
+        .and_then(|aid| store.accounts.iter().find(|a| &a.id == aid))
+        .cloned();
+    (store, active)
+}
+
+pub fn launch_webview_login_blocking(fresh: bool) -> Result<(String, Option<String>)> {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c").arg(LOGIN_WEBVIEW_PY);
+    if fresh {
+        cmd.arg("--fresh");
+    }
+    let output = cmd
         .output()
         .context("Failed to launch WebKit2 login window (requires python3 + PyGObject WebKit2)")?;
 

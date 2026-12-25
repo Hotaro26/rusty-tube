@@ -591,10 +591,15 @@ impl YouTubeApp {
                 let sub_size = self.subtitle_font_size;
                 let sub_bg_on = self.subtitle_bg_enabled;
                 let sub_bg_op = self.subtitle_bg_opacity;
+                let sub_pos = self.subtitle_position.as_str();
                 this.child(
                     div()
                         .absolute()
-                        .bottom(px(if controls_visible { 82. } else { 28. }))
+                        .when(sub_pos == "top", |d| d.top(px(24.)))
+                        .when(sub_pos == "middle", |d| d.top_0().bottom_0().items_center())
+                        .when(sub_pos != "top" && sub_pos != "middle", |d| {
+                            d.bottom(px(if controls_visible { 82. } else { 28. }))
+                        })
                         .left_0()
                         .right_0()
                         .flex()
