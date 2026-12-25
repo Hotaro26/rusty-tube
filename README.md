@@ -19,15 +19,20 @@
 Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** from [GitHub Releases](https://github.com/Hotaro26/rusty-tube/releases/latest):
 
 ### Linux (`x86_64`)
-1. Download `rustytube-linux-x86_64.tar.gz` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
-2. Ensure `libmpv` (`mpv` / `libmpv2`) is installed on your system.
-3. Extract and install (or run `./youtube-gpui` directly):
-   ```bash
-   tar -xzf rustytube-linux-x86_64.tar.gz
-   cd rustytube-linux-x86_64
-   ./install.sh
-   ```
-4. To uninstall later, run `./uninstall.sh` from the extracted folder (or remove `~/.local/bin/youtube-gpui`, `~/.local/share/applications/com.hotaro26.rustytube.desktop`, and the `~/.local/share/icons/hicolor/*/apps/com.hotaro26.rustytube.*` files).
+- **Debian / Ubuntu (`.deb`)**: Download `rustytube_<version>_amd64.deb` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest) and install with:
+  ```bash
+  sudo apt install ./rustytube_*_amd64.deb
+  ```
+- **Tarball (`.tar.gz`)**:
+  1. Download `rustytube-linux-x86_64.tar.gz` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
+  2. Ensure `libmpv` (`mpv` / `libmpv2`) is installed on your system.
+  3. Extract and install (or run `./youtube-gpui` directly):
+     ```bash
+     tar -xzf rustytube-linux-x86_64.tar.gz
+     cd rustytube-linux-x86_64
+     ./install.sh
+     ```
+  4. To uninstall later, run `./uninstall.sh` from the extracted folder (or remove `~/.local/bin/youtube-gpui`, `~/.local/share/applications/com.hotaro26.rustytube.desktop`, and the `~/.local/share/icons/hicolor/*/apps/com.hotaro26.rustytube.*` files).
 
 ### Windows (`x86_64`)
 1. Download `rustytube-windows-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
