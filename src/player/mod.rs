@@ -264,7 +264,8 @@ fn run_mpv_worker(
         set_opt(mpv, "demuxer-max-bytes", "64M");
         set_opt(mpv, "demuxer-readahead-secs", "5");
         set_opt(mpv, "demuxer-seekable-cache", "yes");
-        set_opt(mpv, "hr-seek", "no");
+        set_opt(mpv, "hr-seek", "yes");
+        set_opt(mpv, "video-sync", "audio");
         set_opt(mpv, "network-timeout", "10");
         set_opt(mpv, "vd-lavc-threads", "0");
         let vol_opt = format!("{:.0}", initial_volume.clamp(0.0, 100.0));
@@ -322,6 +323,7 @@ fn run_mpv_worker(
         let mut pending_seek_secs: Option<f64> = None;
         let mut active_epoch: u64 = 0;
         let mut file_loaded = false;
+        let mut awaiting_first_frame = false;
 
         'main: loop {
             while let Ok(cmd) = rx.try_recv() {
@@ -334,13 +336,14 @@ fn run_mpv_worker(
                     } => {
                         active_epoch = epoch;
                         file_loaded = false;
+                        awaiting_first_frame = true;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
                         let ua = user_agent_for_stream_url(&video_url);
                         set_opt(mpv, "user-agent", ua);
                         set_prop_str(mpv, "user-agent", ua);
+                        set_prop_flag(mpv, "pause", true);
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
-                        set_prop_flag(mpv, "pause", false);
                     }
                     PlayerCommand::TogglePlay => {
                         let paused = get_prop_flag(mpv, "pause").unwrap_or(false);
@@ -368,6 +371,7 @@ fn run_mpv_worker(
                     }
                     PlayerCommand::Stop => {
                         file_loaded = false;
+                        awaiting_first_frame = false;
                         pending_audio_url = None;
                         pending_seek_secs = None;
                         run_cmd(mpv, &["stop"]);
@@ -406,6 +410,7 @@ fn run_mpv_worker(
                     }
                 } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_END_FILE {
                     file_loaded = false;
+                    awaiting_first_frame = false;
                     let mut err_msg: Option<String> = None;
                     if !ev_ref.data.is_null() {
                         let end = &*(ev_ref.data as *const mpv_event_end_file);
@@ -474,6 +479,12 @@ fn run_mpv_worker(
                         && file_loaded
                         && active_epoch == playback_epoch.load(Ordering::Acquire)
                     {
+                        if awaiting_first_frame {
+                            awaiting_first_frame = false;
+                            if pending_pause.load(Ordering::Acquire) == -1 {
+                                set_prop_flag(mpv, "pause", false);
+                            }
+                        }
                         if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, buf) {
                             let img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
                             if let Ok(mut g) = snapshot.lock() {

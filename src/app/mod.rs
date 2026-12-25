@@ -187,6 +187,11 @@ pub struct YouTubeApp {
     pub show_create_button: bool,
     pub show_notifications_button: bool,
     pub show_scrollbars: bool,
+    pub show_skeletons: bool,
+    pub use_home_feed_cache: bool,
+    pub home_feed_refresh_mode: String,
+    pub home_feed_refresh_mins: f32,
+    pub home_feed_refresh_slider: Entity<SliderState>,
     pub menu_glass_effect: bool,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
@@ -258,6 +263,7 @@ pub struct YouTubeApp {
     last_pos_tenths: u64,
     _player_poll_task: Task<()>,
     _account_refresh_task: Task<()>,
+    _home_feed_refresh_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -286,6 +292,10 @@ impl YouTubeApp {
         let saved_sub_bg = load_saved_bool("subtitle_bg_enabled", true);
         let saved_sub_opacity = load_saved_f32("subtitle_bg_opacity", 0.78).clamp(0.0, 1.0);
         let saved_sub_position = load_saved_string("subtitle_position", "bottom");
+        let saved_use_home_cache = load_saved_bool("use_home_feed_cache", true);
+        let saved_home_refresh_mode = load_saved_string("home_feed_refresh_mode", "on_ready");
+        let saved_home_refresh_mins = load_saved_f32("home_feed_refresh_mins", 15.0).clamp(5.0, 120.0);
+        let saved_show_skeletons = load_saved_bool("show_skeletons", true);
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
@@ -321,6 +331,13 @@ impl YouTubeApp {
                 .max(1.0)
                 .step(0.05)
                 .default_value(saved_sub_opacity)
+        });
+        let home_feed_refresh_slider = cx.new(|_| {
+            SliderState::new()
+                .min(5.0)
+                .max(120.0)
+                .step(5.0)
+                .default_value(saved_home_refresh_mins)
         });
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
@@ -402,6 +419,13 @@ impl YouTubeApp {
             let op = val.start().clamp(0.0, 1.0);
             this.subtitle_bg_opacity = op;
             save_f32_setting("subtitle_bg_opacity", op);
+            cx.notify();
+        });
+        let home_refresh_sub = cx.subscribe_in(&home_feed_refresh_slider, window, |this, _, event, _, cx| {
+            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+            let mins = val.start().clamp(5.0, 120.0);
+            this.home_feed_refresh_mins = mins;
+            save_f32_setting("home_feed_refresh_mins", mins);
             cx.notify();
         });
 
@@ -510,6 +534,34 @@ impl YouTubeApp {
                 }
             }
         });
+        let home_feed_refresh_task = cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let ok = this
+                    .update_in(cx, |app, _, cx| {
+                        if app.use_home_feed_cache
+                            && app.home_feed_refresh_mode == "interval"
+                            && app.active_chip.is_none()
+                            && !app.feed_loading
+                        {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let last_ts = load_home_feed_cache_timestamp().unwrap_or(0);
+                            if now.saturating_sub(last_ts) >= (app.home_feed_refresh_mins * 60.0) as u64 {
+                                app.refresh_home_feed_background(cx);
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        });
         let swipe_sub = cx.subscribe_in(
             &swipe_cue,
             window,
@@ -587,6 +639,11 @@ impl YouTubeApp {
             show_create_button: load_saved_bool("show_create_button", false),
             show_notifications_button: load_saved_bool("show_notifications_button", true),
             show_scrollbars: load_saved_bool("show_scrollbars", true),
+            show_skeletons: saved_show_skeletons,
+            use_home_feed_cache: saved_use_home_cache,
+            home_feed_refresh_mode: saved_home_refresh_mode,
+            home_feed_refresh_mins: saved_home_refresh_mins,
+            home_feed_refresh_slider,
             menu_glass_effect: load_saved_bool("menu_glass_effect", true),
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
                 "glass" => PlayerUiBg::Glass,
@@ -671,6 +728,7 @@ impl YouTubeApp {
             last_pos_tenths: 0,
             _player_poll_task: poll_task,
             _account_refresh_task: account_refresh_task,
+            _home_feed_refresh_task: home_feed_refresh_task,
             _subscriptions: vec![
                 search_sub,
                 quick_search_sub,
@@ -679,6 +737,7 @@ impl YouTubeApp {
                 auto_hide_sub,
                 sub_size_sub,
                 sub_opacity_sub,
+                home_refresh_sub,
                 swipe_sub,
             ],
         };
@@ -722,7 +781,31 @@ impl YouTubeApp {
         for cid in dl_cids {
             app.enqueue_channel_avatar(cid, cx);
         }
-        app.load_home_feed(None, cx);
+        let mut loaded_from_cache = false;
+        if app.use_home_feed_cache {
+            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
+                if !cached_videos.is_empty() {
+                    app.home_chips = cached_chips;
+                    app.enqueue_video_images(&cached_videos, cx);
+                    app.feed_videos = cached_videos;
+                    app.feed_loading = false;
+                    loaded_from_cache = true;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let due = app.home_feed_refresh_mode == "on_ready"
+                        || now.saturating_sub(updated_at)
+                            >= (app.home_feed_refresh_mins * 60.0) as u64;
+                    if due {
+                        app.refresh_home_feed_background(cx);
+                    }
+                }
+            }
+        }
+        if !loaded_from_cache {
+            app.load_home_feed(None, cx);
+        }
         app.fetch_github_profile(cx);
         app
     }
@@ -966,7 +1049,31 @@ impl YouTubeApp {
                         app.notifications.clear();
                         app.unseen_notifications_count = 0;
                         app.load_notifications(cx);
-                        app.load_home_feed(None, cx);
+                        let mut loaded_from_cache = false;
+        if app.use_home_feed_cache {
+            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
+                if !cached_videos.is_empty() {
+                    app.home_chips = cached_chips;
+                    app.enqueue_video_images(&cached_videos, cx);
+                    app.feed_videos = cached_videos;
+                    app.feed_loading = false;
+                    loaded_from_cache = true;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let due = app.home_feed_refresh_mode == "on_ready"
+                        || now.saturating_sub(updated_at)
+                            >= (app.home_feed_refresh_mins * 60.0) as u64;
+                    if due {
+                        app.refresh_home_feed_background(cx);
+                    }
+                }
+            }
+        }
+        if !loaded_from_cache {
+            app.load_home_feed(None, cx);
+        }
                     }
                     Err(e) => {
                         app.login_error = Some(e.to_string());
@@ -1010,7 +1117,31 @@ impl YouTubeApp {
                 .await;
             this.update(cx, |app, cx| {
                 app.refresh_account(cx);
-                app.load_home_feed(None, cx);
+                let mut loaded_from_cache = false;
+        if app.use_home_feed_cache {
+            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
+                if !cached_videos.is_empty() {
+                    app.home_chips = cached_chips;
+                    app.enqueue_video_images(&cached_videos, cx);
+                    app.feed_videos = cached_videos;
+                    app.feed_loading = false;
+                    loaded_from_cache = true;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let due = app.home_feed_refresh_mode == "on_ready"
+                        || now.saturating_sub(updated_at)
+                            >= (app.home_feed_refresh_mins * 60.0) as u64;
+                    if due {
+                        app.refresh_home_feed_background(cx);
+                    }
+                }
+            }
+        }
+        if !loaded_from_cache {
+            app.load_home_feed(None, cx);
+        }
             })
             .ok();
         })
@@ -1058,7 +1189,31 @@ impl YouTubeApp {
                 .background_spawn(async move { yt.set_cookie_blocking(None) })
                 .await;
             this.update(cx, |app, cx| {
-                app.load_home_feed(None, cx);
+                let mut loaded_from_cache = false;
+        if app.use_home_feed_cache {
+            if let Some((updated_at, cached_chips, cached_videos)) = load_home_feed_cache() {
+                if !cached_videos.is_empty() {
+                    app.home_chips = cached_chips;
+                    app.enqueue_video_images(&cached_videos, cx);
+                    app.feed_videos = cached_videos;
+                    app.feed_loading = false;
+                    loaded_from_cache = true;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let due = app.home_feed_refresh_mode == "on_ready"
+                        || now.saturating_sub(updated_at)
+                            >= (app.home_feed_refresh_mins * 60.0) as u64;
+                    if due {
+                        app.refresh_home_feed_background(cx);
+                    }
+                }
+            }
+        }
+        if !loaded_from_cache {
+            app.load_home_feed(None, cx);
+        }
             })
             .ok();
         })
@@ -1455,6 +1610,36 @@ impl YouTubeApp {
         cx.notify();
     }
 
+    pub fn refresh_home_feed_background(&mut self, cx: &mut Context<Self>) {
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_home_blocking(None) })
+                .await;
+            this.update(cx, |app, cx| {
+                if app.active_chip.is_some() {
+                    return;
+                }
+                if let Ok(data) = res {
+                    if !data.chips.is_empty() {
+                        app.home_chips = data.chips;
+                    }
+                    app.enqueue_video_images(&data.videos, cx);
+                    app.feed_videos = data.videos;
+                    app.home_continuation = data.continuation_token;
+                    app.feed_loading = false;
+                    app.feed_error = None;
+                    if app.use_home_feed_cache {
+                        save_home_feed_cache(&app.home_chips, &app.feed_videos);
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn load_home_feed(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
         self.stop_player_if_away();
         self.set_route(Route::Feed(NavSection::Home));
@@ -1463,6 +1648,7 @@ impl YouTubeApp {
         self.feed_error = None;
         cx.notify();
 
+        let is_default_home = chip_params.is_none();
         let yt = self.yt.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1488,6 +1674,9 @@ impl YouTubeApp {
                         app.enqueue_video_images(&data.videos, cx);
                         app.feed_videos = data.videos;
                         app.home_continuation = data.continuation_token;
+                        if is_default_home && app.use_home_feed_cache {
+                            save_home_feed_cache(&app.home_chips, &app.feed_videos);
+                        }
                     }
                     Err(e) => {
                         app.feed_error = Some(e.to_string());
@@ -2782,7 +2971,7 @@ impl YouTubeApp {
                         })),
                 )
             })
-            .when(self.feed_loading, |this| {
+            .when(self.feed_loading && self.show_skeletons, |this| {
                 this.child(
                     div()
                         .flex()
@@ -2792,6 +2981,21 @@ impl YouTubeApp {
                         .flex_shrink_0()
                         .gap_4()
                         .children((0..skeleton_count).map(|i| render_grid_skeleton_card(i, card_w, cx))),
+                )
+            })
+            .when(self.feed_loading && !self.show_skeletons, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .py_12()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(gpui_kit::component::spinner::Spinner::new())
+                        .child("Loading videos…"),
                 )
             })
             .when_some(self.feed_error.clone(), |this, err| {
@@ -2872,7 +3076,7 @@ impl YouTubeApp {
                                 cx,
                             )
                         }))
-                        .when(self.feed_loading_more, |grid| {
+                        .when(self.feed_loading_more && self.show_skeletons, |grid| {
                             grid.children((0..4).map(|i| {
                                 render_grid_skeleton_card(1000 + i, card_w, cx)
                             }))
@@ -5058,6 +5262,131 @@ impl YouTubeApp {
                                 .description("Choose where live subtitles appear on the video player."),
                             ),
                     ),
+                SettingPage::new("Home Feed")
+                    .icon(LucideIcon::House)
+                    .resettable(false)
+                    .description("Configure homepage feed caching, auto-refresh, and loading skeletons.")
+                    .group(
+                        SettingGroup::new()
+                            .title("Cache & Refresh")
+                            .item(
+                                SettingItem::new(
+                                    "Use Home Feed Cache",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).use_home_feed_cache
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("use_home_feed_cache", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.use_home_feed_cache = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show cached homepage videos immediately on launch."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Auto-Update Mode",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("on_ready".into(), "Auto-update when ready".into()),
+                                            ("interval".into(), "After interval".into()),
+                                        ],
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).home_feed_refresh_mode.clone().into()
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_string_setting("home_feed_refresh_mode", val.as_ref());
+                                                w.update(cx, |this, cx| {
+                                                    this.home_feed_refresh_mode = val.to_string();
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value("on_ready"),
+                                )
+                                .description("Refresh cached feed right after launch or only after a set interval."),
+                            )
+                            .item(SettingItem::render({
+                                let int_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let mins = int_app.read(cx).home_feed_refresh_mins;
+                                    let slider = int_app.read(cx).home_feed_refresh_slider.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Refresh Interval"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!(
+                                                            "Auto-refresh every {:.0} min (in interval mode)",
+                                                            mins
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(180.))
+                                                .child(gpui_kit::component::slider::Slider::new(&slider)),
+                                        )
+                                }
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Loading Display")
+                            .item(
+                                SettingItem::new(
+                                    "Show Loading Skeletons",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).show_skeletons
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("show_skeletons", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.show_skeletons = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Display skeleton card placeholders while loading homepage feeds."),
+                            ),
+                    ),
                 SettingPage::new("Interface")
                     .icon(LucideIcon::Settings)
                     .description("Control sidebar and top bar visibility.")
@@ -6226,4 +6555,120 @@ pub(crate) fn save_bool_setting(key: &str, value: bool) {
     if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(path, json);
     }
+}
+
+fn home_feed_cache_path() -> Option<std::path::PathBuf> {
+    settings_file_path().map(|p| p.with_file_name("home_feed_cache.json"))
+}
+
+fn load_home_feed_cache_timestamp() -> Option<u64> {
+    let path = home_feed_cache_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("updated_at").and_then(|u| u.as_u64())
+}
+
+fn save_home_feed_cache(
+    chips: &[crate::youtube::CategoryChip],
+    videos: &[VideoSummary],
+) {
+    let Some(path) = home_feed_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let json = serde_json::json!({
+        "updated_at": updated_at,
+        "chips": chips.iter().map(|c| serde_json::json!({
+            "text": c.text,
+            "params": c.params,
+            "is_selected": c.is_selected,
+        })).collect::<Vec<_>>(),
+        "videos": videos.iter().take(60).map(|v| serde_json::json!({
+            "video_id": v.video_id,
+            "title": v.title,
+            "author": v.author,
+            "channel_id": v.channel_id,
+            "duration": v.duration,
+            "view_count": v.view_count,
+            "published_time": v.published_time,
+            "thumbnail_url": v.thumbnail_url,
+            "avatar_url": v.avatar_url,
+            "is_live": v.is_live,
+        })).collect::<Vec<_>>(),
+    });
+    if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_home_feed_cache() -> Option<(u64, Vec<crate::youtube::CategoryChip>, Vec<VideoSummary>)> {
+    let path = home_feed_cache_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let updated_at = v.get("updated_at").and_then(|u| u.as_u64()).unwrap_or(0);
+    let chips = v
+        .get("chips")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    Some(crate::youtube::CategoryChip {
+                        text: c.get("text")?.as_str()?.to_string(),
+                        params: c.get("params").and_then(|p| p.as_str()).map(str::to_string),
+                        is_selected: c.get("is_selected").and_then(|b| b.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let videos = v
+        .get("videos")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(VideoSummary {
+                        video_id: item.get("video_id")?.as_str()?.to_string(),
+                        title: item.get("title")?.as_str()?.to_string(),
+                        author: item.get("author")?.as_str()?.to_string(),
+                        channel_id: item
+                            .get("channel_id")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        duration: item
+                            .get("duration")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        view_count: item
+                            .get("view_count")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        published_time: item
+                            .get("published_time")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        thumbnail_url: item
+                            .get("thumbnail_url")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        avatar_url: item
+                            .get("avatar_url")
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string),
+                        is_live: item
+                            .get("is_live")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((updated_at, chips, videos))
 }
