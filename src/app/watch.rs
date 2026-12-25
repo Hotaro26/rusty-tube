@@ -275,7 +275,10 @@ impl YouTubeApp {
                                 .w(px(64.))
                                 .h(px(64.))
                                 .rounded_full()
-                                .bg(rgb(0x000000).opacity(0.6))
+                                .bg(rgb(0x000000).opacity(0.42))
+                                .shadow_lg()
+                                .border_1()
+                                .border_color(rgb(0xffffff).opacity(0.14))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(0xff0033).opacity(0.9)))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -314,122 +317,6 @@ impl YouTubeApp {
                         ),
                 )
             })
-            // Speed selector popover menu
-            .when(self.show_speed_menu, |this| {
-                let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-                let cur_speed = snapshot.speed;
-                this.child(
-                    div()
-                        .id("speed-menu-popup")
-                        .absolute()
-                        .bottom(px(60.))
-                        .right(px(120.))
-                        .flex()
-                        .flex_col()
-                        .min_w(px(110.))
-                        .p_1p5()
-                        .gap_0p5()
-                        .rounded(px(10.))
-                        .bg(rgb(0x181818).opacity(0.95))
-                        .border_1()
-                        .border_color(rgb(0xffffff).opacity(0.15))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(speeds.into_iter().enumerate().map(|(idx, spd)| {
-                            let is_active = (spd - cur_speed).abs() < 0.05;
-                            let label = if (spd - 1.0).abs() < 0.01 {
-                                "Normal".to_string()
-                            } else {
-                                format!("{spd}x")
-                            };
-                            div()
-                                .id(SharedString::from(format!("speed-opt-{idx}")))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
-                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.player.set_speed(spd);
-                                    this.show_speed_menu = false;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(rgb(0xffffff))
-                                        .child(label),
-                                )
-                                .when(is_active, |s| {
-                                    s.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0xff0033))
-                                            .child("●"),
-                                    )
-                                })
-                        })),
-                )
-            })
-            // Quality selector popover menu
-            .when(self.show_quality_menu && !watch.stream_options.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("quality-menu-popup")
-                        .absolute()
-                        .bottom(px(60.))
-                        .right_4()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(120.))
-                        .p_1p5()
-                        .gap_0p5()
-                        .rounded(px(10.))
-                        .bg(rgb(0x181818).opacity(0.95))
-                        .border_1()
-                        .border_color(rgb(0xffffff).opacity(0.15))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(watch.stream_options.iter().enumerate().map(|(idx, opt)| {
-                            let is_active = opt.label == self.selected_quality;
-                            let opt_clone = opt.clone();
-                            div()
-                                .id(SharedString::from(format!("quality-opt-{idx}")))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
-                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_quality(&opt_clone, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(rgb(0xffffff))
-                                        .child(opt.label.clone()),
-                                )
-                                .when(is_active, |s| {
-                                    s.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0xff0033))
-                                            .child("●"),
-                                    )
-                                })
-                        })),
-                )
-            })
             // Bottom YouTube-style floating pill controls (no solid black box)
             .child(
                 div()
@@ -464,7 +351,10 @@ impl YouTubeApp {
                                     .px_2()
                                     .h(px(38.))
                                     .rounded_full()
-                                    .bg(rgb(0x000000).opacity(0.55))
+                                    .bg(rgb(0x000000).opacity(0.42))
+                                    .shadow_md()
+                                    .border_1()
+                                    .border_color(rgb(0xffffff).opacity(0.12))
                                     .child(
                                         div()
                                             .id("player-play-pause")
@@ -563,7 +453,10 @@ impl YouTubeApp {
                                     .px_2()
                                     .h(px(38.))
                                     .rounded_full()
-                                    .bg(rgb(0x000000).opacity(0.55))
+                                    .bg(rgb(0x000000).opacity(0.42))
+                                    .shadow_md()
+                                    .border_1()
+                                    .border_color(rgb(0xffffff).opacity(0.12))
                                     .child(
                                         div()
                                             .id("player-captions")
@@ -684,6 +577,124 @@ impl YouTubeApp {
                             ),
                     ),
             )
+            // Speed selector popover menu (painted above controls)
+            .when(self.show_speed_menu, |this| {
+                let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                let cur_speed = snapshot.speed;
+                this.child(
+                    div()
+                        .id("speed-menu-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right(px(120.))
+                        .flex()
+                        .flex_col()
+                        .min_w(px(110.))
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(10.))
+                        .bg(rgb(0x141414).opacity(0.76))
+                        .shadow_xl()
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(speeds.into_iter().enumerate().map(|(idx, spd)| {
+                            let is_active = (spd - cur_speed).abs() < 0.05;
+                            let label = if (spd - 1.0).abs() < 0.01 {
+                                "Normal".to_string()
+                            } else {
+                                format!("{spd}x")
+                            };
+                            div()
+                                .id(SharedString::from(format!("speed-opt-{idx}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
+                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.player.set_speed(spd);
+                                    this.show_speed_menu = false;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(rgb(0xffffff))
+                                        .child(label),
+                                )
+                                .when(is_active, |s| {
+                                    s.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xff0033))
+                                            .child("●"),
+                                    )
+                                })
+                        })),
+                )
+            })
+            // Quality selector popover menu (painted above controls)
+            .when(self.show_quality_menu && !watch.stream_options.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("quality-menu-popup")
+                        .absolute()
+                        .bottom(px(60.))
+                        .right_4()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(120.))
+                        .p_1p5()
+                        .gap_0p5()
+                        .rounded(px(10.))
+                        .bg(rgb(0x141414).opacity(0.76))
+                        .shadow_xl()
+                        .border_1()
+                        .border_color(rgb(0xffffff).opacity(0.15))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(watch.stream_options.iter().enumerate().map(|(idx, opt)| {
+                            let is_active = opt.label == self.selected_quality;
+                            let opt_clone = opt.clone();
+                            div()
+                                .id(SharedString::from(format!("quality-opt-{idx}")))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(is_active, |s| s.bg(rgb(0xffffff).opacity(0.18)))
+                                .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_quality(&opt_clone, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(rgb(0xffffff))
+                                        .child(opt.label.clone()),
+                                )
+                                .when(is_active, |s| {
+                                    s.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xff0033))
+                                            .child("●"),
+                                    )
+                                })
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -757,15 +768,26 @@ impl YouTubeApp {
                                     }),
                             )
                             .child(
-                                Button::new("watch-subscribe")
+                                div()
+                                    .id("watch-subscribe")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_4()
+                                    .h(px(36.))
                                     .rounded_full()
-                                    .when(!is_subscribed, |b| b.primary())
-                                    .when(is_subscribed, |b| b.outline())
-                                    .small()
-                                    .label(if is_subscribed {
-                                        "Subscribed"
-                                    } else {
-                                        "Subscribe"
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .when(!is_subscribed, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                            .hover(|h| h.bg(cx.theme().foreground.opacity(0.85)))
+                                    })
+                                    .when(is_subscribed, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.subscribed_channels.contains(&channel_id) {
@@ -774,7 +796,12 @@ impl YouTubeApp {
                                             this.subscribed_channels.insert(channel_id.clone());
                                         }
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(if is_subscribed {
+                                        "Subscribed"
+                                    } else {
+                                        "Subscribe"
+                                    }),
                             ),
                     )
                     .child(
@@ -784,13 +811,27 @@ impl YouTubeApp {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("watch-like")
+                                div()
+                                    .id("watch-like")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_4()
+                                    .h(px(36.))
                                     .rounded_full()
-                                    .when(is_liked, |b| b.primary())
-                                    .when(!is_liked, |b| b.outline())
-                                    .small()
-                                    .icon(LucideIcon::ThumbsUp)
-                                    .label(if is_liked { "Liked" } else { "Like" })
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_medium()
+                                    .when(is_liked, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                    })
+                                    .when(!is_liked, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.liked_videos.contains(&video_id) {
                                             this.liked_videos.remove(&video_id);
@@ -798,15 +839,34 @@ impl YouTubeApp {
                                             this.liked_videos.insert(video_id.clone());
                                         }
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::ThumbsUp)
+                                            .size(px(16.))
+                                            .text_color(if is_liked {
+                                                cx.theme().background
+                                            } else {
+                                                cx.theme().foreground
+                                            }),
+                                    )
+                                    .child(if is_liked { "Liked" } else { "Like" }),
                             )
                             .child(
-                                Button::new("watch-copy-url")
+                                div()
+                                    .id("watch-copy-url")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_4()
+                                    .h(px(36.))
                                     .rounded_full()
-                                    .outline()
-                                    .small()
-                                    .icon(LucideIcon::Share2)
-                                    .label("Copy Link")
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_medium()
+                                    .bg(cx.theme().secondary)
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(w) = &this.watch_data {
                                             let url = format!(
@@ -822,7 +882,13 @@ impl YouTubeApp {
                                                 cx,
                                             );
                                         }
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(LucideIcon::Share2)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().foreground),
+                                    )
+                                    .child("Copy Link"),
                             ),
                     ),
             )

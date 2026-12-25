@@ -49,8 +49,13 @@ pub struct YouTubeApp {
     pub route: Route,
 
     pub search_input: Entity<InputState>,
+    pub quick_search_input: Entity<InputState>,
     pub seek_slider: Entity<SliderState>,
     pub volume_slider: Entity<SliderState>,
+
+    pub show_quick_search: bool,
+    pub quick_search_loading: bool,
+    pub quick_search_results: Vec<VideoSummary>,
 
     pub home_chips: Vec<CategoryChip>,
     pub active_chip: Option<String>,
@@ -76,6 +81,7 @@ pub struct YouTubeApp {
     pub selected_quality: String,
     pub show_create_button: bool,
     pub show_notifications_button: bool,
+    pub ui_scale: f32,
     pub show_notifications_menu: bool,
     pub notifications_loading: bool,
     pub unseen_notifications_count: u64,
@@ -118,6 +124,8 @@ impl YouTubeApp {
         let player = Arc::new(MpvPlayer::new());
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search YouTube"));
+        let quick_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search videos… (Enter to search, Esc to close)"));
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.5));
         let volume_slider = cx.new(|_| {
             SliderState::new()
@@ -135,6 +143,16 @@ impl YouTubeApp {
                 }
             }
         });
+
+        let quick_search_sub =
+            cx.subscribe_in(&quick_search_input, window, |this, state, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let query = state.read(cx).value().trim().to_string();
+                    if !query.is_empty() {
+                        this.perform_quick_search(query, cx);
+                    }
+                }
+            });
 
         let seek_sub = cx.subscribe_in(&seek_slider, window, |this, _, event, _, cx| match event {
             SliderEvent::Change(_) => {
@@ -200,8 +218,12 @@ impl YouTubeApp {
             sidebar_collapsed: false,
             route: Route::Feed(NavSection::Home),
             search_input,
+            quick_search_input,
             seek_slider,
             volume_slider,
+            show_quick_search: false,
+            quick_search_loading: false,
+            quick_search_results: Vec::new(),
             home_chips: Vec::new(),
             active_chip: None,
             feed_videos: Vec::new(),
@@ -224,6 +246,7 @@ impl YouTubeApp {
             selected_quality: "Auto".to_string(),
             show_create_button: false,
             show_notifications_button: true,
+            ui_scale: 1.0,
             show_notifications_menu: false,
             notifications_loading: false,
             unseen_notifications_count: 0,
@@ -249,7 +272,7 @@ impl YouTubeApp {
             last_frame_seq: 0,
             last_pos_tenths: 0,
             _player_poll_task: poll_task,
-            _subscriptions: vec![search_sub, seek_sub, vol_sub],
+            _subscriptions: vec![search_sub, quick_search_sub, seek_sub, vol_sub],
         };
 
         if has_saved_cookie {
@@ -743,12 +766,58 @@ impl YouTubeApp {
         cx.notify();
     }
 
+    pub fn perform_quick_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.quick_search_loading = true;
+        self.quick_search_results.clear();
+        cx.notify();
+
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.search_blocking(query) })
+                .await;
+
+            this.update(cx, |app, cx| {
+                app.quick_search_loading = false;
+                if let Ok(videos) = res {
+                    app.enqueue_video_images(&videos, cx);
+                    app.quick_search_results = videos;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+
+        // Global Ctrl+K quick search from anywhere
+        if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("k") {
+            self.show_quick_search = !self.show_quick_search;
+            if self.show_quick_search {
+                self.quick_search_input.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.show_quick_search {
+            if key == "escape" {
+                self.show_quick_search = false;
+                cx.notify();
+            }
+            return;
+        }
+
         if self.search_input.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
@@ -756,7 +825,6 @@ impl YouTubeApp {
             return;
         }
 
-        let key = event.keystroke.key.as_str();
         let snap = self.player.snapshot();
         match key {
             "space" | "k" => {
@@ -1159,19 +1227,34 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let is_home = matches!(self.route, Route::Feed(NavSection::Home));
         let is_trending = matches!(self.route, Route::Feed(NavSection::Trending));
         let is_history = matches!(self.route, Route::Feed(NavSection::History));
         let is_settings = matches!(self.route, Route::Settings);
 
-        if self.sidebar_collapsed {
+        let target_w = if self.sidebar_collapsed {
+            52.0_f32
+        } else {
+            216.0_f32
+        };
+        let anim_w = gpui_kit::base::spring(
+            "youtube-sidebar-width",
+            target_w,
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+        let show_mini = anim_w < 116.0;
+
+        if show_mini {
             return div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .w(px(52.))
+                .w(px(anim_w))
                 .h_full()
+                .overflow_hidden()
                 .py_2()
                 .gap_1()
                 .border_r_1()
@@ -1209,7 +1292,6 @@ impl YouTubeApp {
                     }),
                     cx,
                 ))
-                .child(div().flex_1())
                 .child(self.render_mini_nav_item(
                     "mini-settings",
                     "Settings",
@@ -1228,8 +1310,9 @@ impl YouTubeApp {
         div()
             .flex()
             .flex_col()
-            .w(px(216.))
+            .w(px(anim_w))
             .h_full()
+            .overflow_hidden()
             .px_2()
             .py_2()
             .gap_1()
@@ -1256,16 +1339,6 @@ impl YouTubeApp {
                 }),
                 cx,
             ))
-            .child(div().my_2().h(px(1.)).w_full().bg(cx.theme().border.opacity(0.45)))
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Library"),
-            )
             .child(self.render_nav_item(
                 "nav-history",
                 "History",
@@ -1278,8 +1351,6 @@ impl YouTubeApp {
                 }),
                 cx,
             ))
-            .child(div().flex_1())
-            .child(div().my_1().h(px(1.)).w_full().bg(cx.theme().border.opacity(0.45)))
             .child(self.render_nav_item(
                 "nav-settings",
                 "Settings",
@@ -1439,9 +1510,9 @@ impl YouTubeApp {
                             let params = chip.params.clone();
                             div()
                                 .id(SharedString::from(format!("chip-{i}")))
-                                .px_3()
+                                .px_3p5()
                                 .py_1p5()
-                                .rounded(px(8.))
+                                .rounded_full()
                                 .cursor_pointer()
                                 .text_xs()
                                 .font_semibold()
@@ -1714,6 +1785,342 @@ impl YouTubeApp {
             .into_any_element()
     }
 
+    fn render_notifications_sidebar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target_w = if self.show_notifications_menu {
+            340.0_f32
+        } else {
+            0.0_f32
+        };
+        let anim_w = gpui_kit::base::spring(
+            "notifications-sidebar-width",
+            target_w,
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+
+        if anim_w < 2.0 {
+            return div().w(px(0.)).into_any_element();
+        }
+
+        div()
+            .id("notifications-sidebar")
+            .flex()
+            .flex_col()
+            .w(px(anim_w))
+            .h_full()
+            .overflow_hidden()
+            .border_l_1()
+            .border_color(cx.theme().border.opacity(0.5))
+            .bg(cx.theme().sidebar)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .h(px(48.))
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(LucideIcon::Bell)
+                                    .size(px(16.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!("Notifications ({})", self.notifications.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-notifications-sidebar")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_notifications_menu = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().muted_foreground),
+                            ),
+                    ),
+            )
+            .when(self.account.is_none(), |side| {
+                side.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .p_6()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Sign in to view all your YouTube notifications."),
+                        )
+                        .child(
+                            Button::new("notif-sidebar-signin")
+                                .primary()
+                                .small()
+                                .label("Sign in")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_notifications_menu = false;
+                                    this.start_webview_login(cx);
+                                })),
+                        ),
+                )
+            })
+            .when(self.account.is_some(), |side| {
+                side.child(
+                    div()
+                        .id("notifications-sidebar-list")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .when(self.notifications.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .p_6()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if self.notifications_loading {
+                                        "Loading notifications…"
+                                    } else {
+                                        "No notifications right now."
+                                    }),
+                            )
+                        })
+                        .children(self.notifications.iter().enumerate().map(|(i, n)| {
+                            let thumb = n
+                                .thumbnail_url
+                                .as_ref()
+                                .and_then(|u| self.thumbnails.get(u))
+                                .cloned();
+                            let vid = n.video_id.clone();
+                            let title = n.title.clone();
+                            let sent = n.sent_time.clone();
+                            let unread = !n.is_read;
+
+                            div()
+                                .id(SharedString::from(format!("notif-side-{i}")))
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap_2p5()
+                                .px_3p5()
+                                .py_2p5()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary.opacity(0.55)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(id) = &vid {
+                                        this.open_video(
+                                            VideoSummary {
+                                                video_id: id.clone(),
+                                                title: title.clone(),
+                                                author: String::new(),
+                                                channel_id: None,
+                                                duration: None,
+                                                view_count: None,
+                                                published_time: sent.clone(),
+                                                thumbnail_url: None,
+                                                avatar_url: None,
+                                                is_live: false,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .mt_1p5()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded_full()
+                                        .when(unread, |d| d.bg(rgb(0xff0033))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .line_clamp(2)
+                                                .child(n.title.clone()),
+                                        )
+                                        .when_some(n.sent_time.clone(), |col, t| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(t),
+                                            )
+                                        }),
+                                )
+                                .when_some(thumb, |row, frame| {
+                                    row.child(
+                                        img(frame)
+                                            .flex_shrink_0()
+                                            .w(px(72.))
+                                            .h(px(40.))
+                                            .rounded(px(6.))
+                                            .object_fit(ObjectFit::Cover),
+                                    )
+                                })
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_quick_search_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("quick-search-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(84.))
+            .bg(rgb(0x000000).opacity(0.55))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_quick_search = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("quick-search-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(620.))
+                    .max_h(px(500.))
+                    .rounded(px(16.))
+                    .bg(cx.theme().popover.opacity(0.88))
+                    .shadow_xl()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_4()
+                            .h(px(52.))
+                            .border_b_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .child(
+                                Icon::new(LucideIcon::Search)
+                                    .size(px(18.))
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.quick_search_input).appearance(false)),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(cx.theme().secondary)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Esc"),
+                            ),
+                    )
+                    .when(self.quick_search_loading, |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_3()
+                                .children((0..4).map(|i| render_compact_skeleton_row(i, false, cx))),
+                        )
+                    })
+                    .when(!self.quick_search_loading && !self.quick_search_results.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .id("quick-search-results")
+                                .flex()
+                                .flex_col()
+                                .overflow_y_scroll()
+                                .max_h(px(420.))
+                                .p_2()
+                                .gap_1()
+                                .children(self.quick_search_results.iter().take(12).map(|video| {
+                                    let thumb = video
+                                        .thumbnail_url
+                                        .as_ref()
+                                        .and_then(|u| self.thumbnails.get(u));
+                                    let v = video.clone();
+                                    render_compact_video_row(
+                                        "quick-search",
+                                        video,
+                                        thumb,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.show_quick_search = false;
+                                            this.open_video(v.clone(), window, cx);
+                                        }),
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .when(
+                        !self.quick_search_loading && self.quick_search_results.is_empty(),
+                        |card| {
+                            card.child(
+                                div()
+                                    .px_4()
+                                    .py_5()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Type a query and press Enter to search YouTube from anywhere."),
+                            )
+                        },
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_miniplayer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let snap = self.player.snapshot();
         let vp = window.viewport_size();
@@ -1829,12 +2236,15 @@ impl YouTubeApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .w_full()
+                    .overflow_hidden()
+                    .gap_1p5()
                     .px_2p5()
                     .py_2()
                     .child(
                         div()
                             .id("miniplayer-play-pause")
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1861,6 +2271,7 @@ impl YouTubeApp {
                     .child(
                         div()
                             .id("miniplayer-mute")
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1891,8 +2302,11 @@ impl YouTubeApp {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .child(
                                 div()
+                                    .w_full()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(cx.theme().foreground)
@@ -1901,8 +2315,11 @@ impl YouTubeApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .overflow_hidden()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
+                                    .truncate()
                                     .child(format!("{pos_str} / {dur_str}")),
                             ),
                     ),
@@ -2161,6 +2578,57 @@ impl YouTubeApp {
                             })),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p_4()
+                    .rounded(cx.theme().radius_lg)
+                    .bg(cx.theme().secondary.opacity(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("UI Scale"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Current scale: {}%", (self.ui_scale * 100.0).round() as i32)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .children([0.85_f32, 1.0, 1.15, 1.25].into_iter().enumerate().map(|(i, scale)| {
+                                let active = (self.ui_scale - scale).abs() < 0.02;
+                                let label = format!("{}%", (scale * 100.0).round() as i32);
+                                Button::new(SharedString::from(format!("ui-scale-{i}")))
+                                    .rounded_full()
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.outline())
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.ui_scale = scale;
+                                        window.set_rem_size(px(16.0 * scale));
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 }
@@ -2206,183 +2674,18 @@ impl Render for YouTubeApp {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .when(!is_fullscreen_watch, |this| this.child(self.render_sidebar(cx)))
-                    .child(div().flex_1().min_w_0().min_h_0().child(content)),
+                    .when(!is_fullscreen_watch, |this| this.child(self.render_sidebar(window, cx)))
+                    .child(div().flex_1().min_w_0().min_h_0().child(content))
+                    .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
+                        this.child(self.render_notifications_sidebar(window, cx))
+                    }),
             )
+            .when(self.show_quick_search, |this| {
+                this.child(self.render_quick_search_modal(cx))
+            })
             .when(
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),
                 |this| this.child(self.render_miniplayer(window, cx)),
-            )
-            .when(
-                !is_fullscreen_watch && self.show_notifications_menu && self.show_notifications_button,
-                |this| {
-                    this.child(
-                        div()
-                            .id("notifications-popover")
-                            .absolute()
-                            .top(px(58.))
-                            .right_4()
-                            .w(px(360.))
-                            .max_h(px(460.))
-                            .flex()
-                            .flex_col()
-                            .rounded(px(12.))
-                            .bg(cx.theme().popover)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .overflow_hidden()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_4()
-                                    .py_3()
-                                    .border_b_1()
-                                    .border_color(cx.theme().border)
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child("Notifications"),
-                                    )
-                                    .child(
-                                        Button::new("close-notifications")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Close")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_notifications_menu = false;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .when(self.account.is_none(), |pop| {
-                                pop.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_3()
-                                        .p_6()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("Sign in to view your YouTube notifications."),
-                                        )
-                                        .child(
-                                            Button::new("notif-signin")
-                                                .primary()
-                                                .small()
-                                                .label("Sign in")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.show_notifications_menu = false;
-                                                    this.start_webview_login(cx);
-                                                })),
-                                        ),
-                                )
-                            })
-                            .when(self.account.is_some(), |pop| {
-                                pop.child(
-                                    div()
-                                        .id("notifications-list")
-                                        .flex()
-                                        .flex_col()
-                                        .overflow_y_scroll()
-                                        .max_h(px(400.))
-                                        .when(self.notifications.is_empty(), |list| {
-                                            list.child(
-                                                div()
-                                                    .p_6()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(if self.notifications_loading {
-                                                        "Loading notifications…"
-                                                    } else {
-                                                        "No notifications right now."
-                                                    }),
-                                            )
-                                        })
-                                        .children(self.notifications.iter().enumerate().map(|(i, n)| {
-                                            let thumb = n
-                                                .thumbnail_url
-                                                .as_ref()
-                                                .and_then(|u| self.thumbnails.get(u))
-                                                .cloned();
-                                            let vid = n.video_id.clone();
-                                            let title = n.title.clone();
-                                            let sent = n.sent_time.clone();
-                                            div()
-                                                .id(SharedString::from(format!("notif-{i}")))
-                                                .flex()
-                                                .flex_row()
-                                                .items_start()
-                                                .gap_3()
-                                                .px_4()
-                                                .py_2p5()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(cx.theme().secondary.opacity(0.6)))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if let Some(id) = &vid {
-                                                        this.show_notifications_menu = false;
-                                                        this.open_video(
-                                                            VideoSummary {
-                                                                video_id: id.clone(),
-                                                                title: title.clone(),
-                                                                author: String::new(),
-                                                                channel_id: None,
-                                                                duration: None,
-                                                                view_count: None,
-                                                                published_time: sent.clone(),
-                                                                thumbnail_url: None,
-                                                                avatar_url: None,
-                                                                is_live: false,
-                                                            },
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .flex_1()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(cx.theme().foreground)
-                                                                .line_clamp(2)
-                                                                .child(n.title.clone()),
-                                                        )
-                                                        .when_some(n.sent_time.clone(), |col, t| {
-                                                            col.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(cx.theme().muted_foreground)
-                                                                    .child(t),
-                                                            )
-                                                        }),
-                                                )
-                                                .when_some(thumb, |row, frame| {
-                                                    row.child(
-                                                        img(frame)
-                                                            .w(px(64.))
-                                                            .h(px(36.))
-                                                            .rounded(px(6.))
-                                                            .object_fit(ObjectFit::Cover),
-                                                    )
-                                                })
-                                        })),
-                                )
-                            }),
-                    )
-                },
             )
     }
 }

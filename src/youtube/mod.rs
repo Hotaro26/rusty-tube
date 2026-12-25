@@ -108,6 +108,7 @@ pub struct YouTubeService {
     runtime: Arc<tokio::runtime::Runtime>,
     cookie: Arc<RwLock<Option<String>>>,
     client: Arc<RwLock<Option<Arc<Innertube>>>>,
+    anon_client: Arc<RwLock<Option<Arc<Innertube>>>>,
     http: reqwest::Client,
     image_cache: Arc<Mutex<HashMap<String, Arc<RenderImage>>>>,
     channel_avatar_urls: Arc<Mutex<HashMap<String, Option<String>>>>,
@@ -130,10 +131,29 @@ impl YouTubeService {
             runtime: Arc::new(runtime),
             cookie: Arc::new(RwLock::new(initial_cookie)),
             client: Arc::new(RwLock::new(None)),
+            anon_client: Arc::new(RwLock::new(None)),
             http,
             image_cache: Arc::new(Mutex::new(HashMap::new())),
             channel_avatar_urls: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    async fn innertube_anon(
+        anon_lock: &RwLock<Option<Arc<Innertube>>>,
+    ) -> Result<Arc<Innertube>> {
+        {
+            let guard = anon_lock.read().await;
+            if let Some(yt) = guard.as_ref() {
+                return Ok(yt.clone());
+            }
+        }
+        let yt = Innertube::new()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to initialize anonymous InnerTube: {e}"))?;
+        let arc = Arc::new(yt);
+        let mut guard = anon_lock.write().await;
+        *guard = Some(arc.clone());
+        Ok(arc)
     }
 
     pub fn runtime(&self) -> Arc<tokio::runtime::Runtime> {
@@ -248,6 +268,7 @@ impl YouTubeService {
             let mut chips: Vec<CategoryChip> = feed
                 .filter_chips
                 .into_iter()
+                .filter(|c| !c.text.eq_ignore_ascii_case("custom feed"))
                 .map(|c| CategoryChip {
                     text: c.text,
                     params: c.params,
@@ -649,6 +670,7 @@ impl YouTubeService {
 
     pub fn load_watch_blocking(&self, video_id: String) -> Result<WatchData> {
         let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
@@ -745,6 +767,57 @@ impl YouTubeService {
                                 height,
                                 is_muxed: true,
                             });
+                        }
+                    }
+                }
+            }
+
+            if stream_options.iter().all(|o| o.height <= 360) {
+                if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
+                    if let Ok(anon_player) = anon_yt.get_video_info(&video_id).await {
+                        if let Some(streaming) = &anon_player.streaming_data {
+                            let mut adaptive = streaming.adaptive_formats.clone();
+                            adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
+                            for fmt in &adaptive {
+                                if fmt.is_video_only() {
+                                    if let Ok(url) =
+                                        innertube_rs::endpoints::player::resolve_stream_url_full(
+                                            fmt,
+                                            &anon_yt.player.decipherer,
+                                            anon_yt.session.po_token.as_deref(),
+                                            None,
+                                        )
+                                    {
+                                        let height = fmt.height.unwrap_or(0);
+                                        let label = fmt
+                                            .quality_label
+                                            .clone()
+                                            .unwrap_or_else(|| format!("{height}p"));
+                                        if !stream_options
+                                            .iter()
+                                            .any(|o: &StreamOption| o.label == label)
+                                        {
+                                            stream_options.push(StreamOption {
+                                                label,
+                                                url,
+                                                height,
+                                                is_muxed: false,
+                                            });
+                                        }
+                                    }
+                                } else if fmt.is_audio_only() && audio_url.is_none() {
+                                    if let Ok(url) =
+                                        innertube_rs::endpoints::player::resolve_stream_url_full(
+                                            fmt,
+                                            &anon_yt.player.decipherer,
+                                            anon_yt.session.po_token.as_deref(),
+                                            None,
+                                        )
+                                    {
+                                        audio_url = Some(url);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -989,5 +1062,20 @@ fn normalize_url(url: &str) -> String {
         format!("https:{url}")
     } else {
         url.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::YouTubeService;
+
+    #[test]
+    #[ignore]
+    fn inspect_watch_streams() {
+        let svc = YouTubeService::new(None).unwrap();
+        let watch = svc.load_watch_blocking("dQw4w9WgXcQ".to_string()).unwrap();
+        println!("OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
+        println!("HAS_AUDIO: {}", watch.audio_url.is_some());
+        println!("SELECTED: {:?}", watch.selected_video_url.is_some());
     }
 }
