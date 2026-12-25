@@ -8,8 +8,8 @@ use crate::app::cards::{
     render_grid_video_card, render_youtube_logo,
 };
 use crate::app::downloads::{
-    DownloadItem, DownloadModalState, default_download_dir, load_saved_download_dir,
-    load_saved_downloads, save_download_dir,
+    DownloadControl, DownloadItem, DownloadModalState, default_download_dir,
+    load_saved_download_dir, load_saved_downloads, save_download_dir,
 };
 use crate::app::swipe_cue::{SwipeCue, SwipeTurned, pop_icon_scale};
 use crate::auth;
@@ -77,6 +77,19 @@ pub enum QuickSearchBg {
     Solid,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoRefreshTrigger {
+    Both,
+    DoubleClick,
+    RightClick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadsSplitLayout {
+    Vertical,
+    Horizontal,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoContextMenu {
     pub video: VideoSummary,
@@ -141,9 +154,14 @@ pub struct YouTubeApp {
     pub menu_glass_effect: bool,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
+    pub logo_refresh_trigger: LogoRefreshTrigger,
+    pub last_logo_click: Option<std::time::Instant>,
     pub ui_scale: f32,
     pub up_next_width: f32,
     pub resizing_up_next: bool,
+    pub downloads_split_layout: DownloadsSplitLayout,
+    pub downloads_split_size: f32,
+    pub resizing_downloads_split: bool,
     pub video_context_menu: Option<VideoContextMenu>,
     pub play_next_queue: Vec<VideoSummary>,
     pub show_save_playlist_modal: bool,
@@ -155,6 +173,7 @@ pub struct YouTubeApp {
     pub new_playlist_input: Entity<InputState>,
     pub download_dir: String,
     pub downloads: Vec<DownloadItem>,
+    pub download_controls: HashMap<String, DownloadControl>,
     pub download_modal: Option<DownloadModalState>,
     pub show_notifications_menu: bool,
     pub notifications_loading: bool,
@@ -396,9 +415,23 @@ impl YouTubeApp {
                 "translucent" => QuickSearchBg::Translucent,
                 _ => QuickSearchBg::Blurred,
             },
+            logo_refresh_trigger: match load_saved_string("logo_refresh_trigger", "both").as_str() {
+                "double_click" => LogoRefreshTrigger::DoubleClick,
+                "right_click" => LogoRefreshTrigger::RightClick,
+                _ => LogoRefreshTrigger::Both,
+            },
+            last_logo_click: None,
             ui_scale: load_saved_f32("ui_scale", 1.0).clamp(0.75, 1.5),
             up_next_width: load_saved_f32("up_next_width", 360.0).clamp(260.0, 560.0),
             resizing_up_next: false,
+            downloads_split_layout: match load_saved_string("downloads_split_layout", "vertical")
+                .as_str()
+            {
+                "horizontal" => DownloadsSplitLayout::Horizontal,
+                _ => DownloadsSplitLayout::Vertical,
+            },
+            downloads_split_size: load_saved_f32("downloads_split_size", 380.0).clamp(160.0, 720.0),
+            resizing_downloads_split: false,
             video_context_menu: None,
             play_next_queue: Vec::new(),
             show_save_playlist_modal: false,
@@ -410,6 +443,7 @@ impl YouTubeApp {
             new_playlist_input,
             download_dir: load_saved_download_dir(),
             downloads: load_saved_downloads(),
+            download_controls: HashMap::new(),
             download_modal: None,
             show_notifications_menu: false,
             notifications_loading: false,
@@ -901,6 +935,12 @@ impl YouTubeApp {
             self.load_home_feed(None, cx);
         }
         cx.notify();
+    }
+
+    pub fn refresh_home_feed(&mut self, cx: &mut Context<Self>) {
+        let chip = self.active_chip.clone();
+        self.feed_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.load_home_feed(chip, cx);
     }
 
     pub fn navigate_downloads(&mut self, cx: &mut Context<Self>) {
@@ -1427,8 +1467,45 @@ impl YouTubeApp {
                         div()
                             .id("youtube-logo-home")
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate_home(cx);
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, window, cx| {
+                                    if matches!(
+                                        this.logo_refresh_trigger,
+                                        LogoRefreshTrigger::RightClick | LogoRefreshTrigger::Both
+                                    ) {
+                                        this.refresh_home_feed(cx);
+                                        gpui_kit::component::WindowExt::push_notification(
+                                            window,
+                                            "Refreshing home feed…",
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let now = std::time::Instant::now();
+                                let allow_double = matches!(
+                                    this.logo_refresh_trigger,
+                                    LogoRefreshTrigger::DoubleClick | LogoRefreshTrigger::Both
+                                );
+                                let is_double = allow_double
+                                    && this
+                                        .last_logo_click
+                                        .is_some_and(|prev| now.duration_since(prev).as_millis() < 420);
+                                this.last_logo_click = Some(now);
+                                if is_double {
+                                    this.last_logo_click = None;
+                                    this.refresh_home_feed(cx);
+                                    gpui_kit::component::WindowExt::push_notification(
+                                        window,
+                                        "Refreshing home feed…",
+                                        cx,
+                                    );
+                                } else {
+                                    this.navigate_home(cx);
+                                }
                             }))
                             .child(render_youtube_logo(cx)),
                     ),
@@ -3545,8 +3622,12 @@ impl YouTubeApp {
         let menu_glass_write = app_entity.clone();
         let qs_bg_read = app_entity.clone();
         let qs_bg_write = app_entity.clone();
+        let logo_trig_read = app_entity.clone();
+        let logo_trig_write = app_entity.clone();
         let dl_dir_read = app_entity.clone();
         let dl_dir_write = app_entity.clone();
+        let dl_layout_read = app_entity.clone();
+        let dl_layout_write = app_entity.clone();
 
         Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
@@ -3916,6 +3997,37 @@ impl YouTubeApp {
                             )
                             .item(
                                 SettingItem::new(
+                                    "Logo Refresh Gesture",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("both".into(), "Both (Right & Double Click)".into()),
+                                            ("double_click".into(), "Double Click".into()),
+                                            ("right_click".into(), "Right Click".into()),
+                                        ],
+                                        move |cx| match logo_trig_read.read(cx).logo_refresh_trigger {
+                                            LogoRefreshTrigger::Both => "both".into(),
+                                            LogoRefreshTrigger::DoubleClick => "double_click".into(),
+                                            LogoRefreshTrigger::RightClick => "right_click".into(),
+                                        },
+                                        move |val, cx| {
+                                            let next = match val.as_ref() {
+                                                "double_click" => LogoRefreshTrigger::DoubleClick,
+                                                "right_click" => LogoRefreshTrigger::RightClick,
+                                                _ => LogoRefreshTrigger::Both,
+                                            };
+                                            save_string_setting("logo_refresh_trigger", val.as_ref());
+                                            logo_trig_write.update(cx, |this, cx| {
+                                                this.logo_refresh_trigger = next;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("both"),
+                                )
+                                .description("Choose how clicking the RustyTube header logo refreshes the homepage."),
+                            )
+                            .item(
+                                SettingItem::new(
                                     "Quick Search Background",
                                     SettingField::dropdown(
                                         vec![
@@ -3973,6 +4085,42 @@ impl YouTubeApp {
                                     .default_value(default_download_dir()),
                                 )
                                 .description("Folder path where downloaded videos are saved (defaults to ~/Downloads/RustyTube)."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Downloads Split Separator",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("vertical".into(), "Vertical (Side by Side)".into()),
+                                            ("horizontal".into(), "Horizontal (Stacked)".into()),
+                                        ],
+                                        move |cx| match dl_layout_read.read(cx).downloads_split_layout {
+                                            DownloadsSplitLayout::Vertical => "vertical".into(),
+                                            DownloadsSplitLayout::Horizontal => "horizontal".into(),
+                                        },
+                                        move |val, cx| {
+                                            let next = match val.as_ref() {
+                                                "horizontal" => DownloadsSplitLayout::Horizontal,
+                                                _ => DownloadsSplitLayout::Vertical,
+                                            };
+                                            save_string_setting("downloads_split_layout", val.as_ref());
+                                            dl_layout_write.update(cx, |this, cx| {
+                                                this.downloads_split_layout = next;
+                                                this.downloads_split_size = match next {
+                                                    DownloadsSplitLayout::Vertical => 380.0,
+                                                    DownloadsSplitLayout::Horizontal => 240.0,
+                                                };
+                                                save_f32_setting(
+                                                    "downloads_split_size",
+                                                    this.downloads_split_size,
+                                                );
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("vertical"),
+                                )
+                                .description("Layout for separating active downloads from downloaded videos (drag the separator to resize)."),
                             ),
                     ),
             ])
@@ -4044,6 +4192,25 @@ impl Render for YouTubeApp {
                     this.up_next_width = (vp_w - ev_x - 24.0).clamp(260.0, max_w);
                     cx.notify();
                 }
+                if this.resizing_downloads_split {
+                    let sidebar_w: f32 = if this.sidebar_collapsed { 52.0 } else { 216.0 };
+                    match this.downloads_split_layout {
+                        DownloadsSplitLayout::Vertical => {
+                            let vp_w: f32 = window.viewport_size().width.into();
+                            let ev_x: f32 = ev.position.x.into();
+                            let max_w = (vp_w - sidebar_w - 320.0).max(260.0);
+                            this.downloads_split_size =
+                                (ev_x - sidebar_w - 20.0).clamp(240.0, max_w);
+                        }
+                        DownloadsSplitLayout::Horizontal => {
+                            let vp_h: f32 = window.viewport_size().height.into();
+                            let ev_y: f32 = ev.position.y.into();
+                            let max_h = (vp_h - 260.0).max(160.0);
+                            this.downloads_split_size = (ev_y - 120.0).clamp(140.0, max_h);
+                        }
+                    }
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -4052,6 +4219,10 @@ impl Render for YouTubeApp {
                     if this.resizing_up_next {
                         this.resizing_up_next = false;
                         save_f32_setting("up_next_width", this.up_next_width);
+                    }
+                    if this.resizing_downloads_split {
+                        this.resizing_downloads_split = false;
+                        save_f32_setting("downloads_split_size", this.downloads_split_size);
                     }
                 }),
             )
