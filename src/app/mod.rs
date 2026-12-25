@@ -802,6 +802,11 @@ impl YouTubeApp {
         for cid in dl_cids {
             app.enqueue_channel_avatar(cid, cx);
         }
+        app.history = load_history_cache(app.active_account_id.as_deref());
+        if !app.history.is_empty() {
+            let hist = app.history.clone();
+            app.enqueue_video_images(&hist, cx);
+        }
         app.load_home_feed(None, cx);
         app.fetch_github_profile(cx);
         app
@@ -1053,7 +1058,12 @@ impl YouTubeApp {
                         app.unseen_notifications_count = 0;
                         app.load_notifications(cx);
                         app.refresh_user_playlists(cx);
-                        app.load_home_feed(None, cx);
+                        app.history = load_history_cache(app.active_account_id.as_deref());
+        if !app.history.is_empty() {
+            let hist = app.history.clone();
+            app.enqueue_video_images(&hist, cx);
+        }
+        app.load_home_feed(None, cx);
                     }
                     Err(e) => {
                         app.login_error = Some(e.to_string());
@@ -1086,6 +1096,11 @@ impl YouTubeApp {
         self.notifications.clear();
         self.unseen_notifications_count = 0;
         self.user_playlists = load_playlists_cache(Some(&acc.id)).unwrap_or_default();
+        self.history = load_history_cache(Some(&acc.id));
+        if !self.history.is_empty() {
+            let hist = self.history.clone();
+            self.enqueue_video_images(&hist, cx);
+        }
         self.selected_playlist = None;
         self.playlist_videos.clear();
         self.show_toast(format!("Switched to {}", acc.name), cx);
@@ -1100,7 +1115,12 @@ impl YouTubeApp {
             this.update(cx, |app, cx| {
                 app.refresh_account(cx);
                 app.refresh_user_playlists(cx);
-                app.load_home_feed(None, cx);
+                app.history = load_history_cache(app.active_account_id.as_deref());
+        if !app.history.is_empty() {
+            let hist = app.history.clone();
+            app.enqueue_video_images(&hist, cx);
+        }
+        app.load_home_feed(None, cx);
             })
             .ok();
         })
@@ -1154,7 +1174,12 @@ impl YouTubeApp {
                 .background_spawn(async move { yt.set_cookie_blocking(None) })
                 .await;
             this.update(cx, |app, cx| {
-                app.load_home_feed(None, cx);
+                app.history = load_history_cache(app.active_account_id.as_deref());
+        if !app.history.is_empty() {
+            let hist = app.history.clone();
+            app.enqueue_video_images(&hist, cx);
+        }
+        app.load_home_feed(None, cx);
             })
             .ok();
         })
@@ -2040,6 +2065,7 @@ impl YouTubeApp {
         if self.history.len() > 50 {
             self.history.truncate(50);
         }
+        save_history_cache(self.active_account_id.as_deref(), &self.history);
 
         self.route = Route::Watch(video_id.clone());
         self.watch_loading = true;
@@ -7711,5 +7737,97 @@ fn load_playlists_cache(account_id: Option<&str>) -> Option<Vec<PlaylistSummary>
             })
             .collect(),
     )
+}
+
+fn history_cache_path(account_id: Option<&str>) -> Option<std::path::PathBuf> {
+    let suffix = account_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            id.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "anon".to_string());
+    settings_file_path().map(|p| p.with_file_name(format!("history_{suffix}.json")))
+}
+
+fn save_history_cache(account_id: Option<&str>, history: &[VideoSummary]) {
+    let Some(path) = history_cache_path(account_id) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::json!(history.iter().take(50).map(|v| serde_json::json!({
+        "video_id": v.video_id,
+        "title": v.title,
+        "author": v.author,
+        "channel_id": v.channel_id,
+        "duration": v.duration,
+        "view_count": v.view_count,
+        "published_time": v.published_time,
+        "thumbnail_url": v.thumbnail_url,
+        "avatar_url": v.avatar_url,
+        "is_live": v.is_live,
+    })).collect::<Vec<_>>());
+    if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_history_cache(account_id: Option<&str>) -> Vec<VideoSummary> {
+    let Some(path) = history_cache_path(account_id) else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter_map(|v| {
+            Some(VideoSummary {
+                video_id: v.get("video_id")?.as_str()?.to_string(),
+                title: v.get("title")?.as_str()?.to_string(),
+                author: v
+                    .get("author")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Unknown")
+                    .to_string(),
+                channel_id: v
+                    .get("channel_id")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                duration: v
+                    .get("duration")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                view_count: v
+                    .get("view_count")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                published_time: v
+                    .get("published_time")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                thumbnail_url: v
+                    .get("thumbnail_url")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                avatar_url: v
+                    .get("avatar_url")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                is_live: v.get("is_live").and_then(|b| b.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
