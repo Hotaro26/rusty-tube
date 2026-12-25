@@ -64,19 +64,29 @@ jobs:
         run: |
           brew install mpv cmake pkg-config
 
-      - name: Install Windows dependencies (libmpv + cmake)
+      - name: Install Windows dependencies (libmpv)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install -y cmake llvm mpv
-          # Download libmpv dev archive for linking
-          $mpvUrl = "https://sourceforge.net/projects/mpv-player-windows/files/libmpv/mpv-dev-x86_64-20240922-git-36c1330.7z/download"
-          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\libmpv" | Out-Null
-          curl.exe -L -o "$env:RUNNER_TEMP\libmpv.7z" $mpvUrl
-          7z x "$env:RUNNER_TEMP\libmpv.7z" "-o$env:RUNNER_TEMP\libmpv" -y
-          echo "LIBMPV_DIR=$env:RUNNER_TEMP\libmpv" >> $env:GITHUB_ENV
-          echo "LIB=$env:RUNNER_TEMP\libmpv\lib;$env:LIB" >> $env:GITHUB_ENV
-          echo "INCLUDE=$env:RUNNER_TEMP\libmpv\include;$env:INCLUDE" >> $env:GITHUB_ENV
+          $rel = Invoke-RestMethod -Headers @{ "User-Agent" = "RustyTube-CI" } "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+          if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" } | Select-Object -First 1 }
+          $mpvDir = "$env:RUNNER_TEMP\libmpv"
+          New-Item -ItemType Directory -Force -Path $mpvDir | Out-Null
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:RUNNER_TEMP\libmpv.7z"
+          7z x "$env:RUNNER_TEMP\libmpv.7z" "-o$mpvDir" -y
+          $def = Get-ChildItem -Path $mpvDir -Recurse -Filter "mpv.def" | Select-Object -First 1
+          $dllA = Get-ChildItem -Path $mpvDir -Recurse -Filter "libmpv.dll.a" | Select-Object -First 1
+          if ($def) {
+            $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = & $vsWhere -latest -property installationPath
+            $libExe = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter "lib.exe" | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1
+            & $libExe.FullName "/def:$($def.FullName)" "/machine:x64" "/out:$mpvDir\mpv.lib"
+          } elseif ($dllA) {
+            Copy-Item $dllA.FullName "$mpvDir\mpv.lib"
+          }
+          echo "LIBMPV_DIR=$mpvDir" >> $env:GITHUB_ENV
+          echo "LIB=$mpvDir;$env:LIB" >> $env:GITHUB_ENV
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
@@ -101,8 +111,9 @@ jobs:
           $stage = "rustytube-${{ matrix.platform }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/youtube-gpui.exe" "$stage/"
-          if (Test-Path "$env:RUNNER_TEMP\libmpv\libmpv-2.dll") {
-            Copy-Item "$env:RUNNER_TEMP\libmpv\libmpv-2.dll" "$stage/"
+          $dll = Get-ChildItem -Path $env:LIBMPV_DIR -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if ($dll) {
+            Copy-Item $dll.FullName "$stage/"
           }
           Copy-Item "assets/rustytube.ico" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
