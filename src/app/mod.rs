@@ -15,9 +15,15 @@ use crate::youtube::{
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::empty::{
+    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::setting::{
+    SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+};
 use gpui_kit::component::slider::{SliderEvent, SliderState, SliderValue};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode};
 use gpui_kit::{
     AnyElement, AppContext as _, AsyncWindowContext, Context, Entity, FocusHandle, Focusable as _,
@@ -33,7 +39,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
     Home,
-    Trending,
+    Downloads,
     History,
 }
 
@@ -293,7 +299,7 @@ impl YouTubeApp {
         let mut app = Self {
             yt,
             player,
-            sidebar_collapsed: false,
+            sidebar_collapsed: load_saved_sidebar_collapsed(),
             route: Route::Feed(NavSection::Home),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -629,12 +635,9 @@ impl YouTubeApp {
                 }
                 cx.notify();
             }
-            Route::Feed(NavSection::Trending) => {
+            Route::Feed(NavSection::Downloads) => {
                 self.stop_player_if_away();
-                self.route = Route::Feed(NavSection::Trending);
-                if self.feed_videos.is_empty() && !self.feed_loading {
-                    self.load_trending_only(cx);
-                }
+                self.route = Route::Feed(NavSection::Downloads);
                 cx.notify();
             }
             Route::Feed(NavSection::History) => {
@@ -801,39 +804,10 @@ impl YouTubeApp {
         cx.notify();
     }
 
-    pub fn navigate_trending(&mut self, cx: &mut Context<Self>) {
+    pub fn navigate_downloads(&mut self, cx: &mut Context<Self>) {
         self.stop_player_if_away();
-        self.set_route(Route::Feed(NavSection::Trending));
-        self.load_trending_only(cx);
-    }
-
-    fn load_trending_only(&mut self, cx: &mut Context<Self>) {
-        self.feed_loading = true;
-        self.feed_error = None;
+        self.set_route(Route::Feed(NavSection::Downloads));
         cx.notify();
-
-        let yt = self.yt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_spawn(async move { yt.fetch_trending_blocking() })
-                .await;
-
-            this.update(cx, |app, cx| {
-                app.feed_loading = false;
-                match res {
-                    Ok(videos) => {
-                        app.enqueue_video_images(&videos, cx);
-                        app.feed_videos = videos;
-                    }
-                    Err(e) => {
-                        app.feed_error = Some(e.to_string());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     pub fn load_home_feed(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
@@ -1322,6 +1296,7 @@ impl YouTubeApp {
                             .hover(|s| s.bg(cx.theme().secondary.opacity(0.7)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sidebar_collapsed = !this.sidebar_collapsed;
+                                save_sidebar_collapsed(this.sidebar_collapsed);
                                 cx.notify();
                             }))
                             .child(
@@ -1575,7 +1550,7 @@ impl YouTubeApp {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let is_home = matches!(self.route, Route::Feed(NavSection::Home));
-        let is_trending = matches!(self.route, Route::Feed(NavSection::Trending));
+        let is_downloads = matches!(self.route, Route::Feed(NavSection::Downloads));
         let is_history = matches!(self.route, Route::Feed(NavSection::History));
         let is_settings = matches!(self.route, Route::Settings);
 
@@ -1615,12 +1590,12 @@ impl YouTubeApp {
                     cx,
                 ))
                 .child(self.render_mini_nav_item(
-                    "mini-trending",
-                    "Trending",
-                    LucideIcon::Flame,
-                    is_trending,
+                    "mini-downloads",
+                    "Downloads",
+                    LucideIcon::Download,
+                    is_downloads,
                     cx.listener(|this, _, _, cx| {
-                        this.navigate_trending(cx);
+                        this.navigate_downloads(cx);
                     }),
                     cx,
                 ))
@@ -1672,12 +1647,12 @@ impl YouTubeApp {
                 cx,
             ))
             .child(self.render_nav_item(
-                "nav-trending",
-                "Trending",
-                LucideIcon::Flame,
-                is_trending,
+                "nav-downloads",
+                "Downloads",
+                LucideIcon::Download,
+                is_downloads,
                 cx.listener(|this, _, _, cx| {
-                    this.navigate_trending(cx);
+                    this.navigate_downloads(cx);
                 }),
                 cx,
             ))
@@ -1815,6 +1790,9 @@ impl YouTubeApp {
         if section == NavSection::History {
             return self.render_history_page(window, cx);
         }
+        if section == NavSection::Downloads {
+            return self.render_downloads_page(cx);
+        }
         let (cols, card_w) = self.grid_layout(window);
         let skeleton_count = cols * 4;
 
@@ -1876,19 +1854,6 @@ impl YouTubeApp {
                         })),
                 )
             })
-            .when(section == NavSection::Trending, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .text_xl()
-                        .font_bold()
-                        .text_color(cx.theme().foreground)
-                        .child("Trending"),
-                )
-            })
             .when(self.feed_loading, |this| {
                 this.child(
                     div()
@@ -1929,11 +1894,7 @@ impl YouTubeApp {
                                     .small()
                                     .label("Retry")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if section == NavSection::Trending {
-                                            this.navigate_trending(cx);
-                                        } else {
-                                            this.load_home_feed(this.active_chip.clone(), cx);
-                                        }
+                                        this.load_home_feed(this.active_chip.clone(), cx);
                                     })),
                             ),
                         ),
@@ -3122,403 +3083,392 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = cx.theme().mode.is_dark();
-        let is_signed_in = self.account.is_some();
-        let account_name = self
-            .account
-            .as_ref()
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| "Not signed in".to_string());
-
+    fn render_downloads_page(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .id("settings-scroll")
+            .id("downloads-page")
             .flex()
             .flex_col()
             .size_full()
-            .overflow_y_scroll()
             .p_6()
-            .gap_5()
-            .max_w(px(720.))
+            .gap_4()
             .child(
                 div()
                     .text_xl()
                     .font_bold()
                     .text_color(cx.theme().foreground)
-                    .child("Settings"),
+                    .child("Downloads"),
             )
-            // Account / YouTube Login Card
             .child(
                 div()
+                    .flex_1()
                     .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.5))
+                    .items_center()
+                    .justify_center()
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
+                        Empty::new().header(
+                            EmptyHeader::new()
+                                .media(
+                                    EmptyMedia::new()
+                                        .with_variant(EmptyMediaVariant::Icon)
+                                        .child(
+                                            Icon::new(LucideIcon::Download)
+                                                .size(px(22.))
+                                                .text_color(cx.theme().foreground),
+                                        ),
+                                )
+                                .title(EmptyTitle::new().child("No downloads yet"))
+                                .description(EmptyDescription::new().child(
+                                    "Offline video downloads will appear here once implemented.",
+                                )),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let app_entity = cx.entity();
+        let account_app = app_entity.clone();
+        let theme_app = app_entity.clone();
+        let scale_app = app_entity.clone();
+        let player_bg_read = app_entity.clone();
+        let player_bg_write = app_entity.clone();
+        let cc_read = app_entity.clone();
+        let cc_write = app_entity.clone();
+        let sb_read = app_entity.clone();
+        let sb_write = app_entity.clone();
+        let create_read = app_entity.clone();
+        let create_write = app_entity.clone();
+        let notif_read = app_entity.clone();
+        let notif_write = app_entity.clone();
+
+        Settings::new("rustytube-settings")
+            .with_group_variant(GroupBoxVariant::Outline)
+            .pages([
+                SettingPage::new("Account")
+                    .icon(LucideIcon::User)
+                    .default_open(true)
+                    .resettable(false)
+                    .description("Manage your YouTube sign-in session and account cookies.")
+                    .group(
+                        SettingGroup::new()
+                            .title("YouTube Session")
+                            .item(SettingItem::render(move |_, _, cx| {
+                                let app = account_app.read(cx);
+                                let is_signed_in = app.account.is_some();
+                                let account_name = app
+                                    .account
+                                    .as_ref()
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_else(|| "Not signed in".to_string());
+                                let login_in_progress = app.login_in_progress;
+                                let login_error = app.login_error.clone();
+                                let btn_app = account_app.clone();
+
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_0p5()
+                                    .gap_2()
+                                    .w_full()
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child("YouTube Account"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(if is_signed_in {
-                                                format!("Signed in as {account_name}")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_medium()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(if is_signed_in {
+                                                                format!("Signed in as {account_name}")
+                                                            } else {
+                                                                "Not signed in".to_string()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child("Sign in via WebView to load personalized feeds, playlists, and notifications."),
+                                                    ),
+                                            )
+                                            .child(if !is_signed_in {
+                                                Button::new("settings-login")
+                                                    .primary()
+                                                    .small()
+                                                    .loading(login_in_progress)
+                                                    .icon(LucideIcon::User)
+                                                    .label(if login_in_progress {
+                                                        "Signing in..."
+                                                    } else {
+                                                        "Sign in with YouTube"
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        btn_app.update(cx, |this, cx| {
+                                                            this.start_webview_login(cx);
+                                                        });
+                                                    })
+                                                    .into_any_element()
                                             } else {
-                                                "Sign in via WebView to load personalized feed and account cookies".to_string()
+                                                Button::new("settings-logout")
+                                                    .outline()
+                                                    .small()
+                                                    .label("Sign out")
+                                                    .on_click(move |_, _, cx| {
+                                                        btn_app.update(cx, |this, cx| {
+                                                            this.sign_out(cx);
+                                                        });
+                                                    })
+                                                    .into_any_element()
                                             }),
-                                    ),
-                            )
-                            .child(
+                                    )
+                                    .when_some(login_error, |this, err| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().danger)
+                                                .child(err),
+                                        )
+                                    })
+                            })),
+                    ),
+                SettingPage::new("Appearance")
+                    .icon(LucideIcon::Sun)
+                    .resettable(false)
+                    .description("Customize theme mode and global UI scaling.")
+                    .group(
+                        SettingGroup::new()
+                            .title("Theme & Scale")
+                            .item(SettingItem::render(move |_, _, cx| {
+                                let is_dark = cx.theme().mode.is_dark();
+                                let _ = &theme_app;
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
-                                    .when(!is_signed_in, |this| {
-                                        this.child(
-                                            Button::new("settings-login")
-                                                .primary()
-                                                .small()
-                                                .loading(self.login_in_progress)
-                                                .icon(LucideIcon::User)
-                                                .label(if self.login_in_progress {
-                                                    "Signing in…"
+                                    .justify_between()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child("Color Theme"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Switch between Dark and Light mode"),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("settings-toggle-theme")
+                                            .outline()
+                                            .small()
+                                            .icon(if is_dark {
+                                                LucideIcon::Sun
+                                            } else {
+                                                LucideIcon::Moon
+                                            })
+                                            .label(if is_dark {
+                                                "Switch to Light"
+                                            } else {
+                                                "Switch to Dark"
+                                            })
+                                            .on_click(|_, window, cx| {
+                                                let next = if cx.theme().mode.is_dark() {
+                                                    ThemeMode::Light
                                                 } else {
-                                                    "Sign in with YouTube"
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.start_webview_login(cx);
-                                                })),
-                                        )
-                                    })
-                                    .when(is_signed_in, |this| {
-                                        this.child(
-                                            Button::new("settings-logout")
-                                                .outline()
-                                                .small()
-                                                .label("Sign out")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.sign_out(cx);
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .when_some(self.login_error.clone(), |this, err| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(err),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_4()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
+                                                    ThemeMode::Dark
+                                                };
+                                                Theme::change(next, Some(window), cx);
+                                            }),
+                                    )
+                            }))
+                            .item(SettingItem::render(move |_, _, cx| {
+                                let cur_scale = scale_app.read(cx).ui_scale;
                                 div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Player UI Background"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Solid (theme colors), glass, or no pill"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .id("player-bg-solid")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .text_xs()
-                                    .font_medium()
-                                    .cursor_pointer()
-                                    .when(self.player_ui_bg == PlayerUiBg::Solid, |s| {
-                                        s.bg(cx.theme().foreground)
-                                            .text_color(cx.theme().background)
-                                    })
-                                    .when(self.player_ui_bg != PlayerUiBg::Solid, |s| {
-                                        s.bg(cx.theme().secondary)
-                                            .text_color(cx.theme().foreground)
-                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player_ui_bg = PlayerUiBg::Solid;
-                                        cx.notify();
-                                    }))
-                                    .child("Solid"),
-                            )
-                            .child(
-                                div()
-                                    .id("player-bg-glass")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .text_xs()
-                                    .font_medium()
-                                    .cursor_pointer()
-                                    .when(self.player_ui_bg == PlayerUiBg::Glass, |s| {
-                                        s.bg(cx.theme().foreground)
-                                            .text_color(cx.theme().background)
-                                    })
-                                    .when(self.player_ui_bg != PlayerUiBg::Glass, |s| {
-                                        s.bg(cx.theme().secondary)
-                                            .text_color(cx.theme().foreground)
-                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player_ui_bg = PlayerUiBg::Glass;
-                                        cx.notify();
-                                    }))
-                                    .child("Glass"),
-                            )
-                            .child(
-                                div()
-                                    .id("player-bg-none")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .text_xs()
-                                    .font_medium()
-                                    .cursor_pointer()
-                                    .when(self.player_ui_bg == PlayerUiBg::None, |s| {
-                                        s.bg(cx.theme().foreground)
-                                            .text_color(cx.theme().background)
-                                    })
-                                    .when(self.player_ui_bg != PlayerUiBg::None, |s| {
-                                        s.bg(cx.theme().secondary)
-                                            .text_color(cx.theme().foreground)
-                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.player_ui_bg = PlayerUiBg::None;
-                                        cx.notify();
-                                    }))
-                                    .child("None"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_4()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Appearance"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Switch between Dark and Light theme"),
-                            ),
-                    )
-                    .child(
-                        Button::new("settings-toggle-theme")
-                            .outline()
-                            .small()
-                            .icon(if is_dark {
-                                LucideIcon::Sun
-                            } else {
-                                LucideIcon::Moon
-                            })
-                            .label(if is_dark {
-                                "Switch to Light"
-                            } else {
-                                "Switch to Dark"
-                            })
-                            .on_click(|_, window, cx| {
-                                let next = if cx.theme().mode.is_dark() {
-                                    ThemeMode::Light
-                                } else {
-                                    ThemeMode::Dark
-                                };
-                                Theme::change(next, Some(window), cx);
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_4()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Show Create button"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Display the + Create pill in the top bar"),
-                            ),
-                    )
-                    .child(
-                        Switch::new("settings-show-create")
-                            .checked(self.show_create_button)
-                            .on_change(cx.listener(|this, value, _, cx| {
-                                this.show_create_button = *value;
-                                cx.notify();
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child("UI Scale"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "Current scale: {}%",
+                                                        (cur_scale * 100.0).round() as i32
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .children([0.85_f32, 1.0, 1.15, 1.25].into_iter().enumerate().map(|(i, scale)| {
+                                                let active = (cur_scale - scale).abs() < 0.02;
+                                                let label = format!("{}%", (scale * 100.0).round() as i32);
+                                                let app_c = scale_app.clone();
+                                                Button::new(SharedString::from(format!("ui-scale-{i}")))
+                                                    .rounded_full()
+                                                    .xsmall()
+                                                    .when(active, |b| b.primary())
+                                                    .when(!active, |b| b.outline())
+                                                    .label(label)
+                                                    .on_click(move |_, window, cx| {
+                                                        app_c.update(cx, |this, cx| {
+                                                            this.ui_scale = scale;
+                                                            window.set_rem_size(px(16.0 * scale));
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                            })),
+                                    )
                             })),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_4()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("Show Notifications"),
+                SettingPage::new("Player")
+                    .icon(LucideIcon::Play)
+                    .description("Configure video player overlay appearance and playback defaults.")
+                    .group(
+                        SettingGroup::new()
+                            .title("Player Controls")
+                            .item(
+                                SettingItem::new(
+                                    "Player UI Background",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("solid".into(), "Solid (Theme)".into()),
+                                            ("glass".into(), "Glass".into()),
+                                            ("none".into(), "None (No Pill)".into()),
+                                        ],
+                                        move |cx| match player_bg_read.read(cx).player_ui_bg {
+                                            PlayerUiBg::Solid => "solid".into(),
+                                            PlayerUiBg::Glass => "glass".into(),
+                                            PlayerUiBg::None => "none".into(),
+                                        },
+                                        move |val, cx| {
+                                            let next = match val.as_ref() {
+                                                "glass" => PlayerUiBg::Glass,
+                                                "none" => PlayerUiBg::None,
+                                                _ => PlayerUiBg::Solid,
+                                            };
+                                            player_bg_write.update(cx, |this, cx| {
+                                                this.player_ui_bg = next;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("solid"),
+                                )
+                                .description("Choose solid theme-colored pills, translucent glass, or no background pill."),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Display the notifications bell in the top bar"),
+                            .item(
+                                SettingItem::new(
+                                    "Captions Enabled",
+                                    SettingField::switch(
+                                        move |cx| cc_read.read(cx).captions_enabled,
+                                        move |val, cx| {
+                                            cc_write.update(cx, |this, cx| {
+                                                this.captions_enabled = val;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Show timed subtitles/captions when available."),
                             ),
-                    )
-                    .child(
-                        Switch::new("settings-show-notifications")
-                            .checked(self.show_notifications_button)
-                            .on_change(cx.listener(|this, value, _, cx| {
-                                this.show_notifications_button = *value;
-                                if !*value {
-                                    this.show_notifications_menu = false;
-                                }
-                                cx.notify();
-                            })),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_4()
-                    .rounded(cx.theme().radius_lg)
-                    .bg(cx.theme().secondary.opacity(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("UI Scale"),
+                SettingPage::new("Interface")
+                    .icon(LucideIcon::Settings)
+                    .description("Control sidebar and top bar visibility.")
+                    .group(
+                        SettingGroup::new()
+                            .title("Navigation & Toolbar")
+                            .item(
+                                SettingItem::new(
+                                    "Collapse Sidebar",
+                                    SettingField::switch(
+                                        move |cx| sb_read.read(cx).sidebar_collapsed,
+                                        move |val, cx| {
+                                            save_sidebar_collapsed(val);
+                                            sb_write.update(cx, |this, cx| {
+                                                this.sidebar_collapsed = val;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Saved automatically across restarts."),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("Current scale: {}%", (self.ui_scale * 100.0).round() as i32)),
+                            .item(
+                                SettingItem::new(
+                                    "Show Create Button",
+                                    SettingField::switch(
+                                        move |cx| create_read.read(cx).show_create_button,
+                                        move |val, cx| {
+                                            create_write.update(cx, |this, cx| {
+                                                this.show_create_button = val;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Display the + Create pill in the top bar."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Show Notifications",
+                                    SettingField::switch(
+                                        move |cx| notif_read.read(cx).show_notifications_button,
+                                        move |val, cx| {
+                                            notif_write.update(cx, |this, cx| {
+                                                this.show_notifications_button = val;
+                                                if !val {
+                                                    this.show_notifications_menu = false;
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Display the notifications bell and drawer."),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .children([0.85_f32, 1.0, 1.15, 1.25].into_iter().enumerate().map(|(i, scale)| {
-                                let active = (self.ui_scale - scale).abs() < 0.02;
-                                let label = format!("{}%", (scale * 100.0).round() as i32);
-                                Button::new(SharedString::from(format!("ui-scale-{i}")))
-                                    .rounded_full()
-                                    .xsmall()
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.outline())
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.ui_scale = scale;
-                                        window.set_rem_size(px(16.0 * scale));
-                                        cx.notify();
-                                    }))
-                            })),
                     ),
-            )
+            ])
             .into_any_element()
     }
 }
@@ -3698,4 +3648,44 @@ fn transcribe_voice_file(wav_path: &str) -> Result<String, String> {
     }
 
     Err("Voice recorded, but no local STT engine (whisper-cli / vosk-transcriber) found on PATH".to_string())
+}
+
+fn settings_file_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| {
+        std::path::PathBuf::from(h)
+            .join(".config")
+            .join("youtube-gpui")
+            .join("settings.json")
+    })
+}
+
+fn load_saved_sidebar_collapsed() -> bool {
+    let Some(path) = settings_file_path() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("sidebar_collapsed").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+fn save_sidebar_collapsed(collapsed: bool) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert("sidebar_collapsed".to_string(), serde_json::Value::Bool(collapsed));
+    if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
+        let _ = std::fs::write(path, json);
+    }
 }
