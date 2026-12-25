@@ -35,6 +35,7 @@ impl YouTubeApp {
     }
 
     pub fn render_watch_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let is_fullscreen = self.player_fullscreen || window.is_fullscreen();
         if self.watch_loading && self.watch_data.is_none() {
             let (stacked, up_next_col_w, _, player_h) = self.watch_layout_metrics(window);
             let snapshot = self.player.snapshot();
@@ -47,17 +48,25 @@ impl YouTubeApp {
 
             let player_skeleton = div()
                 .relative()
-                .w_full()
-                .h(player_h)
-                .rounded(px(12.))
+                .map(|d| {
+                    if is_fullscreen {
+                        d.size_full()
+                    } else {
+                        d.w_full().h(player_h).rounded(px(12.))
+                    }
+                })
                 .overflow_hidden()
                 .bg(rgb(0x0f0f0f))
                 .when_some(snapshot.frame.clone(), |box_div, frame| {
                     box_div.child(
                         img(frame)
                             .size_full()
-                            .rounded(px(12.))
-                            .object_fit(ObjectFit::Cover),
+                            .when(!is_fullscreen, |i| i.rounded(px(12.)))
+                            .object_fit(if is_fullscreen {
+                                ObjectFit::Contain
+                            } else {
+                                ObjectFit::Cover
+                            }),
                     )
                 })
                 .when(snapshot.frame.is_none(), |box_div| {
@@ -65,7 +74,7 @@ impl YouTubeApp {
                         inner.child(
                             img(frame)
                                 .size_full()
-                                .rounded(px(12.))
+                                .when(!is_fullscreen, |i| i.rounded(px(12.)))
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
@@ -85,6 +94,10 @@ impl YouTubeApp {
                             .child(youtube_loading_ring("yt-watch-skeleton-loader", 46.0)),
                     )
                 });
+
+            if is_fullscreen {
+                return player_skeleton.into_any_element();
+            }
 
             let left_col = div()
                 .flex()
@@ -192,7 +205,6 @@ impl YouTubeApp {
         };
 
         let snapshot = self.player.snapshot();
-        let is_fullscreen = window.is_fullscreen();
 
         if is_fullscreen {
             let vp_w: f32 = window.viewport_size().width.into();
@@ -513,7 +525,11 @@ impl YouTubeApp {
                             img(frame)
                                 .size_full()
                                 .when(!is_fullscreen, |i| i.rounded(px(12.)))
-                                .object_fit(ObjectFit::Cover),
+                                .object_fit(if is_fullscreen {
+                                    ObjectFit::Contain
+                                } else {
+                                    ObjectFit::Cover
+                                }),
                         )
                     })
                     .when(snapshot.frame.is_none(), |this| {
@@ -1110,9 +1126,8 @@ impl YouTubeApp {
                                             .rounded_full()
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(ctrl_hover))
-                                            .on_click(cx.listener(|_, _, window, cx| {
-                                                window.toggle_fullscreen();
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_player_fullscreen(window, cx);
                                             }))
                                             .child(
                                                 Icon::new(if is_fullscreen {

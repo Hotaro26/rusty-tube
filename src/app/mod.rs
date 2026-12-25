@@ -172,6 +172,7 @@ pub struct YouTubeApp {
     pub description_expanded: bool,
     pub comments_expanded: bool,
     pub theater_mode: bool,
+    pub player_fullscreen: bool,
     pub captions_enabled: bool,
     pub subtitle_font_size: f32,
     pub subtitle_bg_enabled: bool,
@@ -613,6 +614,7 @@ impl YouTubeApp {
             description_expanded: false,
             comments_expanded: false,
             theater_mode: false,
+            player_fullscreen: false,
             captions_enabled: load_saved_bool("captions_enabled", false),
             subtitle_font_size: saved_sub_size,
             subtitle_bg_enabled: saved_sub_bg,
@@ -1522,6 +1524,7 @@ impl YouTubeApp {
     }
 
     fn stop_player_if_away(&mut self) {
+        self.player_fullscreen = false;
         if matches!(self.route, Route::Watch(_)) {
             if let Some(watch) = &self.watch_data {
                 self.miniplayer_video = Some(VideoSummary {
@@ -2033,6 +2036,7 @@ impl YouTubeApp {
         self.miniplayer_video = Some(summary.clone());
         self.history.retain(|v| v.video_id != video_id);
         self.history.insert(0, summary);
+        self.focus_handle.focus(window, cx);
         if self.history.len() > 50 {
             self.history.truncate(50);
         }
@@ -2480,6 +2484,15 @@ impl YouTubeApp {
         }
     }
 
+    pub fn toggle_player_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !(self.player_fullscreen || window.is_fullscreen());
+        self.player_fullscreen = next;
+        if window.is_fullscreen() != next {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
+    }
+
     pub fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -2612,8 +2625,7 @@ impl YouTubeApp {
                 cx.notify();
             }
             "f" => {
-                window.toggle_fullscreen();
-                cx.notify();
+                self.toggle_player_fullscreen(window, cx);
             }
             "t" => {
                 self.theater_mode = !self.theater_mode;
@@ -2625,11 +2637,13 @@ impl YouTubeApp {
                 cx.notify();
             }
             "i" => {
+                if self.player_fullscreen || window.is_fullscreen() {
+                    self.toggle_player_fullscreen(window, cx);
+                }
                 self.activate_miniplayer(cx);
             }
-            "escape" if window.is_fullscreen() => {
-                window.toggle_fullscreen();
-                cx.notify();
+            "escape" if self.player_fullscreen || window.is_fullscreen() => {
+                self.toggle_player_fullscreen(window, cx);
             }
             ">" => {
                 self.player.set_speed((snap.speed + 0.25).min(2.0));
@@ -7074,7 +7088,7 @@ impl YouTubeApp {
 impl Render for YouTubeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_fullscreen_watch =
-            window.is_fullscreen() && matches!(self.route, Route::Watch(_));
+            (self.player_fullscreen || window.is_fullscreen()) && matches!(self.route, Route::Watch(_));
         let content = match self.route.clone() {
             Route::Feed(section) => self.render_feed_page(section, window, cx),
             Route::Playlist(_) => self.render_playlists_page(window, cx),
