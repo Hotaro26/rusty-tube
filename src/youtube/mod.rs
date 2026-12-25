@@ -120,6 +120,13 @@ pub struct AccountProfile {
     pub avatar_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WatchAccountStatus {
+    pub is_subscribed: bool,
+    pub is_liked: bool,
+    pub saved_playlist_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistSummary {
     pub id: String,
@@ -1585,6 +1592,180 @@ impl YouTubeService {
                 .await?;
             Ok(res.playlist_id.unwrap_or_default())
         })
+    }
+
+    pub fn fetch_watch_account_status_blocking(
+        &self,
+        video_id: String,
+    ) -> Result<WatchAccountStatus> {
+        let client_lock = self.client.clone();
+        self.runtime.block_on(async move {
+            let client = client_lock
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Not signed in"))?;
+
+            let next_payload = serde_json::json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
+            let pl_payload = serde_json::json!({
+                "videoIds": [&video_id],
+            });
+
+            let (next_res, pl_res) = tokio::join!(
+                client.session.post_innertube("/next", next_payload),
+                client
+                    .session
+                    .post_innertube("/playlist/get_add_to_playlist", pl_payload)
+            );
+
+            let mut status = WatchAccountStatus::default();
+            if let Ok(resp) = next_res {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    extract_watch_account_flags(&val, &mut status);
+                }
+            }
+            if let Ok(resp) = pl_res {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    extract_saved_playlists(&val, &mut status.saved_playlist_ids);
+                }
+            }
+            Ok(status)
+        })
+    }
+
+    pub fn set_channel_subscription_blocking(
+        &self,
+        channel_id: String,
+        subscribe: bool,
+    ) -> Result<()> {
+        let client_lock = self.client.clone();
+        self.runtime.block_on(async move {
+            let client = client_lock
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required"))?;
+            if subscribe {
+                client.subscribe(&[&channel_id]).await?;
+            } else {
+                client.unsubscribe(&[&channel_id]).await?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_video_like_blocking(&self, video_id: String, like: bool) -> Result<()> {
+        let client_lock = self.client.clone();
+        self.runtime.block_on(async move {
+            let client = client_lock
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required"))?;
+            if like {
+                client.like(&video_id).await?;
+            } else {
+                client
+                    .session
+                    .post_innertube(
+                        "/like/removelike",
+                        serde_json::json!({ "target": { "videoId": video_id } }),
+                    )
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn extract_watch_account_flags(v: &serde_json::Value, out: &mut WatchAccountStatus) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(sub) = map.get("subscribeButtonRenderer") {
+                if let Some(b) = sub.get("subscribed").and_then(|x| x.as_bool()) {
+                    out.is_subscribed = b;
+                }
+            }
+            if let Some(sub_vm) = map.get("subscribeButtonViewModel") {
+                if let Some(b) = sub_vm
+                    .get("subscribeButtonContent")
+                    .and_then(|c| c.get("subscribed"))
+                    .and_then(|x| x.as_bool())
+                {
+                    out.is_subscribed = b;
+                }
+            }
+            if let Some(like_btn) = map.get("likeButtonRenderer") {
+                if like_btn.get("likeStatus").and_then(|s| s.as_str()) == Some("LIKE") {
+                    out.is_liked = true;
+                }
+            }
+            if let Some(like_vm) = map.get("likeButtonViewModel") {
+                if let Some(ls) = like_vm
+                    .get("likeStatusEntity")
+                    .and_then(|e| e.get("likeStatus"))
+                    .and_then(|s| s.as_str())
+                {
+                    if ls == "LIKE" {
+                        out.is_liked = true;
+                    }
+                }
+                if like_vm
+                    .get("toggleButtonViewModel")
+                    .and_then(|t| t.get("isToggled"))
+                    .and_then(|b| b.as_bool())
+                    == Some(true)
+                {
+                    out.is_liked = true;
+                }
+            }
+            for child in map.values() {
+                extract_watch_account_flags(child, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                extract_watch_account_flags(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_saved_playlists(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(opt) = map.get("playlistAddToOptionRenderer") {
+                let contains = opt
+                    .get("containsSelectedVideos")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s == "ALL" || s == "SOME")
+                    || opt
+                        .get("isSelected")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                if contains {
+                    if let Some(pid) = opt.get("playlistId").and_then(|s| s.as_str()) {
+                        if !pid.is_empty() && !out.iter().any(|x| x == pid) {
+                            out.push(pid.to_string());
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                extract_saved_playlists(child, out);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                extract_saved_playlists(item, out);
+            }
+        }
+        _ => {}
     }
 }
 

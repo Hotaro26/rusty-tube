@@ -232,6 +232,7 @@ pub struct YouTubeApp {
     pub history: Vec<VideoSummary>,
     pub subscribed_channels: HashSet<String>,
     pub liked_videos: HashSet<String>,
+    pub saved_video_playlists: HashMap<String, HashSet<String>>,
     pub thumbnails: HashMap<String, Arc<RenderImage>>,
     pub channel_avatars: HashMap<String, Arc<RenderImage>>,
     loading_thumbs: HashSet<String>,
@@ -705,6 +706,7 @@ impl YouTubeApp {
             history: Vec::new(),
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
+            saved_video_playlists: HashMap::new(),
             thumbnails: HashMap::new(),
             channel_avatars: HashMap::new(),
             loading_thumbs: HashSet::new(),
@@ -1019,6 +1021,9 @@ impl YouTubeApp {
         self.user_playlists.clear();
         self.selected_playlist = None;
         self.playlist_videos.clear();
+        self.saved_video_playlists.clear();
+        self.subscribed_channels.clear();
+        self.liked_videos.clear();
         self.login_error = None;
         cx.notify();
 
@@ -1164,6 +1169,9 @@ impl YouTubeApp {
         self.user_playlists.clear();
         self.selected_playlist = None;
         self.playlist_videos.clear();
+        self.saved_video_playlists.clear();
+        self.subscribed_channels.clear();
+        self.liked_videos.clear();
         self.login_error = None;
         cx.notify();
 
@@ -1899,6 +1907,10 @@ impl YouTubeApp {
             .update(cx, |s, cx| s.set_value(SliderValue::Single(0.0), window, cx));
         cx.notify();
 
+        if self.account.is_some() {
+            self.fetch_watch_account_status(video_id.clone(), cx);
+        }
+
         let yt_fast = self.yt.clone();
         let fast_vid = video_id.clone();
         let fast_expected = video_id.clone();
@@ -2033,6 +2045,107 @@ impl YouTubeApp {
     pub fn set_and_save_mute(&mut self, muted: bool) {
         self.player.set_mute(muted);
         save_bool_setting("player_muted", muted);
+    }
+
+    pub fn fetch_watch_account_status(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if self.account.is_none() || video_id.is_empty() {
+            return;
+        }
+        let yt = self.yt.clone();
+        let expected_vid = video_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_watch_account_status_blocking(video_id) })
+                .await;
+            this.update(cx, |app, cx| {
+                if let Ok(status) = res {
+                    if status.is_liked {
+                        app.liked_videos.insert(expected_vid.clone());
+                    } else {
+                        app.liked_videos.remove(&expected_vid);
+                    }
+                    if let Some(watch) = &app.watch_data {
+                        if watch.detail.video_id == expected_vid && !watch.detail.channel_id.is_empty() {
+                            if status.is_subscribed {
+                                app.subscribed_channels.insert(watch.detail.channel_id.clone());
+                            } else {
+                                app.subscribed_channels.remove(&watch.detail.channel_id);
+                            }
+                        }
+                    } else if matches!(&app.route, Route::Watch(cur) if *cur == expected_vid) {
+                        // Store channel subscription once watch_data lands if needed
+                        if let Some(h) = app.history.iter().find(|v| v.video_id == expected_vid) {
+                            if let Some(cid) = &h.channel_id {
+                                if status.is_subscribed {
+                                    app.subscribed_channels.insert(cid.clone());
+                                } else {
+                                    app.subscribed_channels.remove(cid);
+                                }
+                            }
+                        }
+                    }
+                    let set: HashSet<String> = status.saved_playlist_ids.into_iter().collect();
+                    app.saved_video_playlists.insert(expected_vid, set);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_watch_subscribe(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        let was_sub = self.subscribed_channels.contains(&channel_id);
+        let next = !was_sub;
+        if next {
+            self.subscribed_channels.insert(channel_id.clone());
+        } else {
+            self.subscribed_channels.remove(&channel_id);
+        }
+        cx.notify();
+        if self.account.is_none() || channel_id.is_empty() {
+            return;
+        }
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    yt.set_channel_subscription_blocking(channel_id, next)
+                })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_toast(format!("Subscription sync failed: {e}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_watch_like(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let was_liked = self.liked_videos.contains(&video_id);
+        let next = !was_liked;
+        if next {
+            self.liked_videos.insert(video_id.clone());
+        } else {
+            self.liked_videos.remove(&video_id);
+        }
+        cx.notify();
+        if self.account.is_none() || video_id.is_empty() {
+            return;
+        }
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.set_video_like_blocking(video_id, next) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_toast(format!("Like sync failed: {e}"), cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn retry_with_fallback_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
@@ -4397,6 +4510,8 @@ impl YouTubeApp {
 
         let yt = self.yt.clone();
         let pid = playlist_id.clone();
+        let pid_save = playlist_id;
+        let vid_save = video_id.clone();
         let ptitle = playlist_title.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
@@ -4406,6 +4521,10 @@ impl YouTubeApp {
                 app.saving_playlist = false;
                 match res {
                     Ok(()) => {
+                        app.saved_video_playlists
+                            .entry(vid_save)
+                            .or_default()
+                            .insert(pid_save);
                         app.show_save_playlist_modal = false;
                         app.show_toast(format!("Saved to {ptitle}"), cx);
                     }
@@ -4434,6 +4553,7 @@ impl YouTubeApp {
 
         let yt = self.yt.clone();
         let t = title.clone();
+        let vid_save = video_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_spawn(async move { yt.create_playlist_with_video_blocking(t, video_id) })
@@ -4443,6 +4563,10 @@ impl YouTubeApp {
                 match res {
                     Ok(new_id) => {
                         if !new_id.is_empty() {
+                            app.saved_video_playlists
+                                .entry(vid_save)
+                                .or_default()
+                                .insert(new_id.clone());
                             app.user_playlists.insert(
                                 0,
                                 PlaylistSummary {
@@ -4596,6 +4720,11 @@ impl YouTubeApp {
                                     .children(self.user_playlists.iter().enumerate().map(|(i, pl)| {
                                         let pid = pl.id.clone();
                                         let ptitle = pl.title.clone();
+                                        let already_saved = self
+                                            .save_playlist_video_id
+                                            .as_ref()
+                                            .and_then(|vid| self.saved_video_playlists.get(vid))
+                                            .is_some_and(|set| set.contains(&pid));
                                         div()
                                             .id(SharedString::from(format!("pl-row-{i}")))
                                             .flex()
@@ -4606,6 +4735,7 @@ impl YouTubeApp {
                                             .py_2()
                                             .rounded(px(10.))
                                             .cursor_pointer()
+                                            .when(already_saved, |s| s.bg(cx.theme().secondary.opacity(0.6)))
                                             .hover(|s| s.bg(cx.theme().secondary))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.add_to_existing_playlist(
@@ -4622,7 +4752,11 @@ impl YouTubeApp {
                                                     .items_center()
                                                     .gap_2()
                                                     .child(
-                                                        Icon::new(LucideIcon::ListVideo)
+                                                        Icon::new(if already_saved {
+                                                            LucideIcon::Check
+                                                        } else {
+                                                            LucideIcon::ListVideo
+                                                        })
                                                             .size(px(15.))
                                                             .text_color(cx.theme().muted_foreground),
                                                     )

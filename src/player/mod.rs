@@ -420,6 +420,10 @@ fn run_mpv_worker(
         set_opt(mpv, "ytdl", "no");
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");
+        set_opt(mpv, "cache-pause", "yes");
+        set_opt(mpv, "cache-pause-initial", "yes");
+        set_opt(mpv, "cache-pause-wait", "1");
+        set_opt(mpv, "initial-audio-sync", "yes");
         set_opt(mpv, "demuxer-max-bytes", "64M");
         set_opt(mpv, "demuxer-readahead-secs", "5");
         set_opt(mpv, "demuxer-seekable-cache", "yes");
@@ -482,6 +486,8 @@ fn run_mpv_worker(
         let mut pending_seek_secs: Option<f64> = None;
         let mut active_epoch: u64 = 0;
         let mut file_loaded = false;
+        let mut user_muted = initial_muted;
+        let mut temp_muted_for_frame = false;
 
         'main: loop {
             while let Ok(cmd) = rx.try_recv() {
@@ -494,11 +500,13 @@ fn run_mpv_worker(
                     } => {
                         active_epoch = epoch;
                         file_loaded = false;
+                        temp_muted_for_frame = true;
                         pending_audio_url = audio_url;
                         pending_seek_secs = seek_secs;
                         let ua = user_agent_for_stream_url(&video_url);
                         set_opt(mpv, "user-agent", ua);
                         set_prop_str(mpv, "user-agent", ua);
+                        set_prop_flag(mpv, "mute", true);
                         set_prop_flag(mpv, "pause", true);
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
                     }
@@ -518,7 +526,10 @@ fn run_mpv_worker(
                         set_prop_double(mpv, "volume", vol);
                     }
                     PlayerCommand::SetMute(muted) => {
-                        set_prop_flag(mpv, "mute", muted);
+                        user_muted = muted;
+                        if !temp_muted_for_frame {
+                            set_prop_flag(mpv, "mute", muted);
+                        }
                     }
                     PlayerCommand::SetSpeed(speed) => {
                         set_prop_double(mpv, "speed", speed);
@@ -528,6 +539,7 @@ fn run_mpv_worker(
                     }
                     PlayerCommand::Stop => {
                         file_loaded = false;
+                        temp_muted_for_frame = false;
                         pending_audio_url = None;
                         pending_seek_secs = None;
                         run_cmd(mpv, &["stop"]);
@@ -637,6 +649,13 @@ fn run_mpv_worker(
                         && file_loaded
                         && active_epoch == playback_epoch.load(Ordering::Acquire)
                     {
+                        if temp_muted_for_frame {
+                            let buffering_now = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
+                            if !buffering_now {
+                                temp_muted_for_frame = false;
+                                set_prop_flag(mpv, "mute", user_muted);
+                            }
+                        }
                         if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, buf) {
                             let img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
                             if let Ok(mut g) = snapshot.lock() {
@@ -654,8 +673,12 @@ fn run_mpv_worker(
             let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
             let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
             let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
-            let muted = get_prop_flag(mpv, "mute").unwrap_or(false);
             let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
+
+            if paused_for_cache && file_loaded && !temp_muted_for_frame {
+                temp_muted_for_frame = true;
+                set_prop_flag(mpv, "mute", true);
+            }
 
             if let Ok(mut g) = snapshot.lock() {
                 if file_loaded && active_epoch == playback_epoch.load(Ordering::Acquire) {
@@ -667,7 +690,7 @@ fn run_mpv_worker(
                     g.duration_secs = dur;
                 }
                 g.volume = vol;
-                g.muted = muted;
+                g.muted = user_muted;
                 g.speed = speed;
             }
 

@@ -1402,6 +1402,10 @@ impl YouTubeApp {
             .unwrap_or_else(|| "C".to_string());
         let is_subscribed = self.subscribed_channels.contains(&detail.channel_id);
         let is_liked = self.liked_videos.contains(&detail.video_id);
+        let is_saved = self
+            .saved_video_playlists
+            .get(&detail.video_id)
+            .is_some_and(|s| !s.is_empty());
         let video_id = detail.video_id.clone();
         let channel_id = detail.channel_id.clone();
 
@@ -1476,12 +1480,7 @@ impl YouTubeApp {
                                             .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.subscribed_channels.contains(&channel_id) {
-                                            this.subscribed_channels.remove(&channel_id);
-                                        } else {
-                                            this.subscribed_channels.insert(channel_id.clone());
-                                        }
-                                        cx.notify();
+                                        this.toggle_watch_subscribe(channel_id.clone(), cx);
                                     }))
                                     .child(if is_subscribed {
                                         "Subscribed"
@@ -1519,12 +1518,7 @@ impl YouTubeApp {
                                             .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.liked_videos.contains(&video_id) {
-                                            this.liked_videos.remove(&video_id);
-                                        } else {
-                                            this.liked_videos.insert(video_id.clone());
-                                        }
-                                        cx.notify();
+                                        this.toggle_watch_like(video_id.clone(), cx);
                                     }))
                                     .child({
                                         let like_pop = pop_icon_scale("watch-like-pop", is_liked, window, cx);
@@ -1552,18 +1546,32 @@ impl YouTubeApp {
                                     .cursor_pointer()
                                     .text_sm()
                                     .font_medium()
-                                    .bg(cx.theme().secondary)
-                                    .text_color(cx.theme().foreground)
-                                    .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    .when(is_saved, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                    })
+                                    .when(!is_saved, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_save_playlist_modal(save_video_id.clone(), window, cx);
                                     }))
                                     .child(
-                                        Icon::new(LucideIcon::Bookmark)
-                                            .size(px(16.))
-                                            .text_color(cx.theme().foreground),
+                                        Icon::new(if is_saved {
+                                            LucideIcon::Check
+                                        } else {
+                                            LucideIcon::Bookmark
+                                        })
+                                        .size(px(16.))
+                                        .text_color(if is_saved {
+                                            cx.theme().background
+                                        } else {
+                                            cx.theme().foreground
+                                        }),
                                     )
-                                    .child("Save")
+                                    .child(if is_saved { "Saved" } else { "Save" })
                             })
                             .child({
                                 let dl_summary = crate::youtube::VideoSummary {
