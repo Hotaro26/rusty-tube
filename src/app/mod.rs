@@ -20,6 +20,7 @@ use gpui_kit::component::empty::{
 };
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
@@ -95,6 +96,11 @@ pub struct YouTubeApp {
     pub feed_loading_more: bool,
     pub feed_error: Option<String>,
     feed_scroll_handle: ScrollHandle,
+    search_scroll_handle: ScrollHandle,
+    history_scroll_handle: ScrollHandle,
+    notifications_scroll_handle: ScrollHandle,
+    pub watch_left_scroll_handle: ScrollHandle,
+    pub watch_right_scroll_handle: ScrollHandle,
 
     pub search_videos: Vec<VideoSummary>,
     pub search_loading: bool,
@@ -115,6 +121,7 @@ pub struct YouTubeApp {
     pub selected_caption_lang: Option<String>,
     pub show_create_button: bool,
     pub show_notifications_button: bool,
+    pub show_scrollbars: bool,
     pub player_ui_bg: PlayerUiBg,
     pub ui_scale: f32,
     pub show_save_playlist_modal: bool,
@@ -329,6 +336,11 @@ impl YouTubeApp {
             feed_loading_more: false,
             feed_error: None,
             feed_scroll_handle: ScrollHandle::new(),
+            search_scroll_handle: ScrollHandle::new(),
+            history_scroll_handle: ScrollHandle::new(),
+            notifications_scroll_handle: ScrollHandle::new(),
+            watch_left_scroll_handle: ScrollHandle::new(),
+            watch_right_scroll_handle: ScrollHandle::new(),
             search_videos: Vec::new(),
             search_loading: false,
             search_error: None,
@@ -347,6 +359,7 @@ impl YouTubeApp {
             selected_caption_lang: None,
             show_create_button: false,
             show_notifications_button: true,
+            show_scrollbars: load_saved_bool("show_scrollbars", true),
             player_ui_bg: PlayerUiBg::Solid,
             ui_scale: 1.0,
             show_save_playlist_modal: false,
@@ -1836,6 +1849,9 @@ impl YouTubeApp {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
+            .when(self.show_scrollbars, |d| {
+                d.vertical_scrollbar(&self.feed_scroll_handle)
+            })
             .p_5()
             .gap_4()
             .when(section == NavSection::Home && !self.home_chips.is_empty(), |this| {
@@ -1992,6 +2008,10 @@ impl YouTubeApp {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.history_scroll_handle)
+            .when(self.show_scrollbars, |d| {
+                d.vertical_scrollbar(&self.history_scroll_handle)
+            })
             .p_5()
             .gap_4()
             .child(
@@ -2055,6 +2075,10 @@ impl YouTubeApp {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.search_scroll_handle)
+            .when(self.show_scrollbars, |d| {
+                d.vertical_scrollbar(&self.search_scroll_handle)
+            })
             .p_5()
             .gap_4()
             .child(
@@ -2225,6 +2249,11 @@ impl YouTubeApp {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&self.notifications_scroll_handle)
+                        .when(self.show_scrollbars, |d| {
+                            d.vertical_scrollbar(&self.notifications_scroll_handle)
+                        })
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .when(self.notifications.is_empty(), |list| {
                             list.child(
                                 div()
@@ -2349,6 +2378,7 @@ impl YouTubeApp {
             .justify_center()
             .pt(top_pad)
             .bg(rgb(0x000000).opacity(0.74 * anim_p))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_quick_search = false;
                 cx.notify();
@@ -2421,6 +2451,7 @@ impl YouTubeApp {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .max_h(px(420.))
                                 .p_2()
                                 .gap_1()
@@ -2602,6 +2633,7 @@ impl YouTubeApp {
             .items_center()
             .justify_center()
             .bg(rgb(0x000000).opacity(0.68))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_save_playlist_modal = false;
                 cx.notify();
@@ -2706,6 +2738,7 @@ impl YouTubeApp {
                                     .flex_col()
                                     .max_h(px(220.))
                                     .overflow_y_scroll()
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
                                     .gap_1()
                                     .when(self.user_playlists.is_empty(), |l| {
                                         l.child(
@@ -2811,6 +2844,7 @@ impl YouTubeApp {
             .items_center()
             .justify_center()
             .bg(rgb(0x000000).opacity(0.68))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.show_download_wip_modal = false;
                 cx.notify();
@@ -3169,6 +3203,8 @@ impl YouTubeApp {
         let create_write = app_entity.clone();
         let notif_read = app_entity.clone();
         let notif_write = app_entity.clone();
+        let scroll_read = app_entity.clone();
+        let scroll_write = app_entity.clone();
 
         Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
@@ -3494,6 +3530,23 @@ impl YouTubeApp {
                                     .default_value(true),
                                 )
                                 .description("Display the notifications bell and drawer."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Show Scrollbars",
+                                    SettingField::switch(
+                                        move |cx| scroll_read.read(cx).show_scrollbars,
+                                        move |val, cx| {
+                                            save_bool_setting("show_scrollbars", val);
+                                            scroll_write.update(cx, |this, cx| {
+                                                this.show_scrollbars = val;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show gpui-kit scrollbars along scrollable pages."),
                             ),
                     ),
             ])
@@ -3797,19 +3850,27 @@ fn settings_file_path() -> Option<std::path::PathBuf> {
 }
 
 fn load_saved_sidebar_collapsed() -> bool {
-    let Some(path) = settings_file_path() else {
-        return false;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("sidebar_collapsed").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+    load_saved_bool("sidebar_collapsed", false)
 }
 
 fn save_sidebar_collapsed(collapsed: bool) {
+    save_bool_setting("sidebar_collapsed", collapsed);
+}
+
+fn load_saved_bool(key: &str, default: bool) -> bool {
+    let Some(path) = settings_file_path() else {
+        return default;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return default;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get(key).and_then(|b| b.as_bool()))
+        .unwrap_or(default)
+}
+
+fn save_bool_setting(key: &str, value: bool) {
     let Some(path) = settings_file_path() else {
         return;
     };
@@ -3821,7 +3882,7 @@ fn save_sidebar_collapsed(collapsed: bool) {
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    obj.insert("sidebar_collapsed".to_string(), serde_json::Value::Bool(collapsed));
+    obj.insert(key.to_string(), serde_json::Value::Bool(value));
     if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(path, json);
     }

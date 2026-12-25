@@ -4,6 +4,7 @@ use crate::app::swipe_cue::pop_icon_scale;
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
@@ -141,34 +142,75 @@ impl YouTubeApp {
         let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
         let related_column = self.render_up_next(&watch, cx);
 
+        if theater {
+            return div()
+                .id("watch-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.watch_left_scroll_handle)
+                .when(self.show_scrollbars, |d| {
+                    d.vertical_scrollbar(&self.watch_left_scroll_handle)
+                })
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .p_5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_6()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .child(player_viewport)
+                                .child(metadata_and_comments),
+                        )
+                        .child(div().w_full().child(related_column)),
+                )
+                .into_any_element();
+        }
+
         div()
-            .id("watch-scroll")
+            .id("watch-split")
+            .flex()
+            .flex_row()
             .size_full()
-            .overflow_y_scroll()
+            .gap_6()
             .p_5()
+            .overflow_hidden()
             .child(
                 div()
+                    .id("watch-left-scroll")
                     .flex()
-                    .when(theater, |s| s.flex_col())
-                    .when(!theater, |s| s.flex_row().items_start())
-                    .gap_6()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_4()
-                            .child(player_viewport)
-                            .child(metadata_and_comments),
-                    )
-                    .child(
-                        div()
-                            .when(theater, |s| s.w_full())
-                            .when(!theater, |s| s.w(px(380.)).flex_shrink_0())
-                            .child(related_column),
-                    ),
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.watch_left_scroll_handle)
+                    .when(self.show_scrollbars, |d| {
+                        d.vertical_scrollbar(&self.watch_left_scroll_handle)
+                    })
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .gap_4()
+                    .child(player_viewport)
+                    .child(metadata_and_comments),
+            )
+            .child(
+                div()
+                    .id("watch-right-scroll")
+                    .w(px(380.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.watch_right_scroll_handle)
+                    .when(self.show_scrollbars, |d| {
+                        d.vertical_scrollbar(&self.watch_right_scroll_handle)
+                    })
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .child(related_column),
             )
             .into_any_element()
     }
@@ -805,6 +847,7 @@ impl YouTubeApp {
                             s.backdrop_blur(px(26.)).backdrop_saturate(1.35)
                         })
                         .shadow_xl()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(speeds.into_iter().enumerate().map(|(idx, spd)| {
                             let is_active = (spd - cur_speed).abs() < 0.05;
@@ -867,6 +910,7 @@ impl YouTubeApp {
                             s.backdrop_blur(px(26.)).backdrop_saturate(1.35)
                         })
                         .shadow_xl()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .children(watch.stream_options.iter().enumerate().map(|(idx, opt)| {
                             let is_active = opt.label == self.selected_quality;
@@ -934,6 +978,7 @@ impl YouTubeApp {
                         .w(px(250.))
                         .max_h(px(320.))
                         .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .p_1p5()
                         .gap_0p5()
                         .rounded(px(12.))
