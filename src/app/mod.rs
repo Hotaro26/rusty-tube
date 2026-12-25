@@ -4,8 +4,8 @@ pub mod swipe_cue;
 pub mod watch;
 
 use crate::app::cards::{
-    render_compact_skeleton_row, render_compact_video_row, render_grid_skeleton_card,
-    render_grid_video_card, render_youtube_logo,
+    render_avatar, render_compact_skeleton_row, render_compact_video_row,
+    render_grid_skeleton_card, render_grid_video_card, render_youtube_logo,
 };
 use crate::app::downloads::{
     DownloadControl, DownloadItem, DownloadModalState, default_download_dir,
@@ -15,8 +15,8 @@ use crate::app::swipe_cue::{SwipeCue, SwipeTurned, pop_icon_scale};
 use crate::auth;
 use crate::player::{MpvPlayer, format_duration};
 use crate::youtube::{
-    AccountProfile, CategoryChip, NotificationItem, PlaylistSummary, VideoSummary, WatchData,
-    YouTubeService,
+    AccountProfile, CategoryChip, ChannelPageData, NotificationItem, PlaylistSummary, VideoSummary,
+    WatchData, YouTubeService,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -62,6 +62,7 @@ pub struct GitHubProfile {
 pub enum Route {
     Feed(NavSection),
     Playlist(PlaylistSummary),
+    Channel(String),
     Search(String),
     Watch(String),
     Settings,
@@ -147,6 +148,7 @@ pub struct YouTubeApp {
     feed_scroll_handle: ScrollHandle,
     search_scroll_handle: ScrollHandle,
     history_scroll_handle: ScrollHandle,
+    channel_scroll_handle: ScrollHandle,
     notifications_scroll_handle: ScrollHandle,
     downloads_scroll_handle: ScrollHandle,
     pub watch_left_scroll_handle: ScrollHandle,
@@ -161,6 +163,11 @@ pub struct YouTubeApp {
     pub watch_error: Option<String>,
     pub up_next_continuation: Option<String>,
     pub up_next_loading_more: bool,
+    pub channel_data: Option<ChannelPageData>,
+    pub channel_loading: bool,
+    pub channel_loading_more: bool,
+    pub channel_error: Option<String>,
+    pub channel_desc_expanded: bool,
     pub watch_thumbnail_url: Option<String>,
     pub description_expanded: bool,
     pub comments_expanded: bool,
@@ -582,6 +589,7 @@ impl YouTubeApp {
             feed_scroll_handle: ScrollHandle::new(),
             search_scroll_handle: ScrollHandle::new(),
             history_scroll_handle: ScrollHandle::new(),
+            channel_scroll_handle: ScrollHandle::new(),
             notifications_scroll_handle: ScrollHandle::new(),
             downloads_scroll_handle: ScrollHandle::new(),
             watch_left_scroll_handle: ScrollHandle::new(),
@@ -594,6 +602,11 @@ impl YouTubeApp {
             watch_error: None,
             up_next_continuation: None,
             up_next_loading_more: false,
+            channel_data: None,
+            channel_loading: false,
+            channel_loading_more: false,
+            channel_error: None,
+            channel_desc_expanded: false,
             watch_thumbnail_url: None,
             description_expanded: false,
             comments_expanded: false,
@@ -1373,6 +1386,19 @@ impl YouTubeApp {
                     cx.notify();
                 }
             }
+            Route::Channel(cid) => {
+                self.stop_player_if_away();
+                self.route = Route::Channel(cid.clone());
+                let already = self
+                    .channel_data
+                    .as_ref()
+                    .is_some_and(|c| c.channel_id == cid);
+                if !already && !self.channel_loading {
+                    self.fetch_channel_page(cid, cx);
+                } else {
+                    cx.notify();
+                }
+            }
             Route::Feed(NavSection::Downloads) => {
                 self.stop_player_if_away();
                 self.route = Route::Feed(NavSection::Downloads);
@@ -1599,6 +1625,137 @@ impl YouTubeApp {
                     }
                     Err(e) => {
                         app.playlist_videos_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_channel(
+        &mut self,
+        channel_id: String,
+        fallback_name: Option<String>,
+        fallback_avatar: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if channel_id.is_empty() {
+            return;
+        }
+        self.stop_player_if_away();
+        self.set_route(Route::Channel(channel_id.clone()));
+        if let Some(av) = &fallback_avatar {
+            self.enqueue_image(av.clone(), cx);
+        }
+        self.channel_data = fallback_name.map(|title| ChannelPageData {
+            channel_id: channel_id.clone(),
+            title,
+            description: None,
+            subscriber_count: None,
+            video_count: None,
+            custom_url: None,
+            avatar_url: fallback_avatar,
+            banner_url: None,
+            videos: Vec::new(),
+            continuation_token: None,
+        });
+        self.channel_desc_expanded = false;
+        self.channel_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.fetch_channel_page(channel_id, cx);
+    }
+
+    fn fetch_channel_page(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        self.channel_loading = true;
+        self.channel_loading_more = false;
+        self.channel_error = None;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let expected_id = channel_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_channel_page_blocking(channel_id) })
+                .await;
+
+            this.update(cx, |app, cx| {
+                if !matches!(&app.route, Route::Channel(cur) if *cur == expected_id) {
+                    return;
+                }
+                app.channel_loading = false;
+                match res {
+                    Ok(data) => {
+                        if let Some(banner) = &data.banner_url {
+                            app.enqueue_image(banner.clone(), cx);
+                        }
+                        if let Some(av) = &data.avatar_url {
+                            app.enqueue_image(av.clone(), cx);
+                        }
+                        app.enqueue_video_images(&data.videos, cx);
+                        app.channel_data = Some(data);
+                    }
+                    Err(e) => {
+                        app.channel_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn load_more_channel_videos(&mut self, cx: &mut Context<Self>) {
+        if self.channel_loading || self.channel_loading_more {
+            return;
+        }
+        let Some(ch) = &self.channel_data else {
+            return;
+        };
+        let Some(token) = ch.continuation_token.clone() else {
+            return;
+        };
+        let cid = ch.channel_id.clone();
+        let author = ch.title.clone();
+        let avatar_url = ch.avatar_url.clone();
+        self.channel_loading_more = true;
+        cx.notify();
+
+        let yt = self.yt.clone();
+        let expected_cid = cid.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    yt.fetch_channel_videos_continuation_blocking(cid, author, avatar_url, token)
+                })
+                .await;
+
+            this.update(cx, |app, cx| {
+                app.channel_loading_more = false;
+                if let Ok((videos, next_token)) = res {
+                    let new_items = if let Some(ch) = &app.channel_data {
+                        if ch.channel_id == expected_cid {
+                            let existing: HashSet<String> =
+                                ch.videos.iter().map(|v| v.video_id.clone()).collect();
+                            videos
+                                .into_iter()
+                                .filter(|v| !existing.contains(&v.video_id))
+                                .collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    if !new_items.is_empty() {
+                        app.enqueue_video_images(&new_items, cx);
+                    }
+                    if let Some(ch) = &mut app.channel_data {
+                        if ch.channel_id == expected_cid {
+                            ch.videos.extend(new_items);
+                            ch.continuation_token = next_token;
+                        }
                     }
                 }
                 cx.notify();
@@ -3386,6 +3543,18 @@ impl YouTubeApp {
                                 });
                             let v = video.clone();
                             let v_rc = video.clone();
+                            let ch_click = video.channel_id.clone().map(|cid| {
+                                let cname = video.author.clone();
+                                let cav = video.avatar_url.clone();
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.open_channel(
+                                        cid.clone(),
+                                        Some(cname.clone()),
+                                        cav.clone(),
+                                        cx,
+                                    );
+                                })) as crate::app::cards::ChannelClickHandler
+                            });
                             render_grid_video_card(
                                 video,
                                 card_w,
@@ -3403,6 +3572,7 @@ impl YouTubeApp {
                                         );
                                     },
                                 ))),
+                                ch_click,
                                 cx,
                             )
                         }))
@@ -3696,6 +3866,18 @@ impl YouTubeApp {
                                     });
                                 let v = video.clone();
                                 let v_rc = video.clone();
+                                let ch_click = video.channel_id.clone().map(|cid| {
+                                    let cname = video.author.clone();
+                                    let cav = video.avatar_url.clone();
+                                    Box::new(cx.listener(move |this, _, _, cx| {
+                                        this.open_channel(
+                                            cid.clone(),
+                                            Some(cname.clone()),
+                                            cav.clone(),
+                                            cx,
+                                        );
+                                    })) as crate::app::cards::ChannelClickHandler
+                                });
                                 render_grid_video_card(
                                     video,
                                     card_w,
@@ -3713,6 +3895,7 @@ impl YouTubeApp {
                                             );
                                         },
                                     ))),
+                                    ch_click,
                                     cx,
                                 )
                             })),
@@ -3726,6 +3909,270 @@ impl YouTubeApp {
             .child(inner)
             .when(self.show_scrollbars, |d| {
                 d.child(Scrollbar::vertical(&self.playlists_scroll_handle))
+            })
+            .into_any_element()
+    }
+
+    fn render_channel_page(
+        &mut self,
+        channel_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (_, card_w) = self.grid_layout(window);
+        if !self.channel_loading
+            && !self.channel_loading_more
+            && self
+                .channel_data
+                .as_ref()
+                .is_some_and(|c| c.continuation_token.is_some())
+        {
+            let offset_y: f32 = (-self.channel_scroll_handle.offset().y).into();
+            let max_y: f32 = self.channel_scroll_handle.max_offset().y.into();
+            if max_y > 0.0 && offset_y >= (max_y - 450.0) {
+                self.load_more_channel_videos(cx);
+            }
+        }
+
+        let ch = self.channel_data.clone();
+        let banner_frame = ch
+            .as_ref()
+            .and_then(|c| c.banner_url.as_ref())
+            .and_then(|u| self.thumbnails.get(u))
+            .cloned();
+        let avatar_frame = ch
+            .as_ref()
+            .and_then(|c| c.avatar_url.as_ref())
+            .and_then(|u| self.thumbnails.get(u))
+            .cloned();
+        let title = ch
+            .as_ref()
+            .map(|c| c.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "Channel".to_string());
+        let initial = title
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "C".to_string());
+        let cid_owned = channel_id.to_string();
+        let is_subscribed = self.subscribed_channels.contains(&cid_owned);
+
+        let mut meta_parts = Vec::new();
+        if let Some(c) = &ch {
+            if let Some(handle) = &c.custom_url {
+                if !handle.is_empty() {
+                    meta_parts.push(handle.clone());
+                }
+            }
+            if let Some(subs) = &c.subscriber_count {
+                if !subs.is_empty() {
+                    meta_parts.push(subs.clone());
+                }
+            }
+            if let Some(vc) = &c.video_count {
+                if !vc.is_empty() {
+                    meta_parts.push(vc.clone());
+                }
+            }
+        }
+        let meta_line = meta_parts.join(" • ");
+        let desc = ch
+            .as_ref()
+            .and_then(|c| c.description.clone())
+            .filter(|d| !d.trim().is_empty());
+
+        let inner = div()
+            .id("channel-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.channel_scroll_handle)
+            .p_5()
+            .gap_5()
+            .when_some(banner_frame, |d, frame| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(176.))
+                        .rounded(px(14.))
+                        .overflow_hidden()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            img(frame)
+                                .size_full()
+                                .rounded(px(14.))
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_4()
+                    .child(render_avatar(avatar_frame.as_ref(), &initial, 72.0, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_bold()
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when(!meta_line.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(meta_line),
+                                )
+                            })
+                            .when_some(desc, |d, text| {
+                                let expanded = self.channel_desc_expanded;
+                                d.child(
+                                    div()
+                                        .id("channel-desc-toggle")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .when(!expanded, |el| el.line_clamp(2))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.channel_desc_expanded = !this.channel_desc_expanded;
+                                            cx.notify();
+                                        }))
+                                        .child(text),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("channel-subscribe")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px_4()
+                            .h(px(36.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_semibold()
+                            .bg(if is_subscribed {
+                                cx.theme().secondary
+                            } else {
+                                cx.theme().foreground
+                            })
+                            .text_color(if is_subscribed {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().background
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_watch_subscribe(cid_owned.clone(), cx);
+                            }))
+                            .child(if is_subscribed {
+                                "Subscribed"
+                            } else {
+                                "Subscribe"
+                            }),
+                    ),
+            )
+            .when(self.channel_loading && ch.as_ref().is_none_or(|c| c.videos.is_empty()), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_4()
+                        .children((0..8).map(|i| render_grid_skeleton_card(800 + i, card_w, cx))),
+                )
+            })
+            .when_some(self.channel_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(format!("Failed to load channel: {err}")),
+                )
+            })
+            .when_some(ch, |d, c| {
+                d.when(!c.videos.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Videos"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_4()
+                                    .children(c.videos.iter().map(|video| {
+                                        let thumb = video
+                                            .thumbnail_url
+                                            .as_ref()
+                                            .and_then(|u| self.thumbnails.get(u));
+                                        let av = video
+                                            .avatar_url
+                                            .as_ref()
+                                            .and_then(|u| self.thumbnails.get(u));
+                                        let v = video.clone();
+                                        let v_rc = video.clone();
+                                        render_grid_video_card(
+                                            video,
+                                            card_w,
+                                            thumb,
+                                            av,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_video(v.clone(), window, cx);
+                                            }),
+                                            Some(Box::new(cx.listener(
+                                                move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                    this.open_video_context_menu(
+                                                        v_rc.clone(),
+                                                        ev.position,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))),
+                                            None,
+                                            cx,
+                                        )
+                                    }))
+                                    .when(self.channel_loading_more && self.show_skeletons, |grid| {
+                                        grid.children((0..4).map(|i| {
+                                            render_grid_skeleton_card(900 + i, card_w, cx)
+                                        }))
+                                    }),
+                            ),
+                    )
+                })
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .child(inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.channel_scroll_handle))
             })
             .into_any_element()
     }
@@ -3780,6 +4227,18 @@ impl YouTubeApp {
                                 });
                             let v = video.clone();
                             let v_rc = video.clone();
+                            let ch_click = video.channel_id.clone().map(|cid| {
+                                let cname = video.author.clone();
+                                let cav = video.avatar_url.clone();
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.open_channel(
+                                        cid.clone(),
+                                        Some(cname.clone()),
+                                        cav.clone(),
+                                        cx,
+                                    );
+                                })) as crate::app::cards::ChannelClickHandler
+                            });
                             render_grid_video_card(
                                 video,
                                 card_w,
@@ -3797,6 +4256,7 @@ impl YouTubeApp {
                                         );
                                     },
                                 ))),
+                                ch_click,
                                 cx,
                             )
                         })),
@@ -6537,6 +6997,7 @@ impl Render for YouTubeApp {
         let content = match self.route.clone() {
             Route::Feed(section) => self.render_feed_page(section, window, cx),
             Route::Playlist(_) => self.render_playlists_page(window, cx),
+            Route::Channel(cid) => self.render_channel_page(&cid, window, cx),
             Route::Search(q) => self.render_search_page(&q, cx),
             Route::Watch(_) => self.render_watch_page(window, cx),
             Route::Settings => self.render_settings_page(cx),

@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 pub type RightClickHandler =
     Box<dyn Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut gpui_kit::App) + 'static>;
+pub type ChannelClickHandler =
+    Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static>;
 
 pub fn render_grid_video_card<F>(
     video: &VideoSummary,
@@ -20,6 +22,7 @@ pub fn render_grid_video_card<F>(
     avatar: Option<&Arc<RenderImage>>,
     on_open: F,
     on_right_click: Option<RightClickHandler>,
+    on_channel_click: Option<ChannelClickHandler>,
     cx: &gpui_kit::App,
 ) -> AnyElement
 where
@@ -117,7 +120,19 @@ where
                 .gap_3()
                 .items_start()
                 .px_0p5()
-                .child(render_avatar(avatar, &initial, 36.0, cx))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("card-ch-{}", video.video_id)))
+                        .flex_shrink_0()
+                        .when(on_channel_click.is_some(), |d| d.cursor_pointer())
+                        .when_some(on_channel_click, |d, handler| {
+                            d.on_click(move |ev, window, cx| {
+                                cx.stop_propagation();
+                                handler(ev, window, cx);
+                            })
+                        })
+                        .child(render_avatar(avatar, &initial, 36.0, cx)),
+                )
                 .child(
                     div()
                         .flex()

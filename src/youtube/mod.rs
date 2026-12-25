@@ -102,6 +102,20 @@ pub struct CaptionTrackOption {
 }
 
 #[derive(Debug, Clone)]
+pub struct ChannelPageData {
+    pub channel_id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub subscriber_count: Option<String>,
+    pub video_count: Option<String>,
+    pub custom_url: Option<String>,
+    pub avatar_url: Option<String>,
+    pub banner_url: Option<String>,
+    pub videos: Vec<VideoSummary>,
+    pub continuation_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct WatchData {
     pub detail: VideoDetail,
     pub stream_options: Vec<StreamOption>,
@@ -797,19 +811,22 @@ impl YouTubeService {
             let player =
                 player_res.map_err(|e| anyhow::anyhow!("Failed to load fast video info: {e}"))?;
 
-            let mut is_live = player.video_details.as_ref().is_some_and(|d| {
-                d.is_live.unwrap_or(false)
-                    || (d.length_seconds.parse::<u64>().unwrap_or(0) == 0
-                        && d.is_live_content.unwrap_or(false))
-            });
-            let mut hls_url_opt = player
-                .streaming_data
+            let is_live = player
+                .video_details
                 .as_ref()
-                .and_then(|s| s.hls_manifest_url.clone());
+                .is_some_and(|d| d.is_live.unwrap_or(false));
+            let mut hls_url_opt = if is_live {
+                player
+                    .streaming_data
+                    .as_ref()
+                    .and_then(|s| s.hls_manifest_url.clone())
+            } else {
+                None
+            };
             if is_live && hls_url_opt.is_none() {
                 hls_url_opt = resolve_live_hls_url(&yt, &video_id).await;
             }
-            if is_live || hls_url_opt.is_some() {
+            if is_live {
                 if let Some(hls_url) = hls_url_opt {
                     tracing::info!(video_id = %video_id, "Using HLS manifest for live stream (fast)");
                     return Ok((
@@ -1037,26 +1054,28 @@ impl YouTubeService {
                 .as_ref()
                 .and_then(|d| d.length_seconds.parse::<u64>().ok())
                 .unwrap_or(0);
-            let mut is_live = details.as_ref().is_some_and(|d| {
-                d.is_live.unwrap_or(false)
-                    || (duration_seconds == 0 && d.is_live_content.unwrap_or(false))
-            });
+            let is_live = details
+                .as_ref()
+                .is_some_and(|d| d.is_live.unwrap_or(false));
 
             let mut stream_options = Vec::new();
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
-            let mut hls_url_opt = player
-                .streaming_data
-                .as_ref()
-                .and_then(|s| s.hls_manifest_url.clone());
+            let mut hls_url_opt = if is_live {
+                player
+                    .streaming_data
+                    .as_ref()
+                    .and_then(|s| s.hls_manifest_url.clone())
+            } else {
+                None
+            };
             if is_live && hls_url_opt.is_none() {
                 let hls_yt = anon_yt_opt.as_ref().unwrap_or(&yt);
                 hls_url_opt = resolve_live_hls_url(hls_yt, &video_id).await;
             }
-            if is_live || hls_url_opt.is_some() {
+            if is_live {
                 if let Some(hls_url) = hls_url_opt {
-                    is_live = true;
                     tracing::info!(video_id = %video_id, "Using HLS manifest for live stream");
                     stream_options.push(StreamOption {
                         label: "Live (Auto)".to_string(),
@@ -1541,6 +1560,112 @@ impl YouTubeService {
                 caption_tracks,
                 captions,
             })
+        })
+    }
+
+    pub fn fetch_channel_page_blocking(&self, channel_id: String) -> Result<ChannelPageData> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let (about_res, videos_res) = tokio::join!(
+                yt.get_channel_about(&channel_id),
+                yt.get_channel_videos(&channel_id, None)
+            );
+            let about = match about_res {
+                Ok(a) => a,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    anon.get_channel_about(&channel_id).await?
+                }
+            };
+            let vids_resp = match videos_res {
+                Ok(v) => v,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    anon.get_channel_videos(&channel_id, None).await?
+                }
+            };
+            let avatar_url = about.avatar.map(|u| normalize_url(&u));
+            let banner_url = about.banner.map(|u| normalize_url(&u));
+            let author_name = about.title.clone();
+            let videos = vids_resp
+                .videos
+                .into_iter()
+                .filter(|v| !v.video_id.is_empty())
+                .map(|v| VideoSummary {
+                    thumbnail_url: v
+                        .thumbnail
+                        .map(|u| normalize_url(&u))
+                        .or_else(|| Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.video_id))),
+                    video_id: v.video_id,
+                    title: v.title,
+                    author: author_name.clone(),
+                    channel_id: Some(channel_id.clone()),
+                    duration: v.duration,
+                    view_count: v.views,
+                    published_time: v.published_time,
+                    avatar_url: avatar_url.clone(),
+                    is_live: false,
+                })
+                .collect();
+
+            Ok(ChannelPageData {
+                channel_id,
+                title: about.title,
+                description: about.description,
+                subscriber_count: about.subscriber_count,
+                video_count: about.video_count,
+                custom_url: about.custom_url,
+                avatar_url,
+                banner_url,
+                videos,
+                continuation_token: vids_resp.continuation_token,
+            })
+        })
+    }
+
+    pub fn fetch_channel_videos_continuation_blocking(
+        &self,
+        channel_id: String,
+        author: String,
+        avatar_url: Option<String>,
+        token: String,
+    ) -> Result<(Vec<VideoSummary>, Option<String>)> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let vids_resp = match yt.get_channel_videos(&channel_id, Some(&token)).await {
+                Ok(v) => v,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    anon.get_channel_videos(&channel_id, Some(&token)).await?
+                }
+            };
+            let videos = vids_resp
+                .videos
+                .into_iter()
+                .filter(|v| !v.video_id.is_empty())
+                .map(|v| VideoSummary {
+                    thumbnail_url: v
+                        .thumbnail
+                        .map(|u| normalize_url(&u))
+                        .or_else(|| Some(format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", v.video_id))),
+                    video_id: v.video_id,
+                    title: v.title,
+                    author: author.clone(),
+                    channel_id: Some(channel_id.clone()),
+                    duration: v.duration,
+                    view_count: v.views,
+                    published_time: v.published_time,
+                    avatar_url: avatar_url.clone(),
+                    is_live: false,
+                })
+                .collect();
+            Ok((videos, vids_resp.continuation_token))
         })
     }
 

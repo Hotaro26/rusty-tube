@@ -1490,27 +1490,51 @@ impl YouTubeApp {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(render_avatar(avatar, &initial, 40.0, cx))
-                            .child(
+                            .child({
+                                let ch_id = channel_id.clone();
+                                let ch_name = detail.author.clone();
+                                let ch_avatar = detail.author_avatar.clone();
+                                let can_open_ch = !ch_id.is_empty();
                                 div()
+                                    .id("watch-channel-open")
                                     .flex()
-                                    .flex_col()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(can_open_ch, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.open_channel(
+                                                    ch_id.clone(),
+                                                    Some(ch_name.clone()),
+                                                    ch_avatar.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    })
+                                    .child(render_avatar(avatar, &initial, 40.0, cx))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(detail.author.clone()),
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(detail.author.clone()),
+                                            )
+                                            .when_some(detail.view_count.clone(), |this, views| {
+                                                this.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{views} views")),
+                                                )
+                                            }),
                                     )
-                                    .when_some(detail.view_count.clone(), |this, views| {
-                                        this.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(format!("{views} views")),
-                                        )
-                                    }),
-                            )
+                            })
                             .child(
                                 div()
                                     .id("watch-subscribe")

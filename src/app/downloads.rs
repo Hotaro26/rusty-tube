@@ -1723,6 +1723,7 @@ impl YouTubeApp {
                                         );
                                     },
                                 ))),
+                                None,
                                 cx,
                             )
                         })),
