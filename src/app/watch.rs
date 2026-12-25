@@ -417,7 +417,9 @@ impl YouTubeApp {
             .first()
             .cloned()
             .or_else(|| watch.related_videos.first().cloned());
-        let progress = if let Some(preview) = self.seek_preview_frac.filter(|_| self.is_seeking) {
+        let progress = if watch.detail.is_live {
+            1.0
+        } else if let Some(preview) = self.seek_preview_frac.filter(|_| self.is_seeking) {
             preview.clamp(0.0, 1.0)
         } else if dur_secs > 0.0 {
             (snapshot.position_secs / dur_secs).clamp(0.0, 1.0) as f32
@@ -882,15 +884,42 @@ impl YouTubeApp {
                                                     ),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .pl_1()
-                                            .pr_2()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(ctrl_fg)
-                                            .child(format!("{pos_str} / {dur_str}")),
-                                    ),
+                                    .when(watch.detail.is_live, |d| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .pl_1()
+                                                .pr_2()
+                                                .child(
+                                                    div()
+                                                        .w(px(7.))
+                                                        .h(px(7.))
+                                                        .rounded_full()
+                                                        .bg(rgb(0xff0033)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(ctrl_fg)
+                                                        .child("LIVE"),
+                                                ),
+                                        )
+                                    })
+                                    .when(!watch.detail.is_live, |d| {
+                                        d.child(
+                                            div()
+                                                .pl_1()
+                                                .pr_2()
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(ctrl_fg)
+                                                .child(format!("{pos_str} / {dur_str}")),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

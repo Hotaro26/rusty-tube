@@ -49,6 +49,7 @@ pub struct VideoDetail {
     pub view_count: Option<String>,
     pub description: String,
     pub duration_seconds: u64,
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -796,11 +797,29 @@ impl YouTubeService {
             let player =
                 player_res.map_err(|e| anyhow::anyhow!("Failed to load fast video info: {e}"))?;
 
+            let is_live = player
+                .video_details
+                .as_ref()
+                .is_some_and(|d| d.is_live.unwrap_or(false));
             let mut stream_options = Vec::new();
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
             if let Some(streaming) = &player.streaming_data {
+                if is_live {
+                    if let Some(hls_url) = &streaming.hls_manifest_url {
+                        tracing::info!(video_id = %video_id, "Using HLS manifest for live stream (fast)");
+                        return Ok((
+                            vec![StreamOption {
+                                label: "Live (Auto)".to_string(),
+                                url: hls_url.clone(),
+                                height: 1080,
+                                is_muxed: true,
+                            }],
+                            None,
+                        ));
+                    }
+                }
                 let mut adaptive = streaming.adaptive_formats.clone();
                 adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
                 for fmt in &adaptive {
@@ -1010,12 +1029,26 @@ impl YouTubeService {
                 .as_ref()
                 .and_then(|d| d.length_seconds.parse::<u64>().ok())
                 .unwrap_or(0);
+            let is_live = details
+                .as_ref()
+                .is_some_and(|d| d.is_live.unwrap_or(false));
 
             let mut stream_options = Vec::new();
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
             if let Some(streaming) = &player.streaming_data {
+                if is_live {
+                    if let Some(hls_url) = &streaming.hls_manifest_url {
+                        tracing::info!(video_id = %video_id, "Using HLS manifest for live stream");
+                        stream_options.push(StreamOption {
+                            label: "Live (Auto)".to_string(),
+                            url: hls_url.clone(),
+                            height: 1080,
+                            is_muxed: true,
+                        });
+                    }
+                }
                 let mut adaptive = streaming.adaptive_formats.clone();
                 adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
 
@@ -1476,6 +1509,7 @@ impl YouTubeService {
                     view_count,
                     description,
                     duration_seconds,
+                    is_live,
                 },
                 stream_options,
                 selected_video_url,

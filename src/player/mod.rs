@@ -300,11 +300,17 @@ impl MpvPlayer {
             guard.buffered_secs = 0.0;
             guard.position_secs = seek_secs.unwrap_or(0.0);
         }
-        let proxied_video = self
-            .proxy
-            .as_ref()
-            .map(|p| p.register(video_url.clone()))
-            .unwrap_or(video_url);
+        let is_hls = video_url.contains(".m3u8")
+            || video_url.contains("hls_playlist")
+            || video_url.contains("manifest/hls");
+        let proxied_video = if is_hls {
+            video_url
+        } else {
+            self.proxy
+                .as_ref()
+                .map(|p| p.register(video_url.clone()))
+                .unwrap_or(video_url)
+        };
         let proxied_audio = audio_url.map(|u| {
             self.proxy
                 .as_ref()
@@ -504,6 +510,7 @@ fn run_mpv_worker(
         let mut file_loaded = false;
         let mut user_muted = initial_muted;
         let mut temp_muted_for_frame = false;
+        let mut is_live_stream = false;
         let mut frames_rendered_since_load: u32 = 0;
         let mut frames_since_unbuffer: u32 = 0;
 
@@ -518,6 +525,9 @@ fn run_mpv_worker(
                     } => {
                         active_epoch = epoch;
                         file_loaded = false;
+                        is_live_stream = video_url.contains(".m3u8")
+                            || video_url.contains("hls_playlist")
+                            || video_url.contains("manifest/hls");
                         temp_muted_for_frame = true;
                         frames_rendered_since_load = 0;
                         frames_since_unbuffer = 0;
@@ -709,13 +719,13 @@ fn run_mpv_worker(
             } else if temp_muted_for_frame
                 && file_loaded
                 && active_epoch == playback_epoch.load(Ordering::Acquire)
-                && frames_rendered_since_load >= 8
-                && frames_since_unbuffer >= 4
+                && frames_rendered_since_load >= if is_live_stream { 4 } else { 8 }
+                && frames_since_unbuffer >= if is_live_stream { 2 } else { 4 }
                 && !paused_for_cache
                 && !seeking
                 && !paused
-                && pos > 0.15
-                && (buffer_ahead >= 0.8 || (dur > 0.0 && pos + 0.6 >= dur))
+                && (is_live_stream || pos > 0.15)
+                && (is_live_stream || buffer_ahead >= 0.8 || (dur > 0.0 && pos + 0.6 >= dur))
             {
                 tracing::info!(
                     pos,
@@ -735,7 +745,7 @@ fn run_mpv_worker(
                 if file_loaded && active_epoch == playback_epoch.load(Ordering::Acquire) {
                     if pending_pause.load(Ordering::Acquire) == -1 {
                         g.is_playing = !paused
-                            && dur > 0.0
+                            && (dur > 0.0 || is_live_stream)
                             && frames_rendered_since_load > 0
                             && !paused_for_cache
                             && !seeking;

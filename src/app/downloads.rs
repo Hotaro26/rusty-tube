@@ -934,6 +934,7 @@ impl YouTubeApp {
                 view_count: Some("Downloaded locally".to_string()),
                 description: format!("Local file: {}", item.file_path),
                 duration_seconds: 0,
+                is_live: false,
             },
             stream_options: vec![StreamOption {
                 label: item.quality_label.clone(),
