@@ -32,8 +32,8 @@ Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** fro
 1. Download `rustytube-windows-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
 2. Extract the archive (it already bundles `libmpv-2.dll`) and launch `youtube-gpui.exe`.
 
-### macOS (`Apple Silicon / arm64`)
-1. Download `rustytube-macos-arm64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
+### macOS (`Intel / x86_64` — also runs on Apple Silicon via Rosetta 2)
+1. Download `rustytube-macos-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
 2. Install `mpv` via Homebrew (`brew install mpv`), unzip, and move `RustyTube.app` to `/Applications`.
 
 ## Overview
