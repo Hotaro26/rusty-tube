@@ -298,6 +298,14 @@ impl Settings {
             // state; clicking the title of the page on display again folds
             // or unfolds them.
             let is_page_shown = selected_index.page_ix == page_ix;
+            let first_group_ix = if groups.len() > 1 {
+                groups
+                    .iter()
+                    .copied()
+                    .find(|&ix| page.groups[ix].title.is_some())
+            } else {
+                None
+            };
             SidebarMenuItem::new(page.title.clone())
                 .click_to_open(!is_page_shown)
                 .click_to_toggle(is_page_shown)
@@ -312,7 +320,7 @@ impl Settings {
                             state.set_selected_index(
                                 SelectIndex {
                                     page_ix,
-                                    group_ix: None,
+                                    group_ix: first_group_ix,
                                 },
                                 cx,
                             )

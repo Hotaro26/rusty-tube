@@ -36,7 +36,12 @@ impl YouTubeApp {
             up_next_col_w + 24.0
         };
         let padding_w: f32 = 40.0;
-        let player_w = (viewport_w - sidebar_w - up_next_total_w - padding_w).max(280.0);
+        let raw_player_w = (viewport_w - sidebar_w - up_next_total_w - padding_w).max(280.0);
+        let player_w = if hide_up_next && !theater {
+            raw_player_w.min(960.0)
+        } else {
+            raw_player_w
+        };
         let player_height = px((player_w * (9.0 / 16.0)).clamp(200.0, 760.0));
         (stacked, up_next_col_w, player_w, player_height)
     }
@@ -44,7 +49,8 @@ impl YouTubeApp {
     pub fn render_watch_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let is_fullscreen = self.player_fullscreen || window.is_fullscreen();
         if self.watch_loading && self.watch_data.is_none() {
-            let (stacked, up_next_col_w, _, player_h) = self.watch_layout_metrics(window);
+            let (stacked, up_next_col_w, player_w, player_h) = self.watch_layout_metrics(window);
+            let zen_centered = self.is_zen_up_next_hidden() && !self.theater_mode;
             let snapshot = self.player.snapshot();
             let loading_thumb = self
                 .watch_thumbnail_url
@@ -109,8 +115,13 @@ impl YouTubeApp {
             let left_col = div()
                 .flex()
                 .flex_col()
-                .flex_1()
-                .min_w_0()
+                .map(|d| {
+                    if zen_centered {
+                        d.w(px(player_w)).mx_auto()
+                    } else {
+                        d.flex_1().min_w_0()
+                    }
+                })
                 .gap_4()
                 .child(player_skeleton)
                 .child(Skeleton::new().w(px(460.)).h(px(24.)).rounded(cx.theme().radius))
@@ -252,9 +263,10 @@ impl YouTubeApp {
             self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);
         let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
         let hide_up_next = self.is_zen_up_next_hidden();
+        let zen_centered = hide_up_next && !self.theater_mode;
         let related_column = (!hide_up_next).then(|| self.render_up_next(&watch, cx));
 
-        if stacked {
+        if stacked || zen_centered {
             let watch_inner = div()
                 .id("watch-scroll")
                 .size_full()
@@ -266,7 +278,13 @@ impl YouTubeApp {
                         .flex()
                         .flex_col()
                         .gap_6()
-                        .w_full()
+                        .map(|d| {
+                            if zen_centered {
+                                d.w(px(player_w)).mx_auto()
+                            } else {
+                                d.w_full()
+                            }
+                        })
                         .child(
                             div()
                                 .flex()
