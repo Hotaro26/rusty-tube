@@ -420,6 +420,7 @@ impl YouTubeApp {
             None
         };
         let has_captions = !watch.captions.is_empty();
+        let first_caption_track = watch.caption_tracks.first().cloned();
 
         div()
             .id("youtube-player-box")
@@ -811,9 +812,17 @@ impl YouTubeApp {
                                             })
                                             .hover(move |s| s.bg(ctrl_hover))
                                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                                this.captions_enabled = !this.captions_enabled;
-                                                save_bool_setting("captions_enabled", this.captions_enabled);
-                                                if this.captions_enabled && !has_captions {
+                                                if this.captions_enabled {
+                                                    this.captions_enabled = false;
+                                                    save_bool_setting("captions_enabled", false);
+                                                } else if has_captions {
+                                                    this.captions_enabled = true;
+                                                    save_bool_setting("captions_enabled", true);
+                                                } else if let Some(track) = &first_caption_track {
+                                                    save_bool_setting("captions_enabled", true);
+                                                    this.select_caption_track(Some(track), cx);
+                                                    return;
+                                                } else {
                                                     this.show_toast("No captions available for this video", cx);
                                                 }
                                                 cx.notify();

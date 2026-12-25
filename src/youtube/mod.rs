@@ -1082,8 +1082,9 @@ impl YouTubeService {
                 })
                 .or_else(|| caption_tracks.first());
 
+            let cookie_str = cookie_lock.read().await.clone();
             let mut captions = if let Some(track) = preferred_track {
-                fetch_json3_captions(&self.http, &track.base_url)
+                fetch_json3_captions(&self.http, &track.base_url, cookie_str.as_deref())
                     .await
                     .unwrap_or_default()
             } else {
@@ -1129,8 +1130,11 @@ impl YouTubeService {
 
     pub fn fetch_captions_track_blocking(&self, base_url: String) -> Result<Vec<CaptionCue>> {
         let http = self.http.clone();
-        self.runtime
-            .block_on(async move { fetch_json3_captions(&http, &base_url).await })
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let cookie = cookie_lock.read().await.clone();
+            fetch_json3_captions(&http, &base_url, cookie.as_deref()).await
+        })
     }
 
     pub fn captions_to_srt(cues: &[CaptionCue]) -> String {
@@ -1248,7 +1252,11 @@ impl YouTubeService {
     }
 }
 
-async fn fetch_json3_captions(http: &reqwest::Client, base_url: &str) -> Result<Vec<CaptionCue>> {
+async fn fetch_json3_captions(
+    http: &reqwest::Client,
+    base_url: &str,
+    cookie: Option<&str>,
+) -> Result<Vec<CaptionCue>> {
     let url = if base_url.contains("fmt=") {
         base_url.to_string()
     } else if base_url.contains('?') {
@@ -1257,7 +1265,11 @@ async fn fetch_json3_captions(http: &reqwest::Client, base_url: &str) -> Result<
         format!("{base_url}?fmt=json3")
     };
 
-    let resp = http.get(&url).send().await?.error_for_status()?;
+    let mut req = http.get(&url);
+    if let Some(c) = cookie {
+        req = req.header("Cookie", c);
+    }
+    let resp = req.send().await?.error_for_status()?;
     let body = resp.text().await?;
     let mut cues = Vec::new();
 
@@ -1393,11 +1405,11 @@ mod tests {
     #[ignore]
     fn inspect_watch_streams() {
         let svc = YouTubeService::new(None).unwrap();
-        let watch = svc.load_watch_blocking("dQw4w9WgXcQ".to_string()).unwrap();
-        println!("OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
-        println!("HAS_AUDIO: {}", watch.audio_url.is_some());
-        println!("SELECTED: {:?}", watch.selected_video_url.is_some());
-        println!("CAPTION_TRACKS: {:?}", watch.caption_tracks.iter().map(|t| (&t.language_code, &t.name)).collect::<Vec<_>>());
-        println!("CAPTIONS_COUNT: {}", watch.captions.len());
+        for vid in ["dQw4w9WgXcQ", "7XT-UtA38QU"] {
+            let watch = svc.load_watch_blocking(vid.to_string()).unwrap();
+            println!("{vid} OPTIONS: {:?}", watch.stream_options.iter().map(|o| (&o.label, o.height, o.is_muxed)).collect::<Vec<_>>());
+            println!("{vid} CAPTION_TRACKS: {:?}", watch.caption_tracks.iter().map(|t| (&t.language_code, &t.name, &t.base_url)).collect::<Vec<_>>());
+            println!("{vid} CAPTIONS_COUNT: {}", watch.captions.len());
+        }
     }
 }
