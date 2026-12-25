@@ -292,9 +292,12 @@ impl MpvPlayer {
         self.pending_pause.store(-1, Ordering::Release);
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.frame = None;
+            guard.is_playing = false;
             guard.is_loading = true;
             guard.is_buffering = false;
             guard.error = None;
+            guard.duration_secs = 0.0;
+            guard.buffered_secs = 0.0;
             guard.position_secs = seek_secs.unwrap_or(0.0);
         }
         let proxied_video = self
@@ -387,6 +390,7 @@ impl MpvPlayer {
             guard.is_buffering = false;
             guard.position_secs = 0.0;
             guard.duration_secs = 0.0;
+            guard.buffered_secs = 0.0;
             guard.error = None;
         }
         let _ = self.tx.send(PlayerCommand::Stop);
@@ -663,20 +667,22 @@ fn run_mpv_worker(
                         && file_loaded
                         && active_epoch == playback_epoch.load(Ordering::Acquire)
                     {
-                        frames_rendered_since_load = frames_rendered_since_load.saturating_add(1);
-                        if temp_muted_for_frame && frames_rendered_since_load >= 3 {
-                            let buffering_now = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
-                            let cur_pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
-                            if !buffering_now && cur_pos > 0.05 {
-                                temp_muted_for_frame = false;
-                                set_prop_flag(mpv, "mute", user_muted);
-                            }
-                        }
                         if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, buf) {
                             let img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
                             if let Ok(mut g) = snapshot.lock() {
                                 g.frame = Some(img);
                                 g.frame_seq = g.frame_seq.wrapping_add(1);
+                            }
+                            frames_rendered_since_load = frames_rendered_since_load.saturating_add(1);
+                        }
+                        if temp_muted_for_frame && frames_rendered_since_load >= 5 {
+                            let buffering_now = get_prop_flag(mpv, "paused-for-cache").unwrap_or(false);
+                            let seeking_now = get_prop_flag(mpv, "seeking").unwrap_or(false);
+                            let paused_now = get_prop_flag(mpv, "pause").unwrap_or(true);
+                            let cur_pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
+                            if !buffering_now && !seeking_now && !paused_now && cur_pos > 0.1 {
+                                temp_muted_for_frame = false;
+                                set_prop_flag(mpv, "mute", user_muted);
                             }
                         }
                     }
@@ -692,7 +698,7 @@ fn run_mpv_worker(
             let vol = get_prop_double(mpv, "volume").unwrap_or(85.0);
             let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
 
-            if paused_for_cache && file_loaded && !temp_muted_for_frame {
+            if (paused_for_cache || seeking) && file_loaded && !temp_muted_for_frame {
                 temp_muted_for_frame = true;
                 set_prop_flag(mpv, "mute", true);
             }
