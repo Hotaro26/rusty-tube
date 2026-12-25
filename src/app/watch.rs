@@ -4,7 +4,7 @@ use crate::app::swipe_cue::pop_icon_scale;
 use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
@@ -128,29 +128,30 @@ impl YouTubeApp {
         }
 
         let theater = self.theater_mode;
-
-        // Compute natural 16:9 video height from available viewport width.
         let viewport_w: f32 = window.viewport_size().width.into();
         let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
-        let up_next_w: f32 = if theater { 0.0 } else { 384.0 + 24.0 };
+        let stacked = theater || viewport_w < 1020.0;
+        let up_next_col_w: f32 = if stacked {
+            0.0
+        } else {
+            (viewport_w * 0.27).clamp(310.0, 400.0)
+        };
+        let up_next_total_w: f32 = if stacked { 0.0 } else { up_next_col_w + 24.0 };
         let padding_w: f32 = 40.0;
-        let player_w = (viewport_w - sidebar_w - up_next_w - padding_w).max(480.0);
-        let player_height = px((player_w * (9.0 / 16.0)).clamp(270.0, 680.0));
+        let player_w = (viewport_w - sidebar_w - up_next_total_w - padding_w).max(280.0);
+        let player_height = px((player_w * (9.0 / 16.0)).clamp(200.0, 760.0));
 
         let player_viewport =
             self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);
         let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
         let related_column = self.render_up_next(&watch, cx);
 
-        if theater {
-            return div()
+        if stacked {
+            let watch_inner = div()
                 .id("watch-scroll")
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&self.watch_left_scroll_handle)
-                .when(self.show_scrollbars, |d| {
-                    d.vertical_scrollbar(&self.watch_left_scroll_handle)
-                })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .p_5()
                 .child(
@@ -168,7 +169,15 @@ impl YouTubeApp {
                                 .child(metadata_and_comments),
                         )
                         .child(div().w_full().child(related_column)),
-                )
+                );
+
+            return div()
+                .relative()
+                .size_full()
+                .child(watch_inner)
+                .when(self.show_scrollbars, |d| {
+                    d.child(Scrollbar::vertical(&self.watch_left_scroll_handle))
+                })
                 .into_any_element();
         }
 
@@ -182,35 +191,45 @@ impl YouTubeApp {
             .overflow_hidden()
             .child(
                 div()
-                    .id("watch-left-scroll")
-                    .flex()
-                    .flex_col()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.watch_left_scroll_handle)
+                    .child(
+                        div()
+                            .id("watch-left-scroll")
+                            .flex()
+                            .flex_col()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.watch_left_scroll_handle)
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .gap_4()
+                            .child(player_viewport)
+                            .child(metadata_and_comments),
+                    )
                     .when(self.show_scrollbars, |d| {
-                        d.vertical_scrollbar(&self.watch_left_scroll_handle)
-                    })
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .gap_4()
-                    .child(player_viewport)
-                    .child(metadata_and_comments),
+                        d.child(Scrollbar::vertical(&self.watch_left_scroll_handle))
+                    }),
             )
             .child(
                 div()
-                    .id("watch-right-scroll")
-                    .w(px(380.))
+                    .relative()
+                    .w(px(up_next_col_w))
                     .flex_shrink_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.watch_right_scroll_handle)
+                    .child(
+                        div()
+                            .id("watch-right-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.watch_right_scroll_handle)
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .child(related_column),
+                    )
                     .when(self.show_scrollbars, |d| {
-                        d.vertical_scrollbar(&self.watch_right_scroll_handle)
-                    })
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .child(related_column),
+                        d.child(Scrollbar::vertical(&self.watch_right_scroll_handle))
+                    }),
             )
             .into_any_element()
     }

@@ -20,7 +20,7 @@ use gpui_kit::component::empty::{
 };
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::setting::{
     SettingField, SettingGroup, SettingItem, SettingPage, Settings,
 };
@@ -66,6 +66,13 @@ pub enum PlayerUiBg {
     Solid,
     Glass,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickSearchBg {
+    Blurred,
+    Translucent,
+    Solid,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +137,7 @@ pub struct YouTubeApp {
     pub show_scrollbars: bool,
     pub menu_glass_effect: bool,
     pub player_ui_bg: PlayerUiBg,
+    pub quick_search_bg: QuickSearchBg,
     pub ui_scale: f32,
     pub video_context_menu: Option<VideoContextMenu>,
     pub play_next_queue: Vec<VideoSummary>,
@@ -371,6 +379,11 @@ impl YouTubeApp {
             show_scrollbars: load_saved_bool("show_scrollbars", true),
             menu_glass_effect: load_saved_bool("menu_glass_effect", true),
             player_ui_bg: PlayerUiBg::Solid,
+            quick_search_bg: match load_saved_string("quick_search_bg", "blurred").as_str() {
+                "solid" => QuickSearchBg::Solid,
+                "translucent" => QuickSearchBg::Translucent,
+                _ => QuickSearchBg::Blurred,
+            },
             ui_scale: 1.0,
             video_context_menu: None,
             play_next_queue: Vec::new(),
@@ -569,7 +582,10 @@ impl YouTubeApp {
         if self.is_listening {
             self.is_listening = false;
             if let Some(mut child) = self.voice_child.take() {
-                let _ = child.kill();
+                let pid = child.id().to_string();
+                let _ = std::process::Command::new("kill")
+                    .args(["-INT", &pid])
+                    .status();
                 let _ = child.wait();
             }
             gpui_kit::component::WindowExt::push_notification(
@@ -1869,16 +1885,13 @@ impl YouTubeApp {
             }
         }
 
-        div()
+        let feed_inner = div()
             .id("feed-scroll")
             .track_scroll(&self.feed_scroll_handle)
             .flex()
             .flex_col()
             .size_full()
             .overflow_y_scroll()
-            .when(self.show_scrollbars, |d| {
-                d.vertical_scrollbar(&self.feed_scroll_handle)
-            })
             .p_5()
             .gap_4()
             .when(section == NavSection::Home && !self.home_chips.is_empty(), |this| {
@@ -2033,22 +2046,27 @@ impl YouTubeApp {
                         ),
                     )
                 },
-            )
+            );
+
+        div()
+            .relative()
+            .size_full()
+            .child(feed_inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.feed_scroll_handle))
+            })
             .into_any_element()
     }
 
     fn render_history_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (_, card_w) = self.grid_layout(window);
-        div()
+        let history_inner = div()
             .id("history-scroll")
             .flex()
             .flex_col()
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.history_scroll_handle)
-            .when(self.show_scrollbars, |d| {
-                d.vertical_scrollbar(&self.history_scroll_handle)
-            })
             .p_5()
             .gap_4()
             .child(
@@ -2111,21 +2129,26 @@ impl YouTubeApp {
                             )
                         })),
                 )
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .child(history_inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.history_scroll_handle))
             })
             .into_any_element()
     }
 
     fn render_search_page(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
-        div()
+        let search_inner = div()
             .id("search-scroll")
             .flex()
             .flex_col()
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.search_scroll_handle)
-            .when(self.show_scrollbars, |d| {
-                d.vertical_scrollbar(&self.search_scroll_handle)
-            })
             .p_5()
             .gap_4()
             .child(
@@ -2188,6 +2211,14 @@ impl YouTubeApp {
                             )
                         })),
                 )
+            });
+
+        div()
+            .relative()
+            .size_full()
+            .child(search_inner)
+            .when(self.show_scrollbars, |d| {
+                d.child(Scrollbar::vertical(&self.search_scroll_handle))
             })
             .into_any_element()
     }
@@ -2300,17 +2331,19 @@ impl YouTubeApp {
             .when(self.account.is_some(), |side| {
                 side.child(
                     div()
-                        .id("notifications-sidebar-list")
-                        .flex()
-                        .flex_col()
+                        .relative()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.notifications_scroll_handle)
-                        .when(self.show_scrollbars, |d| {
-                            d.vertical_scrollbar(&self.notifications_scroll_handle)
-                        })
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .w_full()
+                        .child(
+                            div()
+                                .id("notifications-sidebar-list")
+                                .flex()
+                                .flex_col()
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.notifications_scroll_handle)
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                         .when(self.notifications.is_empty(), |list| {
                             list.child(
                                 div()
@@ -2408,6 +2441,10 @@ impl YouTubeApp {
                                 })
                         })),
                 )
+                .when(self.show_scrollbars, |d| {
+                    d.child(Scrollbar::vertical(&self.notifications_scroll_handle))
+                }),
+            )
             })
             .into_any_element()
     }
@@ -2426,6 +2463,13 @@ impl YouTubeApp {
         }
         let hidden = (1.0 - anim_p).clamp(0.0, 1.0);
         let top_pad = px(72.0 + 18.0 * hidden);
+        let qs_bg = self.quick_search_bg;
+        let qs_alpha = anim_p.clamp(0.0, 1.0);
+        let qs_surface = match qs_bg {
+            QuickSearchBg::Blurred => gpui_kit::Hsla::from(rgb(0x16161a)).opacity(0.68 * qs_alpha),
+            QuickSearchBg::Translucent => cx.theme().popover.opacity(0.76 * qs_alpha),
+            QuickSearchBg::Solid => cx.theme().popover.opacity(qs_alpha),
+        };
 
         div()
             .id("quick-search-backdrop")
@@ -2435,7 +2479,7 @@ impl YouTubeApp {
             .items_start()
             .justify_center()
             .pt(top_pad)
-            .bg(rgb(0x000000).opacity(0.62 * anim_p.clamp(0.0, 1.0)))
+            .bg(rgb(0x000000).opacity(0.62 * qs_alpha))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.show_quick_search = false;
@@ -2452,9 +2496,10 @@ impl YouTubeApp {
                             .absolute()
                             .inset_0()
                             .rounded(px(18.))
-                            .backdrop_blur(px(28.0 * anim_p.clamp(0.0, 1.0)))
-                            .backdrop_saturate(1.4)
-                            .bg(rgb(0x16161a).opacity(0.68 * anim_p.clamp(0.0, 1.0)))
+                            .when(qs_bg == QuickSearchBg::Blurred, |d| {
+                                d.backdrop_blur(px(28.0 * qs_alpha)).backdrop_saturate(1.4)
+                            })
+                            .bg(qs_surface)
                             .shadow_xl(),
                     )
                     .child(
@@ -3505,6 +3550,8 @@ impl YouTubeApp {
         let scroll_write = app_entity.clone();
         let menu_glass_read = app_entity.clone();
         let menu_glass_write = app_entity.clone();
+        let qs_bg_read = app_entity.clone();
+        let qs_bg_write = app_entity.clone();
 
         Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
@@ -3864,6 +3911,37 @@ impl YouTubeApp {
                                     .default_value(true),
                                 )
                                 .description("Use frosted backdrop blur and theme glass on right-click menus."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Quick Search Background",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("blurred".into(), "Blurred".into()),
+                                            ("translucent".into(), "Translucent".into()),
+                                            ("solid".into(), "Solid".into()),
+                                        ],
+                                        move |cx| match qs_bg_read.read(cx).quick_search_bg {
+                                            QuickSearchBg::Blurred => "blurred".into(),
+                                            QuickSearchBg::Translucent => "translucent".into(),
+                                            QuickSearchBg::Solid => "solid".into(),
+                                        },
+                                        move |val, cx| {
+                                            let next = match val.as_ref() {
+                                                "solid" => QuickSearchBg::Solid,
+                                                "translucent" => QuickSearchBg::Translucent,
+                                                _ => QuickSearchBg::Blurred,
+                                            };
+                                            save_string_setting("quick_search_bg", val.as_ref());
+                                            qs_bg_write.update(cx, |this, cx| {
+                                                this.quick_search_bg = next;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("blurred"),
+                                )
+                                .description("Choose blurred glass, translucent, or solid background for Ctrl+K Quick Search."),
                             ),
                     ),
             ])
@@ -4072,7 +4150,10 @@ fn ensure_whisper_model(rt: &tokio::runtime::Runtime) -> Result<std::path::PathB
     let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin";
     let bytes = rt
         .block_on(async {
-            let resp = reqwest::get(url).await?.error_for_status()?;
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(120))
+                .build()?;
+            let resp = client.get(url).send().await?.error_for_status()?;
             resp.bytes().await
         })
         .map_err(|e| format!("Failed to download Whisper model: {e}"))?;
@@ -4104,7 +4185,12 @@ fn read_wav_16k_mono_f32(wav_path: &str) -> Result<Vec<f32>, String> {
         ]) as usize;
         if chunk_id == b"data" {
             pcm_start = pos + 8;
-            pcm_len = chunk_size.min(data.len().saturating_sub(pcm_start));
+            let remaining = data.len().saturating_sub(pcm_start);
+            pcm_len = if chunk_size == 0 || chunk_size > remaining {
+                remaining
+            } else {
+                chunk_size
+            };
             break;
         }
         pos = pos.saturating_add(8).saturating_add(chunk_size);
@@ -4175,6 +4261,40 @@ fn load_saved_sidebar_collapsed() -> bool {
 
 fn save_sidebar_collapsed(collapsed: bool) {
     save_bool_setting("sidebar_collapsed", collapsed);
+}
+
+fn load_saved_string(key: &str, default: &str) -> String {
+    let Some(path) = settings_file_path() else {
+        return default.to_string();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return default.to_string();
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get(key).and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn save_string_setting(key: &str, value: &str) {
+    let Some(path) = settings_file_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert(
+        key.to_string(),
+        serde_json::Value::String(value.to_string()),
+    );
+    if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 fn load_saved_bool(key: &str, default: bool) -> bool {
