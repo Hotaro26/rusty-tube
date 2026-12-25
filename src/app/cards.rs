@@ -33,7 +33,7 @@ where
     let author = video.author.clone();
     let meta = format_meta(video);
     let duration = video.duration.clone();
-    let is_live = video.is_live;
+    let is_live = is_video_live(video);
     let thumb_h = (card_width - 8.0) * (9.0 / 16.0);
     let initial = author
         .chars()
@@ -254,6 +254,7 @@ where
     let thumb_h = if large { px(180.) } else { px(94.) };
     let meta = format_meta(video);
     let duration = video.duration.clone();
+    let is_live = is_video_live(video);
 
     div()
         .id(id)
@@ -293,7 +294,7 @@ where
                 .when(thumbnail.is_none(), |this| {
                     this.child(Skeleton::new().w_full().h_full().rounded(px(10.)))
                 })
-                .when_some(duration, |this, dur| {
+                .when(is_live, |this| {
                     this.child(
                         div()
                             .absolute()
@@ -302,11 +303,29 @@ where
                             .px_1()
                             .py_0p5()
                             .rounded(cx.theme().radius)
-                            .bg(rgb(0x000000).opacity(0.82))
+                            .bg(rgb(0xff0033))
                             .text_color(rgb(0xffffff))
                             .text_xs()
-                            .child(dur),
+                            .font_semibold()
+                            .child("LIVE"),
                     )
+                })
+                .when(!is_live, |this| {
+                    this.when_some(duration, |this, dur| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .bottom_1p5()
+                                .right_1p5()
+                                .px_1()
+                                .py_0p5()
+                                .rounded(cx.theme().radius)
+                                .bg(rgb(0x000000).opacity(0.82))
+                                .text_color(rgb(0xffffff))
+                                .text_xs()
+                                .child(dur),
+                        )
+                    })
                 }),
         )
         .child(
@@ -394,6 +413,18 @@ pub fn render_youtube_logo(cx: &gpui_kit::App) -> impl IntoElement {
                 .text_color(cx.theme().foreground)
                 .child("RustyTube"),
         )
+}
+
+fn is_video_live(video: &VideoSummary) -> bool {
+    video.is_live
+        || video
+            .duration
+            .as_deref()
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("LIVE"))
+        || video
+            .view_count
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("watching"))
 }
 
 fn format_meta(video: &VideoSummary) -> String {
