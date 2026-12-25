@@ -956,6 +956,12 @@ impl YouTubeService {
                 audio_url = yt.get_stream_url(&video_id, &audio_filter).await.ok();
             }
 
+            // Audio priority: Default track > App language > First available
+            let app_lang = detect_app_language();
+            if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
+                audio_url = Some(preferred.url.clone());
+            }
+
             // Prefer muxed AudioVideo if no separate audio_url could be resolved,
             // otherwise prefer crisp 720p/1080p stream + separate audio-add.
             let selected_video_url = if audio_url.is_some() {
@@ -1169,6 +1175,42 @@ async fn fetch_json3_captions(http: &reqwest::Client, base_url: &str) -> Result<
     Ok(cues)
 }
 
+pub fn detect_app_language() -> String {
+    std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .ok()
+        .and_then(|v| v.split(['_', '.', '-']).next().map(|s| s.to_ascii_lowercase()))
+        .filter(|s| !s.is_empty() && s != "c" && s != "posix")
+        .unwrap_or_else(|| "en".to_string())
+}
+
+pub fn pick_preferred_audio_track<'a>(
+    tracks: &'a [AudioTrackOption],
+    app_lang: &str,
+) -> Option<&'a AudioTrackOption> {
+    if let Some(def) = tracks.iter().find(|t| t.is_default) {
+        return Some(def);
+    }
+    let lang_keyword = match app_lang {
+        "en" => "english",
+        "hi" => "hindi",
+        "es" => "spanish",
+        "fr" => "french",
+        "de" => "german",
+        "ja" => "japanese",
+        "ko" => "korean",
+        "zh" => "chinese",
+        other => other,
+    };
+    tracks
+        .iter()
+        .find(|t| {
+            let l = t.label.to_ascii_lowercase();
+            l.contains(lang_keyword) || l.starts_with(app_lang)
+        })
+        .or_else(|| tracks.first())
+}
+
 fn normalize_url(url: &str) -> String {
     if url.starts_with("//") {
         format!("https:{url}")
@@ -1179,7 +1221,44 @@ fn normalize_url(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::YouTubeService;
+    use super::{AudioTrackOption, YouTubeService, pick_preferred_audio_track};
+
+    #[test]
+    fn prefers_default_then_app_language_audio() {
+        let tracks = vec![
+            AudioTrackOption {
+                label: "Spanish".into(),
+                url: "es".into(),
+                is_default: false,
+            },
+            AudioTrackOption {
+                label: "English (US)".into(),
+                url: "en".into(),
+                is_default: false,
+            },
+        ];
+        assert_eq!(
+            pick_preferred_audio_track(&tracks, "en").map(|t| t.url.as_str()),
+            Some("en")
+        );
+
+        let with_default = vec![
+            AudioTrackOption {
+                label: "English (US)".into(),
+                url: "en".into(),
+                is_default: false,
+            },
+            AudioTrackOption {
+                label: "Japanese original".into(),
+                url: "ja".into(),
+                is_default: true,
+            },
+        ];
+        assert_eq!(
+            pick_preferred_audio_track(&with_default, "en").map(|t| t.url.as_str()),
+            Some("ja")
+        );
+    }
 
     #[test]
     #[ignore]

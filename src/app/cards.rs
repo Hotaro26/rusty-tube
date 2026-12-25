@@ -6,7 +6,7 @@ use gpui_kit::component::{ActiveTheme, Icon, StyledExt as _};
 use gpui_kit::{
     AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
     RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Window, div, img, prelude::FluentBuilder as _, px, rgb,
+    Window, div, img, prelude::FluentBuilder as _, px, rgb, svg,
 };
 use std::sync::Arc;
 
@@ -356,50 +356,18 @@ pub fn render_youtube_logo(cx: &gpui_kit::App) -> impl IntoElement {
         .items_center()
         .gap_2()
         .child(
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(34.))
-                .h(px(24.))
-                .mt(px(2.))
-                .rounded(px(7.))
-                .bg(rgb(0xff0033))
-                // Left cat ear
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(-4.))
-                        .left(px(3.))
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded(px(2.))
-                        .bg(rgb(0xff0033)),
-                )
-                // Right cat ear
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(-4.))
-                        .right(px(3.))
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded(px(2.))
-                        .bg(rgb(0xff0033)),
-                )
-                .child(
-                    Icon::new(LucideIcon::Cat)
-                        .size(px(15.))
-                        .text_color(rgb(0xffffff)),
-                ),
+            svg()
+                .path("rustytube-logo.svg")
+                .w(px(38.))
+                .h(px(26.))
+                .text_color(cx.theme().foreground),
         )
         .child(
             div()
                 .text_base()
                 .font_bold()
                 .text_color(cx.theme().foreground)
-                .child("YouTube"),
+                .child("RustyTube"),
         )
 }
 

@@ -137,7 +137,7 @@ impl YouTubeApp {
         );
         let player = Arc::new(MpvPlayer::new());
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search YouTube"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
         let quick_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search videos… (Enter to search, Esc to close)"));
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.5));
@@ -1097,8 +1097,6 @@ impl YouTubeApp {
             .h(px(56.))
             .px_4()
             .gap_4()
-            .border_b_1()
-            .border_color(cx.theme().border)
             .bg(cx.theme().background)
             // Left: Hamburger + YouTube Logo
             .child(
@@ -1386,8 +1384,6 @@ impl YouTubeApp {
                 .overflow_hidden()
                 .py_2()
                 .gap_1()
-                .border_r_1()
-                .border_color(cx.theme().border.opacity(0.45))
                 .bg(cx.theme().sidebar)
                 .child(self.render_mini_nav_item(
                     "mini-home",
@@ -1445,8 +1441,6 @@ impl YouTubeApp {
             .px_2()
             .py_2()
             .gap_1()
-            .border_r_1()
-            .border_color(cx.theme().border.opacity(0.45))
             .bg(cx.theme().sidebar)
             .child(self.render_nav_item(
                 "nav-home",
@@ -1945,8 +1939,6 @@ impl YouTubeApp {
             .w(px(anim_w))
             .h_full()
             .overflow_hidden()
-            .border_l_1()
-            .border_color(cx.theme().border.opacity(0.5))
             .bg(cx.theme().sidebar)
             .child(
                 div()
@@ -1956,8 +1948,6 @@ impl YouTubeApp {
                     .justify_between()
                     .px_4()
                     .h(px(48.))
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.5))
                     .child(
                         div()
                             .flex()
@@ -2800,6 +2790,15 @@ impl Render for YouTubeApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .when(!is_fullscreen_watch, |this| this.child(self.render_header(cx)))
+            .when(!is_fullscreen_watch, |this| {
+                this.child(
+                    div()
+                        .mx_3()
+                        .h(px(1.))
+                        .rounded_full()
+                        .bg(cx.theme().border.opacity(0.45)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2807,10 +2806,26 @@ impl Render for YouTubeApp {
                     .flex_1()
                     .min_h_0()
                     .when(!is_fullscreen_watch, |this| this.child(self.render_sidebar(window, cx)))
-                    .child(div().flex_1().min_w_0().min_h_0().child(content))
-                    .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
-                        this.child(self.render_notifications_sidebar(window, cx))
-                    }),
+            .when(!is_fullscreen_watch, |this| {
+                this.child(
+                    div()
+                        .my_3()
+                        .w(px(1.))
+                        .rounded_full()
+                        .bg(cx.theme().border.opacity(0.45)),
+                )
+            })
+            .child(div().flex_1().min_w_0().min_h_0().child(content))
+            .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
+                this.child(
+                    div()
+                        .my_3()
+                        .w(px(1.))
+                        .rounded_full()
+                        .bg(cx.theme().border.opacity(0.45)),
+                )
+                .child(self.render_notifications_sidebar(window, cx))
+            }),
             )
             .when(self.show_quick_search, |this| {
                 this.child(self.render_quick_search_modal(cx))
