@@ -7,6 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::base::Disableable as _;
+use gpui_kit::Focusable as _;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
@@ -2012,29 +2013,105 @@ impl YouTubeApp {
                                 .map(|c| c.to_uppercase().to_string())
                                 .unwrap_or_else(|| "U".to_string());
                             let posting = self.posting_comment;
+                            let comment_focused = self
+                                .comment_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window);
+                            let comment_text = self.comment_input.read(cx).value().trim().to_string();
+                            let has_comment_text = !comment_text.is_empty();
+                            let show_comment_actions = comment_focused || has_comment_text || posting;
                             col.child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .pb_2()
-                                    .child(render_avatar(acc_avatar, &acc_init, 32.0, cx))
+                                    .items_start()
+                                    .gap_3p5()
+                                    .pb_3()
+                                    .child(render_avatar(acc_avatar, &acc_init, 40.0, cx))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.comment_input)),
-                                    )
-                                    .child(
-                                        Button::new("post-comment-btn")
-                                            .primary()
-                                            .small()
-                                            .disabled(posting)
-                                            .label(if posting { "Posting…" } else { "Comment" })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit_comment(window, cx);
-                                            })),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .pb_0p5()
+                                                    .map(|d| {
+                                                        if comment_focused {
+                                                            d.border_b_2()
+                                                                .border_color(cx.theme().foreground)
+                                                        } else {
+                                                            d.border_b_1().border_color(
+                                                                cx.theme().border.opacity(0.65),
+                                                            )
+                                                        }
+                                                    })
+                                                    .child(
+                                                        Input::new(&self.comment_input)
+                                                            .appearance(false),
+                                                    ),
+                                            )
+                                            .when(show_comment_actions, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .gap_2()
+                                                        .child(
+                                                            Button::new("cancel-comment-btn")
+                                                                .ghost()
+                                                                .small()
+                                                                .rounded_full()
+                                                                .label("Cancel")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.comment_input.update(
+                                                                            cx,
+                                                                            |input, cx| {
+                                                                                input.set_value(
+                                                                                    "",
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                        this.focus_handle
+                                                                            .focus(window, cx);
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("post-comment-btn")
+                                                                .small()
+                                                                .rounded_full()
+                                                                .when(has_comment_text, |b| {
+                                                                    b.primary()
+                                                                })
+                                                                .disabled(
+                                                                    posting || !has_comment_text,
+                                                                )
+                                                                .label(if posting {
+                                                                    "Posting…"
+                                                                } else {
+                                                                    "Comment"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.submit_comment(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                            }),
                                     ),
                             )
                         })
@@ -2237,52 +2314,89 @@ impl YouTubeApp {
                                         )
                                         .when(is_replying, |col| {
                                             let posting_rep = self.posting_reply;
+                                            let reply_focused = self
+                                                .reply_input
+                                                .read(cx)
+                                                .focus_handle(cx)
+                                                .is_focused(window);
+                                            let has_reply_text =
+                                                !self.reply_input.read(cx).value().trim().is_empty();
                                             col.child(
                                                 div()
                                                     .flex()
-                                                    .flex_row()
-                                                    .items_center()
+                                                    .flex_col()
                                                     .gap_2()
-                                                    .pt_1()
+                                                    .pt_1p5()
                                                     .child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .child(Input::new(&self.reply_input)),
-                                                    )
-                                                    .child(
-                                                        Button::new("cancel-reply-btn")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Cancel")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.replying_to_comment_id =
-                                                                        None;
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("submit-reply-btn")
-                                                            .primary()
-                                                            .xsmall()
-                                                            .disabled(posting_rep)
-                                                            .label(if posting_rep {
-                                                                "Replying…"
-                                                            } else {
-                                                                "Reply"
+                                                            .w_full()
+                                                            .pb_0p5()
+                                                            .map(|d| {
+                                                                if reply_focused {
+                                                                    d.border_b_2().border_color(
+                                                                        cx.theme().foreground,
+                                                                    )
+                                                                } else {
+                                                                    d.border_b_1().border_color(
+                                                                        cx.theme()
+                                                                            .border
+                                                                            .opacity(0.65),
+                                                                    )
+                                                                }
                                                             })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.submit_comment_reply(
-                                                                        vid_reply.clone(),
-                                                                        c_id_submit.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
+                                                            .child(
+                                                                Input::new(&self.reply_input)
+                                                                    .appearance(false),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_end()
+                                                            .gap_2()
+                                                            .child(
+                                                                Button::new("cancel-reply-btn")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .rounded_full()
+                                                                    .label("Cancel")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.replying_to_comment_id =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new("submit-reply-btn")
+                                                                    .xsmall()
+                                                                    .rounded_full()
+                                                                    .when(has_reply_text, |b| {
+                                                                        b.primary()
+                                                                    })
+                                                                    .disabled(
+                                                                        posting_rep
+                                                                            || !has_reply_text,
+                                                                    )
+                                                                    .label(if posting_rep {
+                                                                        "Replying…"
+                                                                    } else {
+                                                                        "Reply"
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.submit_comment_reply(
+                                                                                vid_reply.clone(),
+                                                                                c_id_submit.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
                                                     ),
                                             )
                                         })
