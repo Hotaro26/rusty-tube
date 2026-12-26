@@ -1244,6 +1244,34 @@ impl YouTubeService {
 
             let mut player =
                 info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
+            if cookie_lock.read().await.is_some() {
+                if let Some(stats_url) = player
+                    .playback_tracking
+                    .as_ref()
+                    .and_then(|pt| pt.videostats_playback_url.as_ref())
+                    .and_then(|u| u.base_url.as_ref())
+                    .map(|u| u.replace("https://s.", "https://www."))
+                {
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let cpn = format!("{nanos:016x}");
+                    let _ = innertube_rs::Actions::stats(
+                        &yt.session,
+                        &stats_url,
+                        innertube_rs::constants::clients::WEB_NAME,
+                        innertube_rs::constants::clients::WEB_VERSION,
+                        &[
+                            ("cpn", cpn),
+                            ("fmt", "251".to_string()),
+                            ("rtn", "0".to_string()),
+                            ("rt", "0".to_string()),
+                        ],
+                    )
+                    .await;
+                }
+            }
             // Prefer anonymous streaming_data for mpv compatibility when available
             if let Some(anon_p) = anon_info_res {
                 if anon_p.streaming_data.is_some() {
@@ -1576,9 +1604,10 @@ impl YouTubeService {
                     .map(|s| s.url.clone())
             };
 
-            let (author_avatar, mut related_videos) = match next_res {
+            let (author_avatar, mut related_videos, next_cont_token) = match next_res {
                 Ok(next) => {
                     let avatar = next.current_author_avatar.map(|u| normalize_url(&u));
+                    let cont = next.continuation_token;
                     let related = next
                         .related_videos
                         .into_iter()
@@ -1600,59 +1629,49 @@ impl YouTubeService {
                             is_live: r.is_live,
                         })
                         .collect();
-                    (avatar, related)
+                    (avatar, related, cont)
                 }
-                Err(_) => (None, Vec::new()),
+                Err(_) => (None, Vec::new(), None),
             };
 
-            let up_next_continuation = home_rec_res
-                .as_ref()
-                .and_then(|h| h.continuation_token.clone());
+            let mut up_next_continuation = next_cont_token;
 
-            if let Some(home_feed) = home_rec_res {
-                let account_recs: Vec<VideoSummary> = home_feed
-                    .videos
-                    .into_iter()
-                    .filter(|v| !v.id.is_empty() && v.id != video_id)
-                    .map(|v| VideoSummary {
-                        video_id: v.id,
-                        title: v.title,
-                        author: v
-                            .author
-                            .as_ref()
-                            .map(|a| a.name.clone())
-                            .unwrap_or_else(|| "Unknown".to_string()),
-                        channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
-                        duration: v.duration,
-                        view_count: v.view_count,
-                        published_time: v.published_time,
-                        thumbnail_url: v
-                            .thumbnails
-                            .thumbnails
-                            .last()
-                            .or_else(|| v.thumbnails.thumbnails.first())
-                            .map(|t| normalize_url(&t.url)),
-                        avatar_url: v
-                            .author
-                            .as_ref()
-                            .and_then(|a| a.thumbnails.thumbnails.last())
-                            .map(|t| normalize_url(&t.url)),
-                        is_live: v.is_live,
-                    })
-                    .collect();
-
-                if !account_recs.is_empty() {
-                    let mut merged = Vec::with_capacity(related_videos.len() + account_recs.len());
-                    let mut seen = std::collections::HashSet::new();
-                    for v in related_videos.into_iter().chain(account_recs.into_iter()) {
-                        if seen.insert(v.video_id.clone()) {
-                            merged.push(v);
-                        }
-                    }
-                    related_videos = merged;
+            // Only fall back to account home recommendations if /next returned no related videos
+            if related_videos.is_empty() {
+                if let Some(home_feed) = home_rec_res {
+                    up_next_continuation = home_feed.continuation_token;
+                    related_videos = home_feed
+                        .videos
+                        .into_iter()
+                        .filter(|v| !v.id.is_empty() && v.id != video_id)
+                        .map(|v| VideoSummary {
+                            video_id: v.id,
+                            title: v.title,
+                            author: v
+                                .author
+                                .as_ref()
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| "Unknown".to_string()),
+                            channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                            duration: v.duration,
+                            view_count: v.view_count,
+                            published_time: v.published_time,
+                            thumbnail_url: v
+                                .thumbnails
+                                .thumbnails
+                                .last()
+                                .or_else(|| v.thumbnails.thumbnails.first())
+                                .map(|t| normalize_url(&t.url)),
+                            avatar_url: v
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.thumbnails.thumbnails.last())
+                                .map(|t| normalize_url(&t.url)),
+                            is_live: v.is_live,
+                        })
+                        .collect();
                 }
             }
-            shuffle_videos(&mut related_videos);
 
             let (comments, total_comments_text) = match comments_res {
                 Ok(c) => {
@@ -2068,19 +2087,44 @@ impl YouTubeService {
     pub fn fetch_up_next_more_blocking(
         &self,
         video_id: String,
-        home_token: Option<String>,
+        next_token: Option<String>,
     ) -> Result<(Vec<VideoSummary>, Option<String>)> {
-        let mut data = if let Some(tok) = home_token {
-            match self.fetch_home_continuation_blocking(tok) {
-                Ok(d) if !d.videos.is_empty() => d,
-                _ => self.fetch_home_fresh_blocking(None)?,
-            }
-        } else {
-            self.fetch_home_fresh_blocking(None)?
-        };
-        data.videos.retain(|v| !v.video_id.is_empty() && v.video_id != video_id);
-        shuffle_videos(&mut data.videos);
-        Ok((data.videos, data.continuation_token))
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let next = innertube_rs::endpoints::next::get_watch_next(
+                &yt.session,
+                &video_id,
+                None,
+                None,
+                next_token.as_deref(),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to fetch more Up Next videos: {e}"))?;
+            let videos: Vec<VideoSummary> = next
+                .related_videos
+                .into_iter()
+                .filter(|r| !r.video_id.is_empty() && r.video_id != video_id)
+                .map(|r| VideoSummary {
+                    video_id: r.video_id,
+                    title: r.title,
+                    author: r.author,
+                    channel_id: r.author_id,
+                    duration: r.duration_text,
+                    view_count: r.view_count_text,
+                    published_time: r.published_time_text,
+                    thumbnail_url: r
+                        .thumbnails
+                        .last()
+                        .or_else(|| r.thumbnails.first())
+                        .map(|t| normalize_url(&t.url)),
+                    avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
+                    is_live: r.is_live,
+                })
+                .collect();
+            Ok((videos, next.continuation_token))
+        })
     }
 
     pub fn fetch_captions_track_blocking(&self, base_url: String) -> Result<Vec<CaptionCue>> {
