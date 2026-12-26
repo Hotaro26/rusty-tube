@@ -3678,15 +3678,25 @@ impl YouTubeApp {
                 .await;
             this.update(cx, |app, cx| {
                 app.loading_comment_replies.remove(&comment_id);
-                if let Ok(replies) = res {
-                    app.enqueue_comment_avatars(&replies, cx);
-                    if let Some(watch) = &mut app.watch_data {
-                        if let Some(parent) =
-                            watch.comments.iter_mut().find(|c| c.id == comment_id)
-                        {
-                            parent.replies = replies;
-                            parent.reply_continuation_token = None;
+                match res {
+                    Ok(replies) if !replies.is_empty() => {
+                        app.enqueue_comment_avatars(&replies, cx);
+                        if let Some(watch) = &mut app.watch_data {
+                            if let Some(parent) =
+                                watch.comments.iter_mut().find(|c| c.id == comment_id)
+                            {
+                                parent.replies = replies;
+                                parent.reply_continuation_token = None;
+                            }
                         }
+                    }
+                    Ok(_) => {
+                        tracing::warn!(comment_id = %comment_id, "Comment replies response contained 0 items");
+                        app.show_toast("No replies returned for this comment", cx);
+                    }
+                    Err(e) => {
+                        tracing::warn!(comment_id = %comment_id, "Failed to fetch comment replies: {e}");
+                        app.show_toast("Failed to load replies", cx);
                     }
                 }
                 cx.notify();

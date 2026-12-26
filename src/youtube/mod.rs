@@ -1935,38 +1935,27 @@ impl YouTubeService {
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
+            let payload = serde_json::json!({
+                "continuation": continuation_token,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let replies = match innertube_rs::endpoints::comments::get_comment_replies(
-                &yt.session,
-                &continuation_token,
-            )
-            .await
-            {
-                Ok(r) => r,
+            let raw: serde_json::Value = match yt.session.post_innertube("/next", payload.clone()).await {
+                Ok(resp) => resp.json().await.map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?,
                 Err(_) => {
                     let anon = Self::innertube_anon(&anon_lock).await?;
-                    innertube_rs::endpoints::comments::get_comment_replies(
-                        &anon.session,
-                        &continuation_token,
-                    )
-                    .await?
+                    anon.session
+                        .post_innertube("/next", payload)
+                        .await?
+                        .json()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?
                 }
             };
-            Ok(replies
-                .into_iter()
-                .map(|r| CommentItem {
-                    id: r.comment_id,
-                    author: r.author_name,
-                    avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
-                    text: r.text,
-                    published_time: r.published_time,
-                    like_count: r.like_count_text,
-                    is_pinned: r.is_pinned,
-                    reply_count: 0,
-                    reply_continuation_token: None,
-                    replies: Vec::new(),
-                })
-                .collect())
+            let replies = parse_comment_replies_json(&raw);
+            tracing::info!(count = replies.len(), "Fetched comment replies");
+            Ok(replies)
         })
     }
 
@@ -3197,6 +3186,193 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
+fn parse_comment_entity_payload(payload: &serde_json::Value) -> Option<(String, CommentItem)> {
+    let key = payload
+        .get("key")
+        .and_then(|k| k.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let props = payload.get("properties")?;
+    let id = props
+        .get("commentId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&key)
+        .to_string();
+    let text = props
+        .pointer("/content/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() && text.is_empty() {
+        return None;
+    }
+    let published_time = props
+        .get("publishedTime")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let author = payload
+        .pointer("/author/displayName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let avatar_url = payload
+        .pointer("/author/avatarThumbnailUrl")
+        .and_then(|v| v.as_str())
+        .map(normalize_url);
+    let like_count = payload
+        .pointer("/toolbar/likeCountNotliked")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Some((
+        key,
+        CommentItem {
+            id,
+            author,
+            avatar_url,
+            text,
+            published_time,
+            like_count,
+            is_pinned: false,
+            reply_count: 0,
+            reply_continuation_token: None,
+            replies: Vec::new(),
+        },
+    ))
+}
+
+fn parse_comment_renderer_json(cr: &serde_json::Value) -> Option<CommentItem> {
+    let id = cr.get("commentId").and_then(|v| v.as_str())?.to_string();
+    let text = cr
+        .pointer("/contentText/runs")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("text").and_then(|t| t.as_str()))
+                .collect::<String>()
+        })
+        .or_else(|| {
+            cr.pointer("/contentText/simpleText")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    let author = cr
+        .pointer("/authorText/simpleText")
+        .or_else(|| cr.pointer("/authorText/runs/0/text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let avatar_url = cr
+        .pointer("/authorThumbnail/thumbnails")
+        .and_then(|t| t.as_array())
+        .and_then(|a| a.last().or_else(|| a.first()))
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .map(normalize_url);
+    let published_time = cr
+        .pointer("/publishedTimeText/runs/0/text")
+        .or_else(|| cr.pointer("/publishedTimeText/simpleText"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let like_count = cr
+        .pointer("/voteCount/simpleText")
+        .or_else(|| cr.pointer("/likeCount"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    Some(CommentItem {
+        id,
+        author,
+        avatar_url,
+        text,
+        published_time,
+        like_count,
+        is_pinned: false,
+        reply_count: 0,
+        reply_continuation_token: None,
+        replies: Vec::new(),
+    })
+}
+
+pub(crate) fn parse_comment_replies_json(raw: &serde_json::Value) -> Vec<CommentItem> {
+    let mut entity_map: HashMap<String, CommentItem> = HashMap::new();
+    let mut entity_order: Vec<CommentItem> = Vec::new();
+
+    if let Some(mutations) = raw
+        .pointer("/frameworkUpdates/entityBatchUpdate/mutations")
+        .and_then(|m| m.as_array())
+    {
+        for m in mutations {
+            if let Some(cep) = m.pointer("/payload/commentEntityPayload") {
+                if let Some((key, item)) = parse_comment_entity_payload(cep) {
+                    if !key.is_empty() {
+                        entity_map.insert(key, item.clone());
+                    }
+                    entity_map.insert(item.id.clone(), item.clone());
+                    entity_order.push(item);
+                }
+            }
+        }
+    }
+
+    let mut replies = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(endpoints) = raw
+        .get("onResponseReceivedEndpoints")
+        .and_then(|e| e.as_array())
+    {
+        for ep in endpoints {
+            let items = ep
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .or_else(|| ep.pointer("/reloadContinuationItemsCommand/continuationItems"))
+                .and_then(|i| i.as_array());
+            let Some(arr) = items else {
+                continue;
+            };
+            for item in arr {
+                if let Some(cr) = item.get("commentRenderer") {
+                    if let Some(c) = parse_comment_renderer_json(cr) {
+                        if seen_ids.insert(c.id.clone()) {
+                            replies.push(c);
+                        }
+                    }
+                    continue;
+                }
+                let cvm = item
+                    .pointer("/commentViewModel/commentViewModel")
+                    .or_else(|| item.get("commentViewModel"))
+                    .or_else(|| item.pointer("/commentThreadRenderer/commentViewModel/commentViewModel"));
+                if let Some(cvm) = cvm {
+                    let key = cvm.get("commentKey").and_then(|v| v.as_str());
+                    let cid = cvm.get("commentId").and_then(|v| v.as_str());
+                    if let Some(found) = key
+                        .and_then(|k| entity_map.get(k))
+                        .or_else(|| cid.and_then(|id| entity_map.get(id)))
+                        .cloned()
+                    {
+                        if seen_ids.insert(found.id.clone()) {
+                            replies.push(found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if replies.is_empty() && !entity_order.is_empty() {
+        for item in entity_order {
+            if seen_ids.insert(item.id.clone()) {
+                replies.push(item);
+            }
+        }
+    }
+
+    replies
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AudioTrackOption, YouTubeService, pick_preferred_audio_track};
@@ -3236,6 +3412,51 @@ mod tests {
             pick_preferred_audio_track(&with_default, "en").map(|t| t.url.as_str()),
             Some("ja")
         );
+    }
+
+    #[test]
+    fn parses_modern_comment_replies_json() {
+        let sample = serde_json::json!({
+            "onResponseReceivedEndpoints": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [{
+                        "commentViewModel": {
+                            "commentKey": "Egw123",
+                            "commentId": "UgxReply1"
+                        }
+                    }]
+                }
+            }],
+            "frameworkUpdates": {
+                "entityBatchUpdate": {
+                    "mutations": [{
+                        "payload": {
+                            "commentEntityPayload": {
+                                "key": "Egw123",
+                                "properties": {
+                                    "commentId": "UgxReply1",
+                                    "content": { "content": "Nice video!" },
+                                    "publishedTime": "2 hours ago"
+                                },
+                                "author": {
+                                    "displayName": "Alice",
+                                    "avatarThumbnailUrl": "https://yt3.ggpht.com/a.jpg"
+                                },
+                                "toolbar": {
+                                    "likeCountNotliked": "14"
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let replies = super::parse_comment_replies_json(&sample);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "UgxReply1");
+        assert_eq!(replies[0].author, "Alice");
+        assert_eq!(replies[0].text, "Nice video!");
+        assert_eq!(replies[0].like_count.as_deref(), Some("14"));
     }
 
     #[test]
