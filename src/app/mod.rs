@@ -7176,6 +7176,7 @@ impl YouTubeApp {
     fn render_video_context_menu(
         &self,
         menu: &VideoContextMenu,
+        anim_p: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -7240,7 +7241,8 @@ impl YouTubeApp {
                     .id("video-context-menu")
                     .absolute()
                     .left(px(left))
-                    .top(px(top))
+                    .top(px(top - 6.0 + 6.0 * anim_p))
+                    .opacity(anim_p)
                     .w(px(menu_w))
                     .p_1p5()
                     .flex()
@@ -10422,10 +10424,27 @@ impl Render for YouTubeApp {
             )
             .child(self.render_quick_search_modal(window, cx))
             .when(
-                !is_fullscreen_watch
-                    && self.show_search_suggestions
-                    && !self.search_suggestions.is_empty(),
+                {
+                    let show_sug = !is_fullscreen_watch
+                        && self.show_search_suggestions
+                        && !self.search_suggestions.is_empty();
+                    let sug_p = gpui_kit::base::spring(
+                        "search-suggestions-pop",
+                        if show_sug { 1.0 } else { 0.0 },
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    sug_p > 0.04 && show_sug
+                },
                 |this| {
+                    let sug_p = gpui_kit::base::spring(
+                        "search-suggestions-pop",
+                        1.0,
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
                     let suggestions = self.search_suggestions.clone();
                     let (bar_x, bar_w, bar_bottom) = self.search_bar_bounds.get();
                     let has_bounds = bar_w > 40.0 && bar_x > 0.0;
@@ -10440,7 +10459,8 @@ impl Render for YouTubeApp {
                                         .id("search-suggestions-card")
                                         .absolute()
                                         .left(px(bar_x))
-                                        .top(px(bar_bottom + 6.0))
+                                        .top(px(bar_bottom + 2.0 + 4.0 * sug_p))
+                                        .opacity(sug_p)
                                         .w(px(bar_w))
                                         .py_2()
                                         .rounded(px(16.))
@@ -10502,9 +10522,36 @@ impl Render for YouTubeApp {
             .when(self.download_modal.is_some(), |this| {
                 this.child(self.render_download_modal(cx))
             })
-            .when_some(self.video_context_menu.clone(), |this, menu| {
-                this.child(self.render_video_context_menu(&menu, window, cx))
-            })
+            .when(
+                {
+                    let ctx_p = gpui_kit::base::spring(
+                        "video-context-menu-pop",
+                        if self.video_context_menu.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    ctx_p > 0.04 && self.video_context_menu.is_some()
+                },
+                |this| {
+                    let ctx_p = gpui_kit::base::spring(
+                        "video-context-menu-pop",
+                        1.0,
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    if let Some(menu) = self.video_context_menu.as_ref() {
+                        this.child(self.render_video_context_menu(menu, ctx_p, window, cx))
+                    } else {
+                        this
+                    }
+                },
+            )
             .when_some(self.confirm_logout_account.clone(), |this, (acc_id, acc_name)| {
                 let id_confirm = acc_id;
                 this.child(

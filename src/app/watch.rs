@@ -285,7 +285,7 @@ impl YouTubeApp {
         let show_chapters_only = hide_up_next && self.chapters_sidebar_open && !chapters_for_col.is_empty();
         let zen_centered = hide_up_next && !show_chapters_only && !self.theater_mode;
         let related_column = if !hide_up_next {
-            Some(self.render_up_next(&watch, cx))
+            Some(self.render_up_next(&watch, window, cx))
         } else if show_chapters_only {
             Some(self.render_chapters_panel(&watch, false, cx))
         } else {
@@ -1477,15 +1477,31 @@ impl YouTubeApp {
                 )
             })
             // Speed selector popover menu (painted above controls)
-            .when(self.show_speed_menu, |this| {
-                let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-                let cur_speed = self.player.snapshot().speed;
-                this.child(
-                    div()
-                        .id("speed-menu-popup")
-                        .absolute()
-                        .bottom(px(60.))
-                        .right(px(120.))
+            .when(
+                gpui_kit::base::spring(
+                    "player-speed-menu-pop",
+                    if self.show_speed_menu { 1.0 } else { 0.0 },
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                ) > 0.04,
+                |this| {
+                    let speed_menu_p = gpui_kit::base::spring(
+                        "player-speed-menu-pop",
+                        if self.show_speed_menu { 1.0 } else { 0.0 },
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    let speeds = [0.25_f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+                    let cur_speed = self.player.snapshot().speed;
+                    this.child(
+                        div()
+                            .id("speed-menu-popup")
+                            .absolute()
+                            .bottom(px(50.0 + 10.0 * speed_menu_p))
+                            .right(px(120.))
+                            .opacity(speed_menu_p)
                         .flex()
                         .flex_col()
                         .min_w(px(110.))
@@ -1542,13 +1558,34 @@ impl YouTubeApp {
                 )
             })
             // Quality selector popover menu (painted above controls)
-            .when(self.show_quality_menu && !watch.stream_options.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("quality-menu-popup")
-                        .absolute()
-                        .bottom(px(60.))
-                        .right_4()
+            .when(
+                gpui_kit::base::spring(
+                    "player-quality-menu-pop",
+                    if self.show_quality_menu && !watch.stream_options.is_empty() {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                ) > 0.04
+                    && !watch.stream_options.is_empty(),
+                |this| {
+                    let qual_menu_p = gpui_kit::base::spring(
+                        "player-quality-menu-pop",
+                        if self.show_quality_menu { 1.0 } else { 0.0 },
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    this.child(
+                        div()
+                            .id("quality-menu-popup")
+                            .absolute()
+                            .bottom(px(50.0 + 10.0 * qual_menu_p))
+                            .right_4()
+                            .opacity(qual_menu_p)
                         .flex()
                         .flex_col()
                         .min_w(px(120.))
@@ -1599,30 +1636,46 @@ impl YouTubeApp {
                 )
             })
             // Unified Player Settings Gear Popup (Audio, Subtitles, Speed, Quality)
-            .when(self.show_player_settings, |this| {
-                let tab = self.player_settings_tab;
-                let cur_speed = self.player.snapshot().speed;
-                let speed_text = if (cur_speed - 1.0).abs() < 0.01 {
-                    "Normal".to_string()
-                } else {
-                    format!("{cur_speed}x")
-                };
-                let caption_text = if self.captions_enabled {
-                    self.selected_caption_lang
-                        .clone()
-                        .unwrap_or_else(|| "On".to_string())
-                } else {
-                    "Off".to_string()
-                };
-                let audio_text = self.selected_audio_label.clone();
-                let qual_text = self.selected_quality.clone();
+            .when(
+                gpui_kit::base::spring(
+                    "player-settings-menu-pop",
+                    if self.show_player_settings { 1.0 } else { 0.0 },
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                ) > 0.04,
+                |this| {
+                    let settings_menu_p = gpui_kit::base::spring(
+                        "player-settings-menu-pop",
+                        if self.show_player_settings { 1.0 } else { 0.0 },
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    let tab = self.player_settings_tab;
+                    let cur_speed = self.player.snapshot().speed;
+                    let speed_text = if (cur_speed - 1.0).abs() < 0.01 {
+                        "Normal".to_string()
+                    } else {
+                        format!("{cur_speed}x")
+                    };
+                    let caption_text = if self.captions_enabled {
+                        self.selected_caption_lang
+                            .clone()
+                            .unwrap_or_else(|| "On".to_string())
+                    } else {
+                        "Off".to_string()
+                    };
+                    let audio_text = self.selected_audio_label.clone();
+                    let qual_text = self.selected_quality.clone();
 
-                this.child(
-                    div()
-                        .id("player-settings-popup")
-                        .absolute()
-                        .bottom(px(60.))
-                        .right_4()
+                    this.child(
+                        div()
+                            .id("player-settings-popup")
+                            .absolute()
+                            .bottom(px(50.0 + 10.0 * settings_menu_p))
+                            .right_4()
+                            .opacity(settings_menu_p)
                         .flex()
                         .flex_col()
                         .w(px(250.))
@@ -1782,20 +1835,36 @@ impl YouTubeApp {
                         }),
                 )
             })
-            .when(self.speed_boost_active, |this| {
-                let speed_bg = match ui_bg {
-                    PlayerUiBg::Solid => cx.theme().popover,
-                    PlayerUiBg::Glass => Hsla::from(rgb(0xffffff)).opacity(0.14),
-                    PlayerUiBg::None => Hsla::from(rgb(0x111111)).opacity(0.55),
-                };
-                this.child(
-                    div()
-                        .absolute()
-                        .top_4()
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
+            .when(
+                gpui_kit::base::spring(
+                    "player-2x-pill-pop",
+                    if self.speed_boost_active { 1.0 } else { 0.0 },
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                ) > 0.04,
+                |this| {
+                    let boost_p = gpui_kit::base::spring(
+                        "player-2x-pill-pop",
+                        if self.speed_boost_active { 1.0 } else { 0.0 },
+                        cx.theme().motion_tokens().spring_control,
+                        window,
+                        cx,
+                    );
+                    let speed_bg = match ui_bg {
+                        PlayerUiBg::Solid => cx.theme().popover,
+                        PlayerUiBg::Glass => Hsla::from(rgb(0xffffff)).opacity(0.14),
+                        PlayerUiBg::None => Hsla::from(rgb(0x111111)).opacity(0.55),
+                    };
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(8.0 + 8.0 * boost_p))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .opacity(boost_p)
                         .child(
                             div()
                                 .px_3p5()
@@ -3174,11 +3243,30 @@ impl YouTubeApp {
     fn render_up_next(
         &self,
         watch: &crate::youtube::WatchData,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chapters_panel = (self.chapters_sidebar_open
-            && !parse_video_chapters(&watch.detail.description).is_empty())
-        .then(|| self.render_chapters_panel(watch, false, cx));
+        let has_chapters = !watch.chapters.is_empty()
+            || !parse_video_chapters(&watch.detail.description).is_empty();
+        let chapters_p = gpui_kit::base::spring(
+            "watch-chapters-card-pop",
+            if self.chapters_sidebar_open && has_chapters {
+                1.0
+            } else {
+                0.0
+            },
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+        let chapters_panel = (chapters_p > 0.04 && has_chapters).then(|| {
+            div()
+                .overflow_hidden()
+                .max_h(px(420.0 * chapters_p))
+                .opacity(chapters_p)
+                .child(self.render_chapters_panel(watch, false, cx))
+                .into_any_element()
+        });
         let cur_author = watch.detail.author.trim().to_string();
         let cur_channel_id = watch.detail.channel_id.clone();
         let from_label = if cur_author.is_empty() {
