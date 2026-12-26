@@ -1000,6 +1000,7 @@ impl YouTubeApp {
                     app.home_chips = cached_home.chips;
                 }
                 if !cached_home.videos.is_empty() {
+                    app.prewarm_cached_video_images(&cached_home.videos);
                     app.enqueue_video_images(&cached_home.videos, cx);
                     app.feed_videos = cached_home.videos;
                     app.home_continuation = cached_home.continuation_token;
@@ -4397,12 +4398,21 @@ impl YouTubeApp {
         {
             return;
         }
+        if let Some(path) = channel_thumb_cache_path(&channel_id) {
+            if let Some((img, _)) = crate::youtube::decode_cached_image_file(&path) {
+                self.channel_avatars.insert(channel_id, img);
+                return;
+            }
+        }
         self.loading_channel_avatars.insert(channel_id.clone());
         let yt = self.yt.clone();
         cx.spawn(async move |this, cx| {
             let cid_bg = channel_id.clone();
+            let cache_path = channel_thumb_cache_path(&cid_bg);
             let res = cx
-                .background_spawn(async move { yt.fetch_channel_avatar_blocking(cid_bg) })
+                .background_spawn(async move {
+                    yt.fetch_channel_avatar_with_cache_blocking(cid_bg, cache_path)
+                })
                 .await;
 
             this.update(cx, |app, cx| {
@@ -4519,9 +4529,47 @@ impl YouTubeApp {
         .detach();
     }
 
+    fn prewarm_cached_video_images(&mut self, videos: &[VideoSummary]) {
+        for v in videos.iter().take(18) {
+            for url in v.thumbnail_url.iter().chain(v.avatar_url.iter()) {
+                if !self.thumbnails.contains_key(url) {
+                    if let Some(path) = image_disk_cache_path(url) {
+                        if let Some((img, color)) = crate::youtube::decode_cached_image_file(&path) {
+                            if let Some(c) = color {
+                                self.thumbnail_colors.insert(url.clone(), c);
+                            }
+                            self.thumbnails.insert(url.clone(), img);
+                        }
+                    }
+                }
+            }
+            if v.avatar_url.is_none() {
+                if let Some(cid) = &v.channel_id {
+                    if !cid.is_empty() && !self.channel_avatars.contains_key(cid) {
+                        if let Some(path) = channel_thumb_cache_path(cid) {
+                            if let Some((img, _)) = crate::youtube::decode_cached_image_file(&path)
+                            {
+                                self.channel_avatars.insert(cid.clone(), img);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn enqueue_image(&mut self, url: String, cx: &mut Context<Self>) {
         if self.thumbnails.contains_key(&url) || self.loading_thumbs.contains(&url) {
             return;
+        }
+        if let Some(cache_path) = image_disk_cache_path(&url) {
+            if let Some((img, color)) = crate::youtube::decode_cached_image_file(&cache_path) {
+                if let Some(c) = color {
+                    self.thumbnail_colors.insert(url.clone(), c);
+                }
+                self.thumbnails.insert(url, img);
+                return;
+            }
         }
         self.loading_thumbs.insert(url.clone());
         let yt = self.yt.clone();
@@ -11677,6 +11725,10 @@ fn image_disk_cache_path(url: &str) -> Option<std::path::PathBuf> {
     hashed_thumb_cache_path("thumb_cache", url)
 }
 
+fn channel_thumb_cache_path(channel_id: &str) -> Option<std::path::PathBuf> {
+    hashed_thumb_cache_path("channel_thumbs", channel_id)
+}
+
 fn dir_size_bytes(path: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
@@ -11698,6 +11750,7 @@ fn compute_app_cache_size_bytes() -> u64 {
         return 0;
     };
     let mut total = dir_size_bytes(&base.join("thumb_cache"))
+        + dir_size_bytes(&base.join("channel_thumbs"))
         + dir_size_bytes(&base.join("playlist_thumbs"));
     if let Ok(entries) = std::fs::read_dir(&base) {
         for entry in entries.flatten() {
@@ -11721,6 +11774,7 @@ fn clear_app_cache_files() {
         return;
     };
     let _ = std::fs::remove_dir_all(base.join("thumb_cache"));
+    let _ = std::fs::remove_dir_all(base.join("channel_thumbs"));
     let _ = std::fs::remove_dir_all(base.join("playlist_thumbs"));
     if let Ok(entries) = std::fs::read_dir(&base) {
         for entry in entries.flatten() {

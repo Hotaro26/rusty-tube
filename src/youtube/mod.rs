@@ -209,6 +209,13 @@ pub struct YouTubeService {
     last_working_client: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
+pub fn decode_cached_image_file(
+    path: &std::path::Path,
+) -> Option<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
+    let bytes = std::fs::read(path).ok()?;
+    decode_render_image_with_color(&bytes).ok()
+}
+
 fn decode_render_image_with_color(
     bytes: &[u8],
 ) -> Result<(Arc<RenderImage>, Option<gpui_kit::Hsla>)> {
@@ -852,7 +859,23 @@ impl YouTubeService {
         })
     }
 
-    pub fn fetch_channel_avatar_blocking(&self, channel_id: String) -> Result<Option<Arc<RenderImage>>> {
+    pub fn fetch_channel_avatar_blocking(
+        &self,
+        channel_id: String,
+    ) -> Result<Option<Arc<RenderImage>>> {
+        self.fetch_channel_avatar_with_cache_blocking(channel_id, None)
+    }
+
+    pub fn fetch_channel_avatar_with_cache_blocking(
+        &self,
+        channel_id: String,
+        cache_path: Option<std::path::PathBuf>,
+    ) -> Result<Option<Arc<RenderImage>>> {
+        if let Some(ref path) = cache_path {
+            if let Some((img, _)) = decode_cached_image_file(path) {
+                return Ok(Some(img));
+            }
+        }
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         let url_cache = self.channel_avatar_urls.clone();
@@ -894,6 +917,12 @@ impl YouTubeService {
 
             let resp = http.get(&url).send().await?.error_for_status()?;
             let bytes = resp.bytes().await?;
+            if let Some(ref path) = cache_path {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(path, &bytes);
+            }
             let decoded = image::load_from_memory(&bytes)?;
             let mut rgba = decoded.to_rgba8();
             for px in rgba.pixels_mut() {
