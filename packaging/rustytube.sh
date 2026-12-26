@@ -63,6 +63,30 @@ trap cleanup_global EXIT INT TERM
 draw_header() {
   local animate="${1:-1}"
   clear 2>/dev/null || true
+  local left_braces=(
+    '   ╭─'
+    '   │ '
+    '  ─┤ '
+    '   │ '
+    '   ╰─'
+    '     '
+  )
+  local play_icon=(
+    '  █▄     '
+    '  ███▄   '
+    '  ██Ⓡ██  '
+    '  ███▀   '
+    '  █▀     '
+    '         '
+  )
+  local right_braces=(
+    '─╮  '
+    ' │  '
+    ' ├─ '
+    ' │  '
+    '─╯  '
+    '    '
+  )
   local banner=(
     '  ____            _       _____      _          '
     ' |  _ \ _   _ ___| |_ _  |_   _|   _| |__   ___ '
@@ -72,8 +96,12 @@ draw_header() {
     '                      |___/                     '
   )
   printf '\n'
-  for line in "${banner[@]}"; do
-    printf '%b%s%b\n' "${BRED}" "${line}" "${RESET}"
+  for i in "${!banner[@]}"; do
+    printf '%b%s%b%b%s%b%b%s%b%b%s%b\n' \
+      "${WHITE}" "${left_braces[$i]}" "${RESET}" \
+      "${BRED}" "${play_icon[$i]}" "${RESET}" \
+      "${WHITE}" "${right_braces[$i]}" "${RESET}" \
+      "${BRED}" "${banner[$i]}" "${RESET}"
     [[ "$animate" -eq 1 ]] && sleep 0.06 2>/dev/null || true
   done
 

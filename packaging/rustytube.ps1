@@ -7,6 +7,9 @@ $ExeTarget = Join-Path $InstallDir "youtube-gpui.exe"
 
 function Show-Header {
     Clear-Host
+    $leftBraces = @("   +-", "   | ", "  -| ", "   | ", "   +-", "     ")
+    $playIcon   = @("  #  ", "  ###", "  #R#", "  ###", "  #  ", "     ")
+    $rightBraces = @("-+  ", " |  ", " |- ", " |  ", "-+  ", "    ")
     $banner = @(
         "  ____            _       _____      _          ",
         " |  _ \ _   _ ___| |_ _  |_   _|   _| |__   ___ ",
@@ -16,9 +19,12 @@ function Show-Header {
         "                      |___/                     "
     )
     Write-Host ""
-    foreach ($line in $banner) {
-        Write-Host $line -ForegroundColor Red
-        Start-Sleep -Milliseconds 25
+    for ($i = 0; $i -lt $banner.Length; $i++) {
+        Write-Host -NoNewline $leftBraces[$i] -ForegroundColor White
+        Write-Host -NoNewline $playIcon[$i] -ForegroundColor Red
+        Write-Host -NoNewline $rightBraces[$i] -ForegroundColor White
+        Write-Host $banner[$i] -ForegroundColor Red
+        Start-Sleep -Milliseconds 60
     }
     $installed = Test-Path $ExeTarget
     $statusText = if ($installed) { "Installed ($InstallDir)" } else { "Not installed" }
