@@ -1003,6 +1003,8 @@ impl YouTubeApp {
                     app.enqueue_video_images(&cached_home.videos, cx);
                     app.feed_videos = cached_home.videos;
                     app.home_continuation = cached_home.continuation_token;
+                    app.feed_loading = false;
+                    app.feed_error = None;
                     app.load_home_feed_bg(None, cx);
                 } else {
                     app.load_home_feed(None, cx);
@@ -2997,7 +2999,7 @@ impl YouTubeApp {
     }
 
     pub fn load_home_feed_bg(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
-        if self.is_zen_home_hidden() || self.feed_loading {
+        if self.is_zen_home_hidden() {
             return;
         }
         self.active_chip = chip_params.clone();
