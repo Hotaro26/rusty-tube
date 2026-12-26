@@ -871,7 +871,7 @@ impl YouTubeService {
                 }
             }
             let url = format!(
-                "https://suggestqueries-clients6.youtube.com/complete/search?client=firefox&ds=yt&q={encoded}"
+                "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q={encoded}"
             );
             let Ok(resp) = http
                 .get(&url)

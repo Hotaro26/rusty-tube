@@ -10048,15 +10048,19 @@ impl Render for YouTubeApp {
                                             .py_2()
                                             .cursor_pointer()
                                             .hover(|s| s.bg(cx.theme().secondary.opacity(0.65)))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let q = sug_click.clone();
-                                                this.search_input.update(cx, |input, cx| {
-                                                    input.set_value(q.clone(), window, cx);
-                                                });
-                                                this.show_search_suggestions = false;
-                                                this.focus_handle.focus(window, cx);
-                                                this.perform_search(q, cx);
-                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let q = sug_click.clone();
+                                                    this.search_input.update(cx, |input, cx| {
+                                                        input.set_value(q.clone(), window, cx);
+                                                    });
+                                                    this.show_search_suggestions = false;
+                                                    this.focus_handle.focus(window, cx);
+                                                    this.perform_search(q, cx);
+                                                }),
+                                            )
                                             .child(
                                                 Icon::new(LucideIcon::Search)
                                                     .size(px(15.))
