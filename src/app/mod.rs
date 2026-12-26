@@ -2342,7 +2342,9 @@ impl YouTubeApp {
                 })
                 .is_ok()
             {
-                window.minimize_window();
+                cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+                self.main_window_handle = None;
+                window.remove_window();
                 cx.notify();
                 return;
             }
@@ -2370,6 +2372,7 @@ impl YouTubeApp {
             window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
             titlebar: None,
             window_decorations: Some(gpui_kit::WindowDecorations::Client),
+            window_background: gpui_kit::WindowBackgroundAppearance::Transparent,
             kind,
             is_movable: true,
             is_resizable: true,
@@ -2380,8 +2383,10 @@ impl YouTubeApp {
             ..Default::default()
         };
 
+        cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         let app_entity = cx.entity().clone();
-        window.minimize_window();
+        self.main_window_handle = None;
+        window.remove_window();
         let open_task = gpui_kit::open_window(options, cx, move |mini_win, cx| {
             cx.new(|cx| crate::app::miniplayer::TrueMiniplayerView::new(app_entity, mini_win, cx))
         });
@@ -2408,11 +2413,7 @@ impl YouTubeApp {
             }
         }
         mini_window.remove_window();
-        if let Some(main_win) = self.main_window_handle {
-            let _ = main_win.update(cx, |_, w, _| {
-                w.activate_window();
-            });
-        }
+        crate::open_or_activate_main_window(cx);
         cx.notify();
     }
 
@@ -2420,6 +2421,7 @@ impl YouTubeApp {
         self.true_miniplayer_window = None;
         self.close_miniplayer(cx);
         mini_window.remove_window();
+        crate::open_or_activate_main_window(cx);
     }
 
     pub fn select_audio_track(

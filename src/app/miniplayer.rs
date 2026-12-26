@@ -3,8 +3,8 @@ use crate::player::format_duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt as _};
 use gpui_kit::{
-    Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ObjectFit, ParentElement as _, Render, SharedString,
+    Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, ObjectFit, ParentElement as _, Render, ResizeEdge, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, Window, div, img,
     prelude::FluentBuilder as _, px, relative, rgb,
 };
@@ -33,14 +33,20 @@ impl TrueMiniplayerView {
         let focus_handle = cx.focus_handle();
         let app_for_close = app.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            app_for_close.update(cx, |app, cx| {
-                app.true_miniplayer_window = None;
-                app.record_current_playback_progress(true);
-                app.player.stop();
-                app.miniplayer_active = false;
-                app.miniplayer_video = None;
-                cx.notify();
+            let should_reopen = app_for_close.update(cx, |app, cx| {
+                let was_open = app.true_miniplayer_window.take().is_some();
+                if was_open {
+                    app.record_current_playback_progress(true);
+                    app.player.stop();
+                    app.miniplayer_active = false;
+                    app.miniplayer_video = None;
+                    cx.notify();
+                }
+                was_open
             });
+            if should_reopen {
+                crate::open_or_activate_main_window(cx);
+            }
             true
         });
 
@@ -120,9 +126,11 @@ impl Render for TrueMiniplayerView {
         div()
             .id("true-miniplayer-root")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
+            .rounded(px(14.))
             .overflow_hidden()
             .bg(cx.theme().popover)
             .border_1()
@@ -179,6 +187,7 @@ impl Render for TrueMiniplayerView {
                     .flex_1()
                     .w_full()
                     .min_h(px(120.))
+                    .rounded_t(px(14.))
                     .overflow_hidden()
                     .bg(rgb(0x0f0f0f))
                     .cursor_pointer()
@@ -192,6 +201,7 @@ impl Render for TrueMiniplayerView {
                         this.child(
                             img(frame)
                                 .size_full()
+                                .rounded_t(px(14.))
                                 .object_fit(ObjectFit::Cover),
                         )
                     })
@@ -224,7 +234,7 @@ impl Render for TrueMiniplayerView {
                                 ),
                         )
                     })
-                    // Top drag bar + overlay actions (visible on hover)
+                    // Top drag bar + overlay actions (visible on hover, transparent background)
                     .child(
                         div()
                             .id("true-miniplayer-top-drag")
@@ -237,7 +247,6 @@ impl Render for TrueMiniplayerView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .bg(rgb(0x000000).opacity(0.45))
                             .opacity(0.0)
                             .group_hover("mini-video", |s| s.opacity(1.0))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -511,6 +520,119 @@ impl Render for TrueMiniplayerView {
                                     .text_color(cx.theme().foreground),
                             ),
                     ),
+            )
+            // Client-side resize handles (edges & corners)
+            .child(
+                div()
+                    .id("mini-resize-top")
+                    .absolute()
+                    .top_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(5.))
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::Top);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-bottom")
+                    .absolute()
+                    .bottom_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(5.))
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::Bottom);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-left")
+                    .absolute()
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .left_0()
+                    .w(px(5.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::Left);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-right")
+                    .absolute()
+                    .top(px(8.))
+                    .bottom(px(8.))
+                    .right_0()
+                    .w(px(5.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::Right);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-tl")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::TopLeft);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-tr")
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .cursor(CursorStyle::ResizeUpRightDownLeft)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::TopRight);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-bl")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .cursor(CursorStyle::ResizeUpRightDownLeft)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::BottomLeft);
+                    }),
+            )
+            .child(
+                div()
+                    .id("mini-resize-br")
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(ResizeEdge::BottomRight);
+                    }),
             )
     }
 }
