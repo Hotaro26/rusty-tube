@@ -3420,6 +3420,14 @@ impl YouTubeApp {
                     Ok(watch) => {
                         if !app.is_zen_up_next_hidden() {
                             app.enqueue_video_images(&watch.related_videos, cx);
+                            if let Some(next_vid) = app
+                                .play_next_queue
+                                .first()
+                                .or_else(|| watch.related_videos.first())
+                                .map(|v| v.video_id.clone())
+                            {
+                                app.yt.prefetch_fast_streams(next_vid);
+                            }
                         }
                         if let Some(avatar) = &watch.detail.author_avatar {
                             app.enqueue_image(avatar.clone(), cx);

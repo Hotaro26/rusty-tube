@@ -205,6 +205,7 @@ pub struct YouTubeService {
     sync_watch_history: Arc<std::sync::atomic::AtomicBool>,
     skip_comments_fetch: Arc<std::sync::atomic::AtomicBool>,
     skip_up_next_fetch: Arc<std::sync::atomic::AtomicBool>,
+    stream_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<StreamOption>, Option<String>)>>>,
 }
 
 fn decode_render_image_with_color(
@@ -247,7 +248,54 @@ impl YouTubeService {
             sync_watch_history: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             skip_comments_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             skip_up_next_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
+    }
+
+    fn get_cached_streams(
+        cache: &std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<StreamOption>, Option<String>)>>,
+        video_id: &str,
+    ) -> Option<(Vec<StreamOption>, Option<String>)> {
+        let mut guard = cache.lock().ok()?;
+        if let Some((ts, opts, audio)) = guard.get(video_id) {
+            if ts.elapsed() < std::time::Duration::from_secs(720) && !opts.is_empty() {
+                return Some((opts.clone(), audio.clone()));
+            }
+            guard.remove(video_id);
+        }
+        None
+    }
+
+    fn put_cached_streams(
+        cache: &std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<StreamOption>, Option<String>)>>,
+        video_id: String,
+        opts: &[StreamOption],
+        audio: &Option<String>,
+    ) {
+        if opts.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 32 {
+                guard.retain(|_, (ts, _, _)| ts.elapsed() < std::time::Duration::from_secs(720));
+            }
+            guard.insert(
+                video_id,
+                (std::time::Instant::now(), opts.to_vec(), audio.clone()),
+            );
+        }
+    }
+
+    pub fn prefetch_fast_streams(self: &Arc<Self>, video_id: String) {
+        if video_id.is_empty()
+            || Self::get_cached_streams(&self.stream_cache, &video_id).is_some()
+        {
+            return;
+        }
+        let svc = Arc::clone(self);
+        self.runtime.spawn_blocking(move || {
+            let _ = svc.load_fast_streams_blocking(video_id);
+        });
     }
 
     pub fn set_sync_watch_history(&self, enabled: bool) {
@@ -1060,9 +1108,13 @@ impl YouTubeService {
         &self,
         video_id: String,
     ) -> Result<(Vec<StreamOption>, Option<String>)> {
+        if let Some(cached) = Self::get_cached_streams(&self.stream_cache, &video_id) {
+            return Ok(cached);
+        }
         let client_lock = self.client.clone();
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
+        let stream_cache = self.stream_cache.clone();
         self.runtime.block_on(async move {
             // Prefer anonymous InnerTube for stream URLs so googlevideo.com URLs aren't bound
             // to browser cookies (which causes HTTP 403 in mpv); fall back to signed-in client
@@ -1263,17 +1315,19 @@ impl YouTubeService {
                 false
             };
             if !probe_ok {
-                *anon_lock.write().await = None;
                 anyhow::bail!("Fast stream URL returned 403/unreachable, falling back");
             }
+            Self::put_cached_streams(&stream_cache, video_id, &stream_options, &audio_url);
             Ok((stream_options, audio_url))
         })
     }
 
     pub fn load_watch_blocking(&self, video_id: String) -> Result<WatchData> {
+        let cached_streams = Self::get_cached_streams(&self.stream_cache, &video_id);
         let client_lock = self.client.clone();
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
+        let stream_cache = self.stream_cache.clone();
         let sync_history = self
             .sync_watch_history
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -1283,12 +1337,16 @@ impl YouTubeService {
         let skip_up_next = self
             .skip_up_next_fetch
             .load(std::sync::atomic::Ordering::Relaxed);
+        let has_cached_streams = cached_streams.is_some();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let is_signed_in = cookie_lock.read().await.is_some();
-            let anon_yt_opt = Self::innertube_anon(&anon_lock).await.ok();
+            let anon_yt_opt = if has_cached_streams {
+                None
+            } else {
+                Self::innertube_anon(&anon_lock).await.ok()
+            };
 
-            let (info_res, anon_info_res, next_res, comments_res, home_rec_res) = tokio::join!(
+            let (info_res, anon_info_res, next_res, comments_res) = tokio::join!(
                 yt.get_video_info(&video_id),
                 async {
                     if let Some(ay) = &anon_yt_opt {
@@ -1305,13 +1363,6 @@ impl YouTubeService {
                         yt.get_comments(&video_id)
                             .await
                             .map_err(|e| anyhow::anyhow!("{e}"))
-                    }
-                },
-                async {
-                    if !skip_up_next && is_signed_in {
-                        yt.get_home_feed(None).await.ok()
-                    } else {
-                        None
                     }
                 }
             );
@@ -1610,34 +1661,41 @@ impl YouTubeService {
                 }
             }
 
-            stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
-            // Verify top playable stream is reachable (200/206); if 403, refresh via fallback clients/yt-dlp before returning
-            let top_ok = if let Some(cand) = stream_options
-                .iter()
-                .find(|o| o.height <= 360)
-                .or_else(|| stream_options.iter().find(|o| o.height <= 720))
-                .or_else(|| stream_options.first())
-            {
-                let v_ok = verify_stream_url(&self.http, &cand.url).await;
-                let a_ok = if cand.is_muxed {
-                    true
-                } else if let Some(ref au) = audio_url {
-                    verify_stream_url(&self.http, au).await
-                } else {
-                    true
-                };
-                v_ok && a_ok
+            if let Some((cached_opts, cached_audio)) = cached_streams {
+                stream_options = cached_opts;
+                if cached_audio.is_some() {
+                    audio_url = cached_audio;
+                }
             } else {
-                false
-            };
-            if !top_ok {
-                *anon_lock.write().await = None;
-                if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(&anon_lock, &self.http, &video_id).await {
-                    stream_options = fb_opts;
-                    if fb_audio.is_some() {
-                        audio_url = fb_audio;
+                stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
+                // Verify top playable stream is reachable (200/206); if 403, refresh via fallback clients/yt-dlp before returning
+                let top_ok = if let Some(cand) = stream_options
+                    .iter()
+                    .find(|o| o.height <= 360)
+                    .or_else(|| stream_options.iter().find(|o| o.height <= 720))
+                    .or_else(|| stream_options.first())
+                {
+                    let v_ok = verify_stream_url(&self.http, &cand.url).await;
+                    let a_ok = if cand.is_muxed {
+                        true
+                    } else if let Some(ref au) = audio_url {
+                        verify_stream_url(&self.http, au).await
+                    } else {
+                        true
+                    };
+                    v_ok && a_ok
+                } else {
+                    false
+                };
+                if !top_ok {
+                    if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(&anon_lock, &self.http, &video_id).await {
+                        stream_options = fb_opts;
+                        if fb_audio.is_some() {
+                            audio_url = fb_audio;
+                        }
                     }
                 }
+                Self::put_cached_streams(&stream_cache, video_id.clone(), &stream_options, &audio_url);
             }
             tracing::info!(
                 video_id = %video_id,
@@ -1693,7 +1751,7 @@ impl YouTubeService {
                     .map(|s| s.url.clone())
             };
 
-            let (author_avatar, mut related_videos, next_cont_token) = match next_res {
+            let (author_avatar, related_videos, next_cont_token) = match next_res {
                 Ok(next) => {
                     let avatar = next.current_author_avatar.map(|u| normalize_url(&u));
                     if skip_up_next {
@@ -1727,44 +1785,7 @@ impl YouTubeService {
                 Err(_) => (None, Vec::new(), None),
             };
 
-            let mut up_next_continuation = next_cont_token;
-
-            // Only fall back to account home recommendations if /next returned no related videos
-            if !skip_up_next && related_videos.is_empty() {
-                if let Some(home_feed) = home_rec_res {
-                    up_next_continuation = home_feed.continuation_token;
-                    related_videos = home_feed
-                        .videos
-                        .into_iter()
-                        .filter(|v| !v.id.is_empty() && v.id != video_id)
-                        .map(|v| VideoSummary {
-                            video_id: v.id,
-                            title: v.title,
-                            author: v
-                                .author
-                                .as_ref()
-                                .map(|a| a.name.clone())
-                                .unwrap_or_else(|| "Unknown".to_string()),
-                            channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
-                            duration: v.duration,
-                            view_count: v.view_count,
-                            published_time: v.published_time,
-                            thumbnail_url: v
-                                .thumbnails
-                                .thumbnails
-                                .last()
-                                .or_else(|| v.thumbnails.thumbnails.first())
-                                .map(|t| normalize_url(&t.url)),
-                            avatar_url: v
-                                .author
-                                .as_ref()
-                                .and_then(|a| a.thumbnails.thumbnails.last())
-                                .map(|t| normalize_url(&t.url)),
-                            is_live: v.is_live,
-                        })
-                        .collect();
-                }
-            }
+            let up_next_continuation = next_cont_token;
 
             let (comments, total_comments_text) = match comments_res {
                 Ok(c) => parse_comments_page(c),
@@ -3052,7 +3073,6 @@ async fn resolve_fallback_streams_async(
     http: &reqwest::Client,
     video_id: &str,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
-    *anon_lock.write().await = None;
     let yt = YouTubeService::innertube_anon(anon_lock).await.ok()?;
 
     for client_name in ["VISIONOS", "IOS", "ANDROID_VR", "ANDROID", "MWEB", "WEB"] {

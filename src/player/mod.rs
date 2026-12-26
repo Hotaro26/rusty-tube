@@ -84,9 +84,19 @@ enum PlayerCommand {
     Shutdown,
 }
 
+#[derive(Clone)]
+struct PrefetchedHead {
+    bytes: Arc<Vec<u8>>,
+    content_type: Option<String>,
+    total_len: Option<u64>,
+}
+
 struct StreamProxy {
     port: u16,
     urls: Arc<RwLock<HashMap<u64, String>>>,
+    heads: Arc<RwLock<HashMap<u64, PrefetchedHead>>>,
+    rt: Arc<tokio::runtime::Runtime>,
+    http: reqwest::Client,
     next_id: AtomicU64,
 }
 
@@ -95,7 +105,9 @@ impl StreamProxy {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let port = listener.local_addr().ok()?.port();
         let urls: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
+        let heads: Arc<RwLock<HashMap<u64, PrefetchedHead>>> = Arc::new(RwLock::new(HashMap::new()));
         let urls_bg = urls.clone();
+        let heads_bg = heads.clone();
 
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -111,6 +123,8 @@ impl StreamProxy {
             .build()
             .ok()?;
 
+        let rt_accept = rt.clone();
+        let http_accept = http.clone();
         thread::Builder::new()
             .name("mpv-stream-proxy".to_string())
             .spawn(move || {
@@ -119,10 +133,11 @@ impl StreamProxy {
                         continue;
                     };
                     let urls_c = urls_bg.clone();
-                    let rt_c = rt.clone();
-                    let http_c = http.clone();
+                    let heads_c = heads_bg.clone();
+                    let rt_c = rt_accept.clone();
+                    let http_c = http_accept.clone();
                     thread::spawn(move || {
-                        handle_proxy_conn(stream, &urls_c, &rt_c, &http_c);
+                        handle_proxy_conn(stream, &urls_c, &heads_c, &rt_c, &http_c);
                     });
                 }
             })
@@ -131,6 +146,9 @@ impl StreamProxy {
         Some(Self {
             port,
             urls,
+            heads,
+            rt,
+            http,
             next_id: AtomicU64::new(1),
         })
     }
@@ -145,15 +163,77 @@ impl StreamProxy {
                 let cutoff = id.saturating_sub(24);
                 map.retain(|k, _| *k >= cutoff);
             }
-            map.insert(id, url);
+            map.insert(id, url.clone());
+        }
+        if let Ok(mut hmap) = self.heads.write() {
+            if hmap.len() > 32 {
+                let cutoff = id.saturating_sub(24);
+                hmap.retain(|k, _| *k >= cutoff);
+            }
+        }
+        // Prefetch first 512 KB in background so mpv gets moov atom + initial frames immediately.
+        if !url.contains(".m3u8") {
+            let heads_c = self.heads.clone();
+            let http_c = self.http.clone();
+            self.rt.spawn(async move {
+                let ua = user_agent_for_stream_url(&url);
+                if let Ok(resp) = http_c
+                    .get(&url)
+                    .header("User-Agent", ua)
+                    .header("Range", "bytes=0-524287")
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                        let content_type = resp
+                            .headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
+                        let total_len = resp
+                            .headers()
+                            .get("content-range")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.rsplit('/').next())
+                            .and_then(|s| s.parse::<u64>().ok());
+                        if let Ok(bytes) = resp.bytes().await {
+                            if !bytes.is_empty() {
+                                if let Ok(mut hmap) = heads_c.write() {
+                                    hmap.insert(
+                                        id,
+                                        PrefetchedHead {
+                                            bytes: Arc::new(bytes.to_vec()),
+                                            content_type,
+                                            total_len,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            });
         }
         format!("http://127.0.0.1:{}/{}", self.port, id)
     }
 }
 
+fn parse_byte_range(hdr: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let raw = hdr?.strip_prefix("bytes=")?;
+    let (start_s, end_s) = raw.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = if end_s.trim().is_empty() {
+        None
+    } else {
+        Some(end_s.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end))
+}
+
 fn handle_proxy_conn(
     mut stream: TcpStream,
     urls: &RwLock<HashMap<u64, String>>,
+    heads: &RwLock<HashMap<u64, PrefetchedHead>>,
     rt: &tokio::runtime::Runtime,
     http: &reqwest::Client,
 ) {
@@ -183,10 +263,81 @@ fn handle_proxy_conn(
         }
     }
 
-    let Some(real_url) = id.and_then(|i| urls.read().ok().and_then(|m| m.get(&i).cloned())) else {
+    let Some(id_val) = id else {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
         return;
     };
+    let Some(real_url) = urls.read().ok().and_then(|m| m.get(&id_val).cloned()) else {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        return;
+    };
+
+    // Fast path: serve from prefetched 512 KB head cache when request starts at byte 0
+    if let Some(head) = heads.read().ok().and_then(|m| m.get(&id_val).cloned()) {
+        if let Some((0, maybe_end)) = parse_byte_range(range_hdr.as_deref()).or(Some((0, None))) {
+            let head_len = head.bytes.len() as u64;
+            if let Some(req_end) = maybe_end {
+                if req_end < head_len {
+                    let slice = &head.bytes[..=(req_end as usize)];
+                    let mut hdrs = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n",
+                        slice.len()
+                    );
+                    if let Some(total) = head.total_len {
+                        hdrs.push_str(&format!("Content-Range: bytes 0-{req_end}/{total}\r\n"));
+                    }
+                    if let Some(ct) = &head.content_type {
+                        hdrs.push_str(&format!("content-type: {ct}\r\n"));
+                    }
+                    hdrs.push_str("Connection: close\r\n\r\n");
+                    if stream.write_all(hdrs.as_bytes()).is_ok() {
+                        let _ = stream.write_all(slice);
+                    }
+                    return;
+                }
+            } else if let Some(total) = head.total_len {
+                if total > head_len {
+                    let mut hdrs = if range_hdr.is_some() {
+                        format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\n",
+                            total - 1
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n"
+                        )
+                    };
+                    if let Some(ct) = &head.content_type {
+                        hdrs.push_str(&format!("content-type: {ct}\r\n"));
+                    }
+                    hdrs.push_str("Connection: close\r\n\r\n");
+                    if stream.write_all(hdrs.as_bytes()).is_err() {
+                        return;
+                    }
+                    if stream.write_all(&head.bytes).is_err() {
+                        return;
+                    }
+                    let ua = user_agent_for_stream_url(&real_url);
+                    rt.block_on(async {
+                        if let Ok(mut resp) = http
+                            .get(&real_url)
+                            .header("User-Agent", ua)
+                            .header("Range", format!("bytes={head_len}-"))
+                            .send()
+                            .await
+                        {
+                            while let Ok(Some(chunk)) = resp.chunk().await {
+                                if stream.write_all(&chunk).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+    }
 
     let ua = user_agent_for_stream_url(&real_url);
     rt.block_on(async {
