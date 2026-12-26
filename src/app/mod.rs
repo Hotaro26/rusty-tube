@@ -2385,14 +2385,22 @@ impl YouTubeApp {
 
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         let app_entity = cx.entity().clone();
-        self.main_window_handle = None;
-        window.remove_window();
+        let main_win_to_close = window.window_handle();
         let open_task = gpui_kit::open_window(options, cx, move |mini_win, cx| {
+            mini_win.resize(mini_size);
             cx.new(|cx| crate::app::miniplayer::TrueMiniplayerView::new(app_entity, mini_win, cx))
         });
         cx.spawn(async move |this, cx| {
             if let Ok((handle, _)) = open_task.await {
+                let _ = handle.update(cx, |_, mini_win, _| {
+                    mini_win.resize(mini_size);
+                    mini_win.activate_window();
+                });
+                let _ = main_win_to_close.update(cx, |_, main_win, _| {
+                    main_win.remove_window();
+                });
                 let _ = this.update(cx, |app, cx| {
+                    app.main_window_handle = None;
                     app.true_miniplayer_window = Some(handle);
                     cx.notify();
                 });
