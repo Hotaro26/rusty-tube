@@ -7387,6 +7387,29 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         cx.notify();
     }
 
+    pub fn save_to_watch_later(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if self.account.is_none() {
+            self.show_toast("Sign in to save videos to Watch Later", cx);
+            return;
+        }
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    yt.add_video_to_playlist_blocking("WL".to_string(), video_id)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(()) => app.show_toast("Saved to Watch Later", cx),
+                    Err(e) => app.show_toast(format!("Watch Later failed: {e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_video_context_menu(
         &self,
         menu: &VideoContextMenu,
@@ -7400,11 +7423,12 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let raw_x: f32 = menu.position.x.into();
         let raw_y: f32 = menu.position.y.into();
         let menu_w = 210.0_f32;
-        let menu_h = if menu.download_id.is_some() { 216.0_f32 } else { 176.0_f32 };
+        let menu_h = if menu.download_id.is_some() { 252.0_f32 } else { 212.0_f32 };
         let left = raw_x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
         let top = raw_y.clamp(8.0, (vp_h - menu_h - 8.0).max(8.0));
 
         let v_play_next = menu.video.clone();
+        let v_watch_later = menu.video.video_id.clone();
         let v_save = menu.video.clone();
         let v_dl = menu.video.clone();
         let v_copy = menu.video.video_id.clone();
@@ -7497,6 +7521,35 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .font_medium()
                                     .text_color(cx.theme().foreground)
                                     .child("Play next"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-watch-later")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.video_context_menu = None;
+                                this.save_to_watch_later(v_watch_later.clone(), cx);
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::Clock)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Save to Watch Later"),
                             ),
                     )
                     .child(
