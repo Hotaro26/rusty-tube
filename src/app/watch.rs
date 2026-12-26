@@ -663,8 +663,10 @@ impl YouTubeApp {
                                 .bg(rgb(0x000000).opacity(0.28))
                                 .text_color(rgb(0xffffff))
                                 .child(youtube_loading_ring("yt-watch-frame-loader", 46.0))
-                                .when_some(snapshot.error.clone(), |d, err| {
-                                    d.child(div().text_xs().child(err))
+                                .when(!self.watch_loading && self.stream_fallback_attempted, |d| {
+                                    d.when_some(snapshot.error.clone(), |d, err| {
+                                        d.child(div().text_xs().child(err))
+                                    })
                                 }),
                         )
                     }),

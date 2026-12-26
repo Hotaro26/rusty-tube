@@ -1107,6 +1107,13 @@ impl YouTubeApp {
                             app.buffering_since = None;
                         }
 
+                        // If fast-stream hit an error while full watch metadata is still loading,
+                        // clear the transient error and let load_watch_blocking load its resolved stream.
+                        if snap.error.is_some() && app.watch_loading && app.fast_stream_started {
+                            app.fast_stream_started = false;
+                            app.player.clear_error_for_retry();
+                        }
+
                         // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams
                         if snap.error.is_some()
                             && !app.stream_fallback_attempted
