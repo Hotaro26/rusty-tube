@@ -121,19 +121,24 @@ draw_options() {
   local selected="$1"
   local options=("Install RustyTube" "Update RustyTube" "Uninstall RustyTube" "Exit")
   local hints=("Download & install latest" "Upgrade existing app" "Remove app & shortcuts" "Quit installer")
-  printf '  %b╭──────────────────────────────────────────────────────╮%b\033[K\n' "${DIM}" "${RESET}"
+  local inner_w=54
+  printf '  %b╭────────────────────────────────────────────────────────╮%b\033[K\n' "${DIM}" "${RESET}"
   for i in "${!options[@]}"; do
     local num=$((i + 1))
-    local row
+    local row pad
     if [[ "$i" -eq "$selected" ]]; then
-      row="❯ ${num}) ${options[$i]}  — ${hints[$i]}"
-      printf '  %b│%b %b%-52s%b %b│%b\033[K\n' "${DIM}" "${RESET}" "${BRED}" "${row}" "${RESET}" "${DIM}" "${RESET}"
+      row="❯ ${num}) ${options[$i]}  - ${hints[$i]}"
+      pad=$((inner_w - ${#row}))
+      (( pad < 0 )) && pad=0
+      printf '  %b│%b %b%s%b%*s %b│%b\033[K\n' "${DIM}" "${RESET}" "${BRED}" "${row}" "${RESET}" "${pad}" "" "${DIM}" "${RESET}"
     else
       row="  ${num}) ${options[$i]}"
-      printf '  %b│%b %b%-52s%b %b│%b\033[K\n' "${DIM}" "${RESET}" "${DIM}" "${row}" "${RESET}" "${DIM}" "${RESET}"
+      pad=$((inner_w - ${#row}))
+      (( pad < 0 )) && pad=0
+      printf '  %b│%b %b%s%b%*s %b│%b\033[K\n' "${DIM}" "${RESET}" "${DIM}" "${row}" "${RESET}" "${pad}" "" "${DIM}" "${RESET}"
     fi
   done
-  printf '  %b╰──────────────────────────────────────────────────────╯%b\033[K\n' "${DIM}" "${RESET}"
+  printf '  %b╰────────────────────────────────────────────────────────╯%b\033[K\n' "${DIM}" "${RESET}"
   printf '  %b↑/↓ or 1-4 to select • Enter to confirm • q to quit%b\033[K\n' "${DIM}" "${RESET}"
 }
 
