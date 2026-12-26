@@ -139,6 +139,8 @@ pub struct WatchData {
     pub caption_tracks: Vec<CaptionTrackOption>,
     pub captions: Vec<CaptionCue>,
     pub chapters: Vec<ChapterItem>,
+    pub watchtime_url: Option<String>,
+    pub playback_cpn: String,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +202,7 @@ pub struct YouTubeService {
     http: reqwest::Client,
     image_cache: Arc<Mutex<HashMap<String, (Arc<RenderImage>, Option<gpui_kit::Hsla>)>>>,
     channel_avatar_urls: Arc<Mutex<HashMap<String, Option<String>>>>,
+    sync_watch_history: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn decode_render_image_with_color(
@@ -239,7 +242,50 @@ impl YouTubeService {
             http,
             image_cache: Arc::new(Mutex::new(HashMap::new())),
             channel_avatar_urls: Arc::new(Mutex::new(HashMap::new())),
+            sync_watch_history: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
+    }
+
+    pub fn set_sync_watch_history(&self, enabled: bool) {
+        self.sync_watch_history
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn report_watch_time(&self, watchtime_url: String, cpn: String, position_secs: f64) {
+        if !self
+            .sync_watch_history
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || watchtime_url.is_empty()
+            || cpn.is_empty()
+            || position_secs <= 0.0
+        {
+            return;
+        }
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.spawn(async move {
+            if cookie_lock.read().await.is_none() {
+                return;
+            }
+            let Ok(yt) = Self::innertube(&client_lock, &cookie_lock).await else {
+                return;
+            };
+            let ts = format!("{position_secs:.3}");
+            let _ = innertube_rs::Actions::stats(
+                &yt.session,
+                &watchtime_url,
+                innertube_rs::constants::clients::WEB_NAME,
+                innertube_rs::constants::clients::WEB_VERSION,
+                &[
+                    ("cpn", cpn),
+                    ("st", ts.clone()),
+                    ("et", ts.clone()),
+                    ("cmt", ts),
+                    ("final", "1".to_string()),
+                ],
+            )
+            .await;
+        });
     }
 
     async fn innertube_anon(
@@ -1217,6 +1263,9 @@ impl YouTubeService {
         let client_lock = self.client.clone();
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
+        let sync_history = self
+            .sync_watch_history
+            .load(std::sync::atomic::Ordering::Relaxed);
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let is_signed_in = cookie_lock.read().await.is_some();
@@ -1244,7 +1293,18 @@ impl YouTubeService {
 
             let mut player =
                 info_res.map_err(|e| anyhow::anyhow!("Failed to load video info: {e}"))?;
-            if cookie_lock.read().await.is_some() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let playback_cpn = format!("{nanos:016x}");
+            let watchtime_url = player
+                .playback_tracking
+                .as_ref()
+                .and_then(|pt| pt.videostats_watchtime_url.as_ref())
+                .and_then(|u| u.base_url.as_ref())
+                .map(|u| u.replace("https://s.", "https://www."));
+            if sync_history && cookie_lock.read().await.is_some() {
                 if let Some(stats_url) = player
                     .playback_tracking
                     .as_ref()
@@ -1252,18 +1312,13 @@ impl YouTubeService {
                     .and_then(|u| u.base_url.as_ref())
                     .map(|u| u.replace("https://s.", "https://www."))
                 {
-                    let nanos = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    let cpn = format!("{nanos:016x}");
                     let _ = innertube_rs::Actions::stats(
                         &yt.session,
                         &stats_url,
                         innertube_rs::constants::clients::WEB_NAME,
                         innertube_rs::constants::clients::WEB_VERSION,
                         &[
-                            ("cpn", cpn),
+                            ("cpn", playback_cpn.clone()),
                             ("fmt", "251".to_string()),
                             ("rtn", "0".to_string()),
                             ("rt", "0".to_string()),
@@ -1814,6 +1869,8 @@ impl YouTubeService {
                 caption_tracks,
                 captions,
                 chapters: Vec::new(),
+                watchtime_url,
+                playback_cpn,
             })
         })
     }
@@ -1975,6 +2032,91 @@ impl YouTubeService {
             let replies = parse_comment_replies_json(&raw);
             tracing::info!(count = replies.len(), "Fetched comment replies");
             Ok(replies)
+        })
+    }
+
+    pub fn fetch_comment_replies_for_comment_blocking(
+        &self,
+        video_id: String,
+        comment_id: String,
+    ) -> Result<Vec<CommentItem>> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let res = match innertube_rs::endpoints::comments::get_comments_with_options(
+                &yt.session,
+                &video_id,
+                None,
+                Some(&comment_id),
+                None,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    innertube_rs::endpoints::comments::get_comments_with_options(
+                        &anon.session,
+                        &video_id,
+                        None,
+                        Some(&comment_id),
+                        None,
+                    )
+                    .await?
+                }
+            };
+            let thread = res
+                .comments
+                .into_iter()
+                .find(|t| t.comment.comment_id == comment_id);
+            let Some(thread) = thread else {
+                return Ok(Vec::new());
+            };
+            if !thread.replies.is_empty() {
+                return Ok(thread
+                    .replies
+                    .into_iter()
+                    .map(|r| CommentItem {
+                        id: r.comment_id,
+                        author: r.author_name,
+                        avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
+                        text: r.text,
+                        published_time: r.published_time,
+                        like_count: r.like_count_text,
+                        is_pinned: r.is_pinned,
+                        reply_count: 0,
+                        reply_continuation_token: None,
+                        replies: Vec::new(),
+                    })
+                    .collect());
+            }
+            let Some(tok) = thread
+                .comment
+                .reply_continuation_token
+                .or(thread.replies_continuation_token)
+            else {
+                return Ok(Vec::new());
+            };
+            let payload = serde_json::json!({
+                "continuation": tok,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
+            let raw: serde_json::Value = match yt.session.post_innertube("/next", payload.clone()).await {
+                Ok(resp) => resp.json().await.map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    anon.session
+                        .post_innertube("/next", payload)
+                        .await?
+                        .json()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?
+                }
+            };
+            Ok(parse_comment_replies_json(&raw))
         })
     }
 

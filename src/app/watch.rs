@@ -101,6 +101,8 @@ impl YouTubeApp {
                 caption_tracks: Vec::new(),
                 captions: Vec::new(),
                 chapters: Vec::new(),
+                watchtime_url: None,
+                playback_cpn: String::new(),
             };
 
             if is_fullscreen {
@@ -2626,6 +2628,7 @@ impl YouTubeApp {
                             let c_id_replies = c_id.clone();
                             let vid_like = video_id.clone();
                             let vid_reply = video_id.clone();
+                            let vid_replies = video_id.clone();
                             let c_liked = self.liked_comments.contains(&c_id);
                             let c_like_pop = pop_icon_scale(
                                 SharedString::from(format!("comment-like-pop-{}", c_id)),
@@ -2908,6 +2911,7 @@ impl YouTubeApp {
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.toggle_comment_replies(
+                                                                vid_replies.clone(),
                                                                 c_id_replies.clone(),
                                                                 reply_tok.clone(),
                                                                 cx,

@@ -272,6 +272,7 @@ pub struct YouTubeApp {
     pub zen_hide_sidebar_history: bool,
     pub zen_hide_notifications_icon: bool,
     pub minimize_to_tray: bool,
+    pub sync_watch_history: bool,
     pub sidebar_order: Vec<NavSection>,
     pub dragging_sidebar_item: Option<usize>,
     pub player_ui_bg: PlayerUiBg,
@@ -430,6 +431,8 @@ impl YouTubeApp {
         let saved_animated_icons = load_saved_bool("animated_icons", true);
         set_animated_icons_enabled(saved_animated_icons);
         let saved_minimize_to_tray = load_saved_bool("minimize_to_tray", true);
+        let saved_sync_watch_history = load_saved_bool("sync_watch_history", true);
+        yt.set_sync_watch_history(saved_sync_watch_history);
         MINIMIZE_TO_TRAY_ENABLED.store(saved_minimize_to_tray, Ordering::Relaxed);
         cx.set_quit_mode(if saved_minimize_to_tray {
             gpui_kit::QuitMode::Explicit
@@ -756,6 +759,7 @@ impl YouTubeApp {
             zen_hide_sidebar_history: load_saved_bool("zen_hide_sidebar_history", false),
             zen_hide_notifications_icon: load_saved_bool("zen_hide_notifications_icon", false),
             minimize_to_tray: saved_minimize_to_tray,
+            sync_watch_history: saved_sync_watch_history,
             sidebar_order: load_sidebar_order(),
             dragging_sidebar_item: None,
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
@@ -2419,6 +2423,17 @@ impl YouTubeApp {
         if snap.frame.is_none() || snap.is_loading {
             return;
         }
+        if flush_disk && self.sync_watch_history && self.account.is_some() && snap.position_secs > 2.0 {
+            if let Some(w) = &self.watch_data {
+                if let Some(wt_url) = &w.watchtime_url {
+                    self.yt.report_watch_time(
+                        wt_url.clone(),
+                        w.playback_cpn.clone(),
+                        snap.position_secs,
+                    );
+                }
+            }
+        }
         if snap.duration_secs > 15.0 && snap.position_secs >= snap.duration_secs - 5.0 {
             if self.video_progress.remove(&vid).is_some() {
                 save_video_progress(&self.video_progress);
@@ -3645,6 +3660,7 @@ impl YouTubeApp {
 
     pub fn toggle_comment_replies(
         &mut self,
+        video_id: String,
         comment_id: String,
         token: Option<String>,
         cx: &mut Context<Self>,
@@ -3664,17 +3680,20 @@ impl YouTubeApp {
             cx.notify();
             return;
         }
-        let Some(tok) = token else {
-            cx.notify();
-            return;
-        };
         self.loading_comment_replies.insert(comment_id.clone());
         cx.notify();
 
         let yt = self.yt.clone();
+        let cid_for_fetch = comment_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { yt.fetch_comment_replies_blocking(tok) })
+                .background_spawn(async move {
+                    if let Some(tok) = token {
+                        yt.fetch_comment_replies_blocking(tok)
+                    } else {
+                        yt.fetch_comment_replies_for_comment_blocking(video_id, cid_for_fetch)
+                    }
+                })
                 .await;
             this.update(cx, |app, cx| {
                 app.loading_comment_replies.remove(&comment_id);
@@ -9112,9 +9131,33 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                             }
                                         },
                                     )
-                                    .default_value(false),
+                                    .default_value(true),
                                 )
                                 .description("Keep RustyTube running in the background and minimize instead of exiting when closing the window."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Sync Watch History & Recap",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).sync_watch_history
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("sync_watch_history", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.sync_watch_history = val;
+                                                    this.yt.set_sync_watch_history(val);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Report playback and watch time to your signed-in YouTube account so recommendations and year-end Recap stay accurate."),
                             )
                             .item(
                                 SettingItem::new(
