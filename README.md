@@ -117,14 +117,13 @@ Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** fro
 
 * **Portable Tarball (`.tar.gz`)**:
   1. Download `rustytube-linux-x86_64.tar.gz` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
-  2. Ensure `libmpv` (`mpv` / `libmpv2`) is installed on your system.
-  3. Extract and install to `~/.local` (no `sudo` required):
+  2. Extract and run `./install.sh` (checks for `libmpv` / runtime dependencies, installs them if missing, and installs RustyTube to `~/.local`):
      ```bash
      tar -xzf rustytube-linux-x86_64.tar.gz
      cd rustytube-linux-x86_64
      ./install.sh
      ```
-  4. To uninstall later, run `./uninstall.sh` from the extracted folder.
+  3. To uninstall later, run `./uninstall.sh` from the extracted folder.
 
 </details>
 
@@ -134,20 +133,22 @@ Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** fro
 
 1. Download `rustytube-windows-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
 2. Extract the archive (it bundles `libmpv-2.dll` alongside `youtube-gpui.exe`).
-3. Launch `youtube-gpui.exe`.
+3. Double-click `install.bat` (or run `.\install.ps1` in PowerShell) to check the VC++ Redistributable, install RustyTube to `%LOCALAPPDATA%\RustyTube`, and create Start Menu & Desktop shortcuts — or launch `youtube-gpui.exe` directly.
+4. To uninstall later, double-click `uninstall.bat` (or run `.\uninstall.ps1`).
 
 </details>
 
 <details>
-<summary><b>macOS (`x86_64` `.zip`, also runs on Apple Silicon via Rosetta 2)</b></summary>
+<summary><b>macOS (`arm64` Apple Silicon `.zip`)</b></summary>
 <br />
 
-1. Install `mpv` via Homebrew:
+1. Download `rustytube-macos-arm64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest) and unzip it.
+2. Run `./install.sh` inside the extracted folder (verifies `libmpv`, clears macOS Gatekeeper quarantine, and installs `RustyTube.app` to `/Applications`):
    ```bash
-   brew install mpv
+   cd rustytube-macos-arm64
+   ./install.sh
    ```
-2. Download `rustytube-macos-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
-3. Unzip and move `RustyTube.app` into `/Applications`.
+3. To uninstall later, run `./uninstall.sh` from the extracted folder.
 
 </details>
 
