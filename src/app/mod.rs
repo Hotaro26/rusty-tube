@@ -4810,6 +4810,21 @@ impl YouTubeApp {
             .into_any_element()
     }
 
+fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
+    let pair = match id {
+        "nav-home" | "mini-home" => ("home-outline.svg", "home-filled.svg"),
+        "nav-subscriptions" | "mini-subscriptions" => {
+            ("subscriptions-outline.svg", "subscriptions-filled.svg")
+        }
+        "nav-playlists" | "mini-playlists" => ("playlists-outline.svg", "playlists-filled.svg"),
+        "nav-downloads" | "mini-downloads" => ("downloads-outline.svg", "downloads-filled.svg"),
+        "nav-history" | "mini-history" => ("history-outline.svg", "history-filled.svg"),
+        "nav-settings" | "mini-settings" => ("settings-outline.svg", "settings-filled.svg"),
+        _ => return None,
+    };
+    Some(if active { pair.1 } else { pair.0 })
+}
+
     #[allow(clippy::too_many_arguments)]
     fn render_nav_item<F>(
         &self,
@@ -4856,13 +4871,9 @@ impl YouTubeApp {
                         } else {
                             cx.theme().muted_foreground
                         };
-                        if id == "nav-subscriptions" {
+                        if let Some(svg_path) = Self::sidebar_icon_path(id, active) {
                             gpui_kit::svg()
-                                .path(if active {
-                                    "subscriptions-filled.svg"
-                                } else {
-                                    "subscriptions-outline.svg"
-                                })
+                                .path(svg_path)
                                 .size(px(16.0 * pop))
                                 .text_color(icon_color)
                                 .into_any_element()
@@ -4978,13 +4989,9 @@ impl YouTubeApp {
                 } else {
                     cx.theme().muted_foreground
                 };
-                if id == "mini-subscriptions" {
+                if let Some(svg_path) = Self::sidebar_icon_path(id, active) {
                     gpui_kit::svg()
-                        .path(if active {
-                            "subscriptions-filled.svg"
-                        } else {
-                            "subscriptions-outline.svg"
-                        })
+                        .path(svg_path)
                         .size(px(17.0 * pop))
                         .text_color(icon_color)
                         .into_any_element()

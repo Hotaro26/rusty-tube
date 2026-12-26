@@ -90,20 +90,24 @@ struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "rustytube-logo.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/rustytube-logo.svg"
-            ))));
-        }
-        if path == "subscriptions-outline.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/subscriptions-outline.svg"
-            ))));
-        }
-        if path == "subscriptions-filled.svg" {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/subscriptions-filled.svg"
-            ))));
+        let embedded: Option<&'static [u8]> = match path {
+            "rustytube-logo.svg" => Some(include_bytes!("../assets/rustytube-logo.svg")),
+            "home-outline.svg" => Some(include_bytes!("../assets/home-outline.svg")),
+            "home-filled.svg" => Some(include_bytes!("../assets/home-filled.svg")),
+            "subscriptions-outline.svg" => Some(include_bytes!("../assets/subscriptions-outline.svg")),
+            "subscriptions-filled.svg" => Some(include_bytes!("../assets/subscriptions-filled.svg")),
+            "playlists-outline.svg" => Some(include_bytes!("../assets/playlists-outline.svg")),
+            "playlists-filled.svg" => Some(include_bytes!("../assets/playlists-filled.svg")),
+            "downloads-outline.svg" => Some(include_bytes!("../assets/downloads-outline.svg")),
+            "downloads-filled.svg" => Some(include_bytes!("../assets/downloads-filled.svg")),
+            "history-outline.svg" => Some(include_bytes!("../assets/history-outline.svg")),
+            "history-filled.svg" => Some(include_bytes!("../assets/history-filled.svg")),
+            "settings-outline.svg" => Some(include_bytes!("../assets/settings-outline.svg")),
+            "settings-filled.svg" => Some(include_bytes!("../assets/settings-filled.svg")),
+            _ => None,
+        };
+        if let Some(bytes) = embedded {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_kit::assets::AllAssets.load(path)
     }
