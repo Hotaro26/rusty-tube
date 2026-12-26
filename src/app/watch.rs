@@ -688,7 +688,10 @@ impl YouTubeApp {
                             .px_3p5()
                             .py_2()
                             .rounded_full()
-                            .bg(rgb(0x16161a).opacity(0.88))
+                            .bg(popup_bg)
+                            .when(ui_bg == PlayerUiBg::Glass, |s| {
+                                s.backdrop_blur(px(22.)).backdrop_saturate(1.35)
+                            })
                             .border_1()
                             .border_color(rgb(hex_color).opacity(0.55))
                             .shadow_lg()
@@ -704,7 +707,7 @@ impl YouTubeApp {
                                 div()
                                     .text_xs()
                                     .font_semibold()
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(ctrl_fg)
                                     .child(format!("Skipped {cat_label} ({start_str} → {end_str})")),
                             )
                             .child(
@@ -713,12 +716,12 @@ impl YouTubeApp {
                                     .px_2p5()
                                     .py_0p5()
                                     .rounded_full()
-                                    .bg(rgb(0xffffff).opacity(0.16))
-                                    .hover(|h| h.bg(rgb(0xffffff).opacity(0.28)))
+                                    .bg(ctrl_hover)
+                                    .hover(|h| h.opacity(0.8))
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_semibold()
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(ctrl_fg)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.player.seek(undo_secs);
                                         this.sponsor_skip_notice = None;

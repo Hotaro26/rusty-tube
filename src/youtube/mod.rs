@@ -263,6 +263,14 @@ impl YouTubeService {
         client_lock: &RwLock<Option<Arc<Innertube>>>,
         cookie_lock: &RwLock<Option<String>>,
     ) -> Result<Arc<Innertube>> {
+        static INIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        {
+            let guard = client_lock.read().await;
+            if let Some(yt) = guard.as_ref() {
+                return Ok(yt.clone());
+            }
+        }
+        let _init_guard = INIT_LOCK.lock().await;
         {
             let guard = client_lock.read().await;
             if let Some(yt) = guard.as_ref() {
@@ -846,6 +854,52 @@ impl YouTubeService {
                 videos,
                 continuation_token: results.continuation_token,
             })
+        })
+    }
+
+    pub fn fetch_search_suggestions_blocking(&self, query: String) -> Vec<String> {
+        let http = self.http.clone();
+        self.runtime.block_on(async move {
+            let mut encoded = String::with_capacity(query.len() * 3);
+            for b in query.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        encoded.push(b as char);
+                    }
+                    b' ' => encoded.push('+'),
+                    _ => encoded.push_str(&format!("%{:02X}", b)),
+                }
+            }
+            let url = format!(
+                "https://suggestqueries-clients6.youtube.com/complete/search?client=firefox&ds=yt&q={encoded}"
+            );
+            let Ok(resp) = http
+                .get(&url)
+                .header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
+                .timeout(std::time::Duration::from_secs(4))
+                .send()
+                .await
+            else {
+                return Vec::new();
+            };
+            if !resp.status().is_success() {
+                return Vec::new();
+            }
+            let Ok(text) = resp.text().await else {
+                return Vec::new();
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Vec::new();
+            };
+            val.get(1)
+                .and_then(|arr| arr.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .take(12)
+                        .collect()
+                })
+                .unwrap_or_default()
         })
     }
 

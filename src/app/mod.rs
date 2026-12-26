@@ -19,6 +19,7 @@ use crate::youtube::{
     WatchData, YouTubeService,
 };
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -41,6 +42,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 static ANIMATED_ICONS_ENABLED: AtomicBool = AtomicBool::new(true);
+static MINIMIZE_TO_TRAY_ENABLED: AtomicBool = AtomicBool::new(false);
+static FORCE_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub fn animated_icons_enabled() -> bool {
     ANIMATED_ICONS_ENABLED.load(Ordering::Relaxed)
@@ -168,6 +171,10 @@ pub struct YouTubeApp {
     pub quick_search_results: Vec<VideoSummary>,
     quick_search_task: Option<Task<()>>,
     quick_search_seq: u64,
+    pub search_suggestions: Vec<String>,
+    pub show_search_suggestions: bool,
+    search_suggestions_seq: u64,
+    search_suggestions_task: Option<Task<()>>,
 
     pub home_chips: Vec<CategoryChip>,
     pub active_chip: Option<String>,
@@ -251,6 +258,10 @@ pub struct YouTubeApp {
     pub zen_hide_sidebar_playlists: bool,
     pub zen_hide_sidebar_downloads: bool,
     pub zen_hide_sidebar_history: bool,
+    pub zen_hide_notifications_icon: bool,
+    pub minimize_to_tray: bool,
+    pub sidebar_order: Vec<NavSection>,
+    pub dragging_sidebar_item: Option<usize>,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
     pub logo_refresh_trigger: LogoRefreshTrigger,
@@ -395,6 +406,20 @@ impl YouTubeApp {
         let saved_show_skeletons = load_saved_bool("show_skeletons", true);
         let saved_animated_icons = load_saved_bool("animated_icons", true);
         set_animated_icons_enabled(saved_animated_icons);
+        let saved_minimize_to_tray = load_saved_bool("minimize_to_tray", false);
+        MINIMIZE_TO_TRAY_ENABLED.store(saved_minimize_to_tray, Ordering::Relaxed);
+        window.on_window_should_close(cx, |window, cx| {
+            if MINIMIZE_TO_TRAY_ENABLED.load(Ordering::Relaxed)
+                && !FORCE_QUIT_REQUESTED.load(Ordering::Relaxed)
+            {
+                window.minimize_window();
+                #[cfg(target_os = "macos")]
+                cx.hide();
+                let _ = cx;
+                return false;
+            }
+            true
+        });
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
@@ -437,11 +462,61 @@ impl YouTubeApp {
         });
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let query = state.read(cx).value().trim().to_string();
-                if !query.is_empty() {
-                    this.perform_search(query, cx);
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let query = state.read(cx).value().trim().to_string();
+                    this.show_search_suggestions = false;
+                    this.search_suggestions_task = None;
+                    if !query.is_empty() {
+                        this.perform_search(query, cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
+                InputEvent::Focus => {
+                    let query = state.read(cx).value().trim().to_string();
+                    if !query.is_empty() && !this.search_suggestions.is_empty() {
+                        this.show_search_suggestions = true;
+                        cx.notify();
+                    }
+                }
+                InputEvent::Blur => {
+                    this.show_search_suggestions = false;
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    let query = state.read(cx).value().trim().to_string();
+                    if query.is_empty() {
+                        this.search_suggestions_task = None;
+                        this.search_suggestions_seq = this.search_suggestions_seq.wrapping_add(1);
+                        this.search_suggestions.clear();
+                        this.show_search_suggestions = false;
+                        cx.notify();
+                        return;
+                    }
+                    this.search_suggestions_seq = this.search_suggestions_seq.wrapping_add(1);
+                    let seq = this.search_suggestions_seq;
+                    let yt = this.yt.clone();
+                    this.search_suggestions_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(140))
+                            .await;
+                        let suggestions = cx
+                            .background_spawn(async move {
+                                yt.fetch_search_suggestions_blocking(query)
+                            })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.search_suggestions_seq != seq {
+                                return;
+                            }
+                            app.show_search_suggestions = !suggestions.is_empty();
+                            app.search_suggestions = suggestions;
+                            cx.notify();
+                        });
+                    }));
+                }
+                _ => {}
             }
         });
 
@@ -707,6 +782,10 @@ impl YouTubeApp {
             quick_search_results: Vec::new(),
             quick_search_task: None,
             quick_search_seq: 0,
+            search_suggestions: Vec::new(),
+            show_search_suggestions: false,
+            search_suggestions_seq: 0,
+            search_suggestions_task: None,
             home_chips: Vec::new(),
             active_chip: None,
             feed_videos: Vec::new(),
@@ -787,6 +866,10 @@ impl YouTubeApp {
             zen_hide_sidebar_playlists: load_saved_bool("zen_hide_sidebar_playlists", false),
             zen_hide_sidebar_downloads: load_saved_bool("zen_hide_sidebar_downloads", false),
             zen_hide_sidebar_history: load_saved_bool("zen_hide_sidebar_history", false),
+            zen_hide_notifications_icon: load_saved_bool("zen_hide_notifications_icon", false),
+            minimize_to_tray: saved_minimize_to_tray,
+            sidebar_order: load_sidebar_order(),
+            dragging_sidebar_item: None,
             player_ui_bg: match load_saved_string("player_ui_bg", "solid").as_str() {
                 "glass" => PlayerUiBg::Glass,
                 "none" => PlayerUiBg::None,
@@ -2596,6 +2679,7 @@ impl YouTubeApp {
 
     pub fn perform_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.stop_player_if_away();
+        self.show_search_suggestions = false;
         self.search_filter_key = "all";
         self.set_route(Route::Search(query.clone()));
         self.load_search_only(query, cx);
@@ -3424,6 +3508,10 @@ impl YouTubeApp {
     }
 
     fn finish_pointer_interactions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.dragging_sidebar_item.take().is_some() {
+            save_sidebar_order(&self.sidebar_order);
+            cx.notify();
+        }
         if self.is_seeking {
             self.is_seeking = false;
             if let Some(frac) = self.seek_preview_frac.take() {
@@ -3981,7 +4069,7 @@ impl YouTubeApp {
                                 ),
                         )
                     })
-                    .when(self.show_notifications_button, |this| {
+                    .when(self.show_notifications_button && !self.is_zen_notifications_hidden(), |this| {
                         this.child(
                             div()
                                 .id("header-notifications")
@@ -4138,7 +4226,7 @@ impl YouTubeApp {
                 cx,
             )
             .clamp(0.0, 1.0);
-            return div()
+            let mut col = div()
                 .flex()
                 .flex_col()
                 .items_start()
@@ -4147,94 +4235,100 @@ impl YouTubeApp {
                 .overflow_hidden()
                 .py_2()
                 .gap_1()
-                .bg(cx.theme().sidebar)
-                .when(!hide_home, |s| {
-                    s.child(self.render_mini_nav_item(
-                        "mini-home",
-                        "Home",
-                        LucideIcon::House,
-                        is_home,
-                        attach_t,
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.navigate_home(cx);
-                        }),
-                        window,
-                        cx,
-                    ))
-                })
-                .when(!hide_subs, |s| {
-                    s.child(self.render_mini_nav_item(
-                        "mini-subscriptions",
-                        "Subscriptions",
-                        LucideIcon::Tv,
-                        is_subscriptions,
-                        attach_t,
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.stop_player_if_away();
-                            this.set_route(Route::Feed(NavSection::Subscriptions));
-                            if this.account.is_some() {
-                                this.refresh_subscriptions(cx);
-                            }
-                            cx.notify();
-                        }),
-                        window,
-                        cx,
-                    ))
-                })
-                .when(!hide_playlists, |s| {
-                    s.child(self.render_mini_nav_item(
-                        "mini-playlists",
-                        "Playlists",
-                        LucideIcon::Bookmark,
-                        is_playlists,
-                        attach_t,
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.stop_player_if_away();
-                            this.set_route(Route::Feed(NavSection::Playlists));
-                            if this.account.is_some() {
-                                this.refresh_user_playlists(cx);
-                            }
-                            cx.notify();
-                        }),
-                        window,
-                        cx,
-                    ))
-                })
-                .when(!hide_downloads, |s| {
-                    s.child(self.render_mini_nav_item(
-                        "mini-downloads",
-                        "Downloads",
-                        LucideIcon::Download,
-                        is_downloads,
-                        attach_t,
-                        dl_badge,
-                        cx.listener(|this, _, _, cx| {
-                            this.navigate_downloads(cx);
-                        }),
-                        window,
-                        cx,
-                    ))
-                })
-                .when(!hide_history, |s| {
-                    s.child(self.render_mini_nav_item(
-                        "mini-history",
-                        "History",
-                        LucideIcon::Clock,
-                        is_history,
-                        attach_t,
-                        None,
-                        cx.listener(|this, _, _, cx| {
-                            this.stop_player_if_away();
-                            this.set_route(Route::Feed(NavSection::History));
-                            cx.notify();
-                        }),
-                        window,
-                        cx,
-                    ))
-                })
+                .bg(cx.theme().sidebar);
+            for &sec in &self.sidebar_order {
+                match sec {
+                    NavSection::Home if !hide_home => {
+                        col = col.child(self.render_mini_nav_item(
+                            "mini-home",
+                            "Home",
+                            LucideIcon::House,
+                            is_home,
+                            attach_t,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.navigate_home(cx);
+                            }),
+                            window,
+                            cx,
+                        ));
+                    }
+                    NavSection::Subscriptions if !hide_subs => {
+                        col = col.child(self.render_mini_nav_item(
+                            "mini-subscriptions",
+                            "Subscriptions",
+                            LucideIcon::Tv,
+                            is_subscriptions,
+                            attach_t,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.stop_player_if_away();
+                                this.set_route(Route::Feed(NavSection::Subscriptions));
+                                if this.account.is_some() {
+                                    this.refresh_subscriptions(cx);
+                                }
+                                cx.notify();
+                            }),
+                            window,
+                            cx,
+                        ));
+                    }
+                    NavSection::Playlists if !hide_playlists => {
+                        col = col.child(self.render_mini_nav_item(
+                            "mini-playlists",
+                            "Playlists",
+                            LucideIcon::Bookmark,
+                            is_playlists,
+                            attach_t,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.stop_player_if_away();
+                                this.set_route(Route::Feed(NavSection::Playlists));
+                                if this.account.is_some() {
+                                    this.refresh_user_playlists(cx);
+                                }
+                                cx.notify();
+                            }),
+                            window,
+                            cx,
+                        ));
+                    }
+                    NavSection::Downloads if !hide_downloads => {
+                        col = col.child(self.render_mini_nav_item(
+                            "mini-downloads",
+                            "Downloads",
+                            LucideIcon::Download,
+                            is_downloads,
+                            attach_t,
+                            dl_badge,
+                            cx.listener(|this, _, _, cx| {
+                                this.navigate_downloads(cx);
+                            }),
+                            window,
+                            cx,
+                        ));
+                    }
+                    NavSection::History if !hide_history => {
+                        col = col.child(self.render_mini_nav_item(
+                            "mini-history",
+                            "History",
+                            LucideIcon::Clock,
+                            is_history,
+                            attach_t,
+                            None,
+                            cx.listener(|this, _, _, cx| {
+                                this.stop_player_if_away();
+                                this.set_route(Route::Feed(NavSection::History));
+                                cx.notify();
+                            }),
+                            window,
+                            cx,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            return col
                 .child(self.render_mini_nav_item(
                     "mini-settings",
                     "Settings",
@@ -4253,7 +4347,7 @@ impl YouTubeApp {
                 .into_any_element();
         }
 
-        div()
+        let mut col = div()
             .flex()
             .flex_col()
             .w(px(anim_w))
@@ -4262,90 +4356,95 @@ impl YouTubeApp {
             .px_2()
             .py_2()
             .gap_1()
-            .bg(cx.theme().sidebar)
-            .when(!hide_home, |s| {
-                s.child(self.render_nav_item(
-                    "nav-home",
-                    "Home",
-                    LucideIcon::House,
-                    is_home,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.navigate_home(cx);
-                    }),
-                    window,
-                    cx,
-                ))
-            })
-            .when(!hide_subs, |s| {
-                s.child(self.render_nav_item(
-                    "nav-subscriptions",
-                    "Subscriptions",
-                    LucideIcon::Tv,
-                    is_subscriptions,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.stop_player_if_away();
-                        this.set_route(Route::Feed(NavSection::Subscriptions));
-                        if this.account.is_some() {
-                            this.refresh_subscriptions(cx);
-                        }
-                        cx.notify();
-                    }),
-                    window,
-                    cx,
-                ))
-            })
-            .when(!hide_playlists, |s| {
-                s.child(self.render_nav_item(
-                    "nav-playlists",
-                    "Playlists",
-                    LucideIcon::Bookmark,
-                    is_playlists,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.stop_player_if_away();
-                        this.set_route(Route::Feed(NavSection::Playlists));
-                        if this.account.is_some() {
-                            this.refresh_user_playlists(cx);
-                        }
-                        cx.notify();
-                    }),
-                    window,
-                    cx,
-                ))
-            })
-            .when(!hide_downloads, |s| {
-                s.child(self.render_nav_item(
-                    "nav-downloads",
-                    "Downloads",
-                    LucideIcon::Download,
-                    is_downloads,
-                    dl_badge,
-                    cx.listener(|this, _, _, cx| {
-                        this.navigate_downloads(cx);
-                    }),
-                    window,
-                    cx,
-                ))
-            })
-            .when(!hide_history, |s| {
-                s.child(self.render_nav_item(
-                    "nav-history",
-                    "History",
-                    LucideIcon::Clock,
-                    is_history,
-                    None,
-                    cx.listener(|this, _, _, cx| {
-                        this.stop_player_if_away();
-                        this.set_route(Route::Feed(NavSection::History));
-                        cx.notify();
-                    }),
-                    window,
-                    cx,
-                ))
-            })
-            .child(self.render_nav_item(
+            .bg(cx.theme().sidebar);
+        for &sec in &self.sidebar_order {
+            match sec {
+                NavSection::Home if !hide_home => {
+                    col = col.child(self.render_nav_item(
+                        "nav-home",
+                        "Home",
+                        LucideIcon::House,
+                        is_home,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.navigate_home(cx);
+                        }),
+                        window,
+                        cx,
+                    ));
+                }
+                NavSection::Subscriptions if !hide_subs => {
+                    col = col.child(self.render_nav_item(
+                        "nav-subscriptions",
+                        "Subscriptions",
+                        LucideIcon::Tv,
+                        is_subscriptions,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_player_if_away();
+                            this.set_route(Route::Feed(NavSection::Subscriptions));
+                            if this.account.is_some() {
+                                this.refresh_subscriptions(cx);
+                            }
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ));
+                }
+                NavSection::Playlists if !hide_playlists => {
+                    col = col.child(self.render_nav_item(
+                        "nav-playlists",
+                        "Playlists",
+                        LucideIcon::Bookmark,
+                        is_playlists,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_player_if_away();
+                            this.set_route(Route::Feed(NavSection::Playlists));
+                            if this.account.is_some() {
+                                this.refresh_user_playlists(cx);
+                            }
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ));
+                }
+                NavSection::Downloads if !hide_downloads => {
+                    col = col.child(self.render_nav_item(
+                        "nav-downloads",
+                        "Downloads",
+                        LucideIcon::Download,
+                        is_downloads,
+                        dl_badge,
+                        cx.listener(|this, _, _, cx| {
+                            this.navigate_downloads(cx);
+                        }),
+                        window,
+                        cx,
+                    ));
+                }
+                NavSection::History if !hide_history => {
+                    col = col.child(self.render_nav_item(
+                        "nav-history",
+                        "History",
+                        LucideIcon::Clock,
+                        is_history,
+                        None,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_player_if_away();
+                            this.set_route(Route::Feed(NavSection::History));
+                            cx.notify();
+                        }),
+                        window,
+                        cx,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        col.child(self.render_nav_item(
                 "nav-settings",
                 "Settings",
                 LucideIcon::Settings,
@@ -8567,6 +8666,30 @@ impl YouTubeApp {
                             )
                             .item(
                                 SettingItem::new(
+                                    "Minimize to Tray",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).minimize_to_tray
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("minimize_to_tray", val);
+                                                MINIMIZE_TO_TRAY_ENABLED.store(val, Ordering::Relaxed);
+                                                w.update(cx, |this, cx| {
+                                                    this.minimize_to_tray = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Keep RustyTube running in the background and minimize instead of exiting when closing the window."),
+                            )
+                            .item(
+                                SettingItem::new(
                                     "Show Scrollbars",
                                     SettingField::switch(
                                         move |cx| scroll_read.read(cx).show_scrollbars,
@@ -8630,6 +8753,161 @@ impl YouTubeApp {
                                 )
                                 .description("Choose how clicking the RustyTube header logo refreshes the homepage."),
                             ),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Sidebar Order")
+                            .item(SettingItem::render({
+                                let ord_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let order = ord_app.read(cx).sidebar_order.clone();
+                                    let dragging = ord_app.read(cx).dragging_sidebar_item;
+                                    let len = order.len();
+                                    let reset_app = ord_app.clone();
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Drag rows or use arrows to reorder left sidebar windows."),
+                                                )
+                                                .child(
+                                                    Button::new("reset-sidebar-order")
+                                                        .rounded_full()
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Reset")
+                                                        .on_click(move |_, _, cx| {
+                                                            reset_app.update(cx, |this, cx| {
+                                                                this.sidebar_order = default_sidebar_order();
+                                                                save_sidebar_order(&this.sidebar_order);
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                        .children(order.into_iter().enumerate().map(|(idx, sec)| {
+                                            let is_dragged = dragging == Some(idx);
+                                            let label = sidebar_section_label(sec);
+                                            let drag_app = ord_app.clone();
+                                            let hover_app = ord_app.clone();
+                                            let up_app = ord_app.clone();
+                                            let down_app = ord_app.clone();
+                                            div()
+                                                .id(SharedString::from(format!("sb-order-row-{idx}")))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(10.))
+                                                .bg(if is_dragged {
+                                                    cx.theme().primary.opacity(0.16)
+                                                } else {
+                                                    cx.theme().secondary.opacity(0.45)
+                                                })
+                                                .border_1()
+                                                .border_color(if is_dragged {
+                                                    cx.theme().primary.opacity(0.55)
+                                                } else {
+                                                    cx.theme().border.opacity(0.35)
+                                                })
+                                                .cursor_grab()
+                                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                    drag_app.update(cx, |this, cx| {
+                                                        this.dragging_sidebar_item = Some(idx);
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .on_hover(move |hovered, _, cx| {
+                                                    if *hovered {
+                                                        hover_app.update(cx, |this, cx| {
+                                                            if let Some(from) = this.dragging_sidebar_item {
+                                                                if from != idx && from < this.sidebar_order.len() {
+                                                                    let item = this.sidebar_order.remove(from);
+                                                                    this.sidebar_order.insert(idx, item);
+                                                                    this.dragging_sidebar_item = Some(idx);
+                                                                    save_sidebar_order(&this.sidebar_order);
+                                                                    cx.notify();
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2p5()
+                                                        .child(
+                                                            Icon::new(LucideIcon::Menu)
+                                                                .size(px(14.))
+                                                                .text_color(cx.theme().muted_foreground),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child(label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new(SharedString::from(format!("sb-up-{idx}")))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .rounded_full()
+                                                                .icon(LucideIcon::ChevronUp)
+                                                                .disabled(idx == 0)
+                                                                .on_click(move |_, _, cx| {
+                                                                    up_app.update(cx, |this, cx| {
+                                                                        if idx > 0 && idx < this.sidebar_order.len() {
+                                                                            this.sidebar_order.swap(idx, idx - 1);
+                                                                            save_sidebar_order(&this.sidebar_order);
+                                                                            cx.notify();
+                                                                        }
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(format!("sb-down-{idx}")))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .rounded_full()
+                                                                .icon(LucideIcon::ChevronDown)
+                                                                .disabled(idx + 1 >= len)
+                                                                .on_click(move |_, _, cx| {
+                                                                    down_app.update(cx, |this, cx| {
+                                                                        if idx + 1 < this.sidebar_order.len() {
+                                                                            this.sidebar_order.swap(idx, idx + 1);
+                                                                            save_sidebar_order(&this.sidebar_order);
+                                                                            cx.notify();
+                                                                        }
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                        }))
+                                }
+                            })),
                     ),
                 SettingPage::new("Zen Mode")
                     .icon(LucideIcon::EyeOff)
@@ -8906,6 +9184,32 @@ impl YouTubeApp {
                                     .default_value(false),
                                 )
                                 .description("Hide History from the left sidebar while Zen Mode is active."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Hide Notifications Icon",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).zen_hide_notifications_icon
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("zen_hide_notifications_icon", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.zen_hide_notifications_icon = val;
+                                                    if val && this.zen_mode_enabled {
+                                                        this.show_notifications_menu = false;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Hide the notifications bell icon and drawer while Zen Mode is active."),
                             )
                             .item(
                                 SettingItem::new(
@@ -9510,6 +9814,10 @@ impl YouTubeApp {
     pub(crate) fn is_zen_views_hidden(&self) -> bool {
         self.zen_mode_enabled && self.zen_hide_view_counts
     }
+
+    pub(crate) fn is_zen_notifications_hidden(&self) -> bool {
+        self.zen_mode_enabled && self.zen_hide_notifications_icon
+    }
 }
 
 impl Render for YouTubeApp {
@@ -9572,6 +9880,7 @@ impl Render for YouTubeApp {
                         || this.resizing_miniplayer
                         || this.resizing_up_next
                         || this.resizing_downloads_split
+                        || this.dragging_sidebar_item.is_some()
                     {
                         this.finish_pointer_interactions(window, cx);
                     }
@@ -9663,7 +9972,7 @@ impl Render for YouTubeApp {
                         this.rounded_tl(px(14.))
                             .border_t_1()
                             .border_l_1()
-                            .when(self.show_notifications_button, |d| {
+                            .when(self.show_notifications_button && !self.is_zen_notifications_hidden(), |d| {
                                 d.rounded_tr(px(14.)).border_r_1()
                             })
                             .border_color(cx.theme().border.opacity(0.45))
@@ -9691,11 +10000,80 @@ impl Render for YouTubeApp {
                     })
                     .child(self.swipe_cue.clone()),
             )
-            .when(!is_fullscreen_watch && self.show_notifications_button, |this| {
+            .when(!is_fullscreen_watch && self.show_notifications_button && !self.is_zen_notifications_hidden(), |this| {
                 this.child(self.render_notifications_sidebar(window, cx))
             }),
             )
             .child(self.render_quick_search_modal(window, cx))
+            .when(
+                !is_fullscreen_watch
+                    && self.show_search_suggestions
+                    && !self.search_suggestions.is_empty(),
+                |this| {
+                    let suggestions = self.search_suggestions.clone();
+                    this.child(
+                        div()
+                            .id("search-suggestions-overlay")
+                            .absolute()
+                            .top(px(52.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("search-suggestions-card")
+                                    .w(px(520.))
+                                    .max_w(px(620.))
+                                    .py_2()
+                                    .rounded(px(16.))
+                                    .bg(cx.theme().popover)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .shadow_xl()
+                                    .flex()
+                                    .flex_col()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .children(suggestions.into_iter().enumerate().map(|(i, sug)| {
+                                        let sug_click = sug.clone();
+                                        div()
+                                            .id(SharedString::from(format!("search-sug-{i}")))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_3()
+                                            .px_4()
+                                            .py_2()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.65)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let q = sug_click.clone();
+                                                this.search_input.update(cx, |input, cx| {
+                                                    input.set_value(q.clone(), window, cx);
+                                                });
+                                                this.show_search_suggestions = false;
+                                                this.focus_handle.focus(window, cx);
+                                                this.perform_search(q, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::Search)
+                                                    .size(px(15.))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(cx.theme().foreground)
+                                                    .truncate()
+                                                    .child(sug),
+                                            )
+                                    })),
+                            ),
+                    )
+                },
+            )
             .when(self.show_save_playlist_modal, |this| {
                 this.child(self.render_save_playlist_modal(cx))
             })
@@ -10620,6 +10998,67 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
         Ok(())
     }
+}
+
+fn default_sidebar_order() -> Vec<NavSection> {
+    vec![
+        NavSection::Home,
+        NavSection::Subscriptions,
+        NavSection::Playlists,
+        NavSection::Downloads,
+        NavSection::History,
+    ]
+}
+
+fn sidebar_section_key(s: NavSection) -> &'static str {
+    match s {
+        NavSection::Home => "home",
+        NavSection::Subscriptions => "subscriptions",
+        NavSection::Playlists => "playlists",
+        NavSection::Downloads => "downloads",
+        NavSection::History => "history",
+    }
+}
+
+fn sidebar_section_label(s: NavSection) -> &'static str {
+    match s {
+        NavSection::Home => "Home",
+        NavSection::Subscriptions => "Subscriptions",
+        NavSection::Playlists => "Playlists",
+        NavSection::Downloads => "Downloads",
+        NavSection::History => "History",
+    }
+}
+
+fn load_sidebar_order() -> Vec<NavSection> {
+    let raw = load_saved_string("sidebar_order", "");
+    let mut order = Vec::new();
+    for part in raw.split(',') {
+        let sec = match part.trim() {
+            "home" => Some(NavSection::Home),
+            "subscriptions" => Some(NavSection::Subscriptions),
+            "playlists" => Some(NavSection::Playlists),
+            "downloads" => Some(NavSection::Downloads),
+            "history" => Some(NavSection::History),
+            _ => None,
+        };
+        if let Some(s) = sec {
+            if !order.contains(&s) {
+                order.push(s);
+            }
+        }
+    }
+    for s in default_sidebar_order() {
+        if !order.contains(&s) {
+            order.push(s);
+        }
+    }
+    order
+}
+
+fn save_sidebar_order(order: &[NavSection]) {
+    let serialized: Vec<&str> = order.iter().map(|s| sidebar_section_key(*s)).collect();
+    save_string_setting("sidebar_order", &serialized.join(","));
 }
 
 #[cfg(test)]
