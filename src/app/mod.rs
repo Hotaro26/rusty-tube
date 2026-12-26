@@ -2407,7 +2407,7 @@ impl YouTubeApp {
             return;
         }
         if snap.duration_secs > 15.0 && snap.position_secs >= snap.duration_secs - 5.0 {
-            if self.video_progress.remove(&vid).is_some() && flush_disk {
+            if self.video_progress.remove(&vid).is_some() {
                 save_video_progress(&self.video_progress);
                 self.last_progress_save = std::time::Instant::now();
             }

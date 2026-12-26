@@ -548,9 +548,23 @@ fn run_mpv_worker(
                     }
                     PlayerCommand::TogglePlay => {
                         let paused = get_prop_flag(mpv, "pause").unwrap_or(false);
+                        if paused {
+                            let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
+                            let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
+                            if dur > 1.0 && pos >= dur - 1.0 {
+                                run_cmd(mpv, &["seek", "0", "absolute"]);
+                            }
+                        }
                         set_prop_flag(mpv, "pause", !paused);
                     }
                     PlayerCommand::SetPaused(paused) => {
+                        if !paused {
+                            let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
+                            let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
+                            if dur > 1.0 && pos >= dur - 1.0 {
+                                run_cmd(mpv, &["seek", "0", "absolute"]);
+                            }
+                        }
                         set_prop_flag(mpv, "pause", paused);
                         pending_pause.store(-1, Ordering::Release);
                     }
@@ -609,7 +623,10 @@ fn run_mpv_worker(
                             run_cmd(mpv, &["audio-add", &audio, "select"]);
                         }
                         if let Some(secs) = pending_seek_secs.take() {
-                            if secs > 0.5 {
+                            let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
+                            let safe_to_resume =
+                                secs > 0.5 && (dur <= 15.0 || secs < (dur - 5.0).max(0.0));
+                            if safe_to_resume {
                                 let target = format!("{secs:.3}");
                                 run_cmd(mpv, &["seek", &target, "absolute"]);
                             }
