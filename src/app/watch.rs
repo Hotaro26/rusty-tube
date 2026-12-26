@@ -2666,6 +2666,85 @@ impl YouTubeApp {
         watch: &crate::youtube::WatchData,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let cur_author = watch.detail.author.trim().to_string();
+        let cur_channel_id = watch.detail.channel_id.clone();
+        let from_label = if cur_author.is_empty() {
+            "From channel".to_string()
+        } else {
+            format!("From {cur_author}")
+        };
+        let title_words: Vec<String> = watch
+            .detail
+            .title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+
+        let is_from_channel = |v: &crate::youtube::VideoSummary| -> bool {
+            (!cur_channel_id.is_empty() && v.channel_id.as_deref() == Some(cur_channel_id.as_str()))
+                || (!cur_author.is_empty() && v.author.eq_ignore_ascii_case(&cur_author))
+        };
+
+        let is_similar_topic = |v: &crate::youtube::VideoSummary| -> bool {
+            let lower = v.title.to_ascii_lowercase();
+            title_words.iter().any(|w| lower.contains(w))
+        };
+
+        let is_recent = |v: &crate::youtube::VideoSummary| -> bool {
+            if v.is_live {
+                return true;
+            }
+            v.published_time.as_deref().is_some_and(|raw| {
+                let l = raw.to_ascii_lowercase();
+                l.contains("just now")
+                    || l.contains("second")
+                    || l.contains("minute")
+                    || l.contains("hour")
+                    || l.contains("1 day")
+                    || l.contains("today")
+            })
+        };
+
+        let chips: Vec<(&'static str, String)> = vec![
+            ("all", "All".to_string()),
+            ("channel", from_label),
+            ("related", "Related".to_string()),
+            ("similar", "Similar videos".to_string()),
+            ("recent", "Recently uploaded".to_string()),
+        ];
+
+        let filtered: Vec<&crate::youtube::VideoSummary> = match self.up_next_filter_key {
+            "channel" => watch
+                .related_videos
+                .iter()
+                .filter(|v| is_from_channel(v))
+                .collect(),
+            "related" => watch
+                .related_videos
+                .iter()
+                .filter(|v| !is_from_channel(v))
+                .collect(),
+            "similar" => {
+                let matched: Vec<&crate::youtube::VideoSummary> = watch
+                    .related_videos
+                    .iter()
+                    .filter(|v| is_similar_topic(v))
+                    .collect();
+                if matched.is_empty() {
+                    watch.related_videos.iter().collect()
+                } else {
+                    matched
+                }
+            }
+            "recent" => watch
+                .related_videos
+                .iter()
+                .filter(|v| is_recent(v))
+                .collect(),
+            _ => watch.related_videos.iter().collect(),
+        };
+
         div()
             .flex()
             .flex_col()
@@ -2678,7 +2757,62 @@ impl YouTubeApp {
                     .px_1p5()
                     .child("Up next"),
             )
-            .children(watch.related_videos.iter().map(|video| {
+            .child(
+                div()
+                    .id("up-next-chips")
+                    .track_scroll(&self.up_next_chips_scroll_handle)
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_1p5()
+                    .pb_1()
+                    .overflow_x_scroll()
+                    .children(chips.into_iter().map(|(key, label)| {
+                        let selected = self.up_next_filter_key == key;
+                        let ch_id = cur_channel_id.clone();
+                        div()
+                            .id(SharedString::from(format!("up-next-chip-{key}")))
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .when(selected, |s| {
+                                s.bg(cx.theme().foreground)
+                                    .text_color(cx.theme().background)
+                            })
+                            .when(!selected, |s| {
+                                s.bg(cx.theme().secondary)
+                                    .text_color(cx.theme().foreground)
+                                    .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.up_next_filter_key = key;
+                                if key == "channel" {
+                                    this.fetch_up_next_channel_videos(ch_id.clone(), cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(label)
+                    })),
+            )
+            .when(filtered.is_empty() && !self.up_next_loading_more, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_6()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("No videos match this filter yet."),
+                )
+            })
+            .children(filtered.into_iter().map(|video| {
                 let thumb = video
                     .thumbnail_url
                     .as_ref()

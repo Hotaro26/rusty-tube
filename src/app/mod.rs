@@ -205,6 +205,8 @@ pub struct YouTubeApp {
     pub watch_error: Option<String>,
     pub up_next_continuation: Option<String>,
     pub up_next_loading_more: bool,
+    pub up_next_filter_key: &'static str,
+    pub up_next_chips_scroll_handle: ScrollHandle,
     pub channel_data: Option<ChannelPageData>,
     pub channel_loading: bool,
     pub channel_loading_more: bool,
@@ -813,6 +815,8 @@ impl YouTubeApp {
             watch_error: None,
             up_next_continuation: None,
             up_next_loading_more: false,
+            up_next_filter_key: "all",
+            up_next_chips_scroll_handle: ScrollHandle::new(),
             channel_data: None,
             channel_loading: false,
             channel_loading_more: false,
@@ -2581,6 +2585,44 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn fetch_up_next_channel_videos(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        if channel_id.is_empty() {
+            return;
+        }
+        let yt = self.yt.clone();
+        let expected_vid = self.watch_data.as_ref().map(|w| w.detail.video_id.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_channel_page_blocking(channel_id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let (Ok(ch), Some(watch)) = (res, &mut app.watch_data) {
+                    if expected_vid.as_deref() != Some(watch.detail.video_id.as_str()) {
+                        return;
+                    }
+                    let existing: HashSet<String> = watch
+                        .related_videos
+                        .iter()
+                        .map(|v| v.video_id.clone())
+                        .collect();
+                    let fresh: Vec<VideoSummary> = ch
+                        .videos
+                        .into_iter()
+                        .filter(|v| v.video_id != watch.detail.video_id && !existing.contains(&v.video_id))
+                        .take(15)
+                        .collect();
+                    if !fresh.is_empty() {
+                        let to_img = fresh.clone();
+                        watch.related_videos.extend(fresh);
+                        app.enqueue_video_images(&to_img, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn load_more_up_next(&mut self, cx: &mut Context<Self>) {
         if self.watch_loading || self.up_next_loading_more {
             return;
@@ -2831,6 +2873,7 @@ impl YouTubeApp {
         self.loading_comment_replies.clear();
         self.up_next_continuation = None;
         self.up_next_loading_more = false;
+        self.up_next_filter_key = "all";
         self.description_expanded = false;
         self.comments_expanded = false;
         self.seek_slider
