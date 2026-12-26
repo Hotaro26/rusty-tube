@@ -61,6 +61,35 @@ pub fn update_mpris_state(state: MprisState) {
 }
 
 #[cfg(target_os = "linux")]
+pub fn try_activate_existing_instance() -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        let Ok(conn) = zbus::Connection::session().await else {
+            return false;
+        };
+        conn.call_method(
+            Some("com.hotaro26.rustytube.Instance"),
+            "/Instance",
+            Some("com.hotaro26.rustytube.Instance"),
+            "Show",
+            &(),
+        )
+        .await
+        .is_ok()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_activate_existing_instance() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
     use std::collections::HashMap;
     use zbus::zvariant::{ObjectPath, OwnedValue, Value};
@@ -436,6 +465,25 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
                 return;
             };
             rt.block_on(async move {
+                struct SingleInstanceService {
+                    tx: std::sync::mpsc::Sender<TrayAction>,
+                }
+
+                #[zbus::interface(name = "com.hotaro26.rustytube.Instance")]
+                impl SingleInstanceService {
+                    fn show(&self) {
+                        let _ = self.tx.send(TrayAction::Show);
+                    }
+                }
+
+                let _instance_conn = match zbus::connection::Builder::session()
+                    .and_then(|b| b.name("com.hotaro26.rustytube.Instance"))
+                    .and_then(|b| b.serve_at("/Instance", SingleInstanceService { tx: tx.clone() }))
+                {
+                    Ok(b) => b.build().await.ok(),
+                    Err(_) => None,
+                };
+
                 let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
                 let sni = SniService {
                     tx: tx.clone(),

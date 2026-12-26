@@ -118,6 +118,10 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    if tray::try_activate_existing_instance() {
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
