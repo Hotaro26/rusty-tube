@@ -32,20 +32,32 @@ impl TrueMiniplayerView {
     pub fn new(app: Entity<YouTubeApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let app_for_close = app.clone();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |mini_win, cx| {
             let should_reopen = app_for_close.update(cx, |app, cx| {
                 let was_open = app.true_miniplayer_window.take().is_some();
                 if was_open {
+                    cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
                     app.record_current_playback_progress(true);
-                    app.player.stop();
+                    app.player.set_paused(true);
                     app.miniplayer_active = false;
-                    app.miniplayer_video = None;
+                    if let Some(v) = &app.miniplayer_video {
+                        let vid = v.video_id.clone();
+                        if !matches!(app.route, Route::Watch(ref cur) if cur == &vid) {
+                            app.set_route(Route::Watch(vid));
+                        }
+                    }
                     cx.notify();
                 }
                 was_open
             });
             if should_reopen {
-                crate::open_or_activate_main_window(cx);
+                let mini_handle = mini_win.window_handle();
+                crate::open_or_activate_main_window_then(cx, move |cx| {
+                    let _ = mini_handle.update(cx, |_, w, _| {
+                        w.remove_window();
+                    });
+                });
+                return false;
             }
             true
         });

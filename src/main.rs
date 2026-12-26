@@ -117,7 +117,10 @@ impl AssetSource for AppAssets {
     }
 }
 
-pub fn open_or_activate_main_window(cx: &mut gpui_kit::App) {
+pub fn open_or_activate_main_window_then(
+    cx: &mut gpui_kit::App,
+    on_ready: impl FnOnce(&mut gpui_kit::App) + 'static,
+) {
     let main_handle = cx
         .global::<HeldApp>()
         .0
@@ -130,6 +133,7 @@ pub fn open_or_activate_main_window(cx: &mut gpui_kit::App) {
             })
             .is_ok()
         {
+            on_ready(cx);
             return;
         }
     }
@@ -140,7 +144,7 @@ pub fn open_or_activate_main_window(cx: &mut gpui_kit::App) {
         icon: load_window_icon(),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, |window, cx| {
         let existing = cx.global::<HeldApp>().0.clone();
         if let Some(entity) = existing {
             entity.update(cx, |app, cx| {
@@ -152,8 +156,19 @@ pub fn open_or_activate_main_window(cx: &mut gpui_kit::App) {
             cx.set_global(HeldApp(Some(entity.clone())));
             entity
         }
+    });
+    cx.spawn(async move |cx| {
+        if open_task.await.is_ok() {
+            let _ = cx.update(|cx| {
+                on_ready(cx);
+            });
+        }
     })
-    .detach_and_log_err(cx);
+    .detach();
+}
+
+pub fn open_or_activate_main_window(cx: &mut gpui_kit::App) {
+    open_or_activate_main_window_then(cx, |_| {});
 }
 
 fn main() {
