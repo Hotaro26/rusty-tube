@@ -169,6 +169,12 @@ pub struct SubscriptionsData {
     pub continuation_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SearchPageData {
+    pub videos: Vec<VideoSummary>,
+    pub continuation_token: Option<String>,
+}
+
 pub struct YouTubeService {
     runtime: Arc<tokio::runtime::Runtime>,
     cookie: Arc<RwLock<Option<String>>>,
@@ -775,40 +781,63 @@ impl YouTubeService {
     }
 
     pub fn search_blocking(&self, query: String) -> Result<Vec<VideoSummary>> {
+        self.search_page_blocking(query, None, None)
+            .map(|d| d.videos)
+    }
+
+    pub fn search_page_blocking(
+        &self,
+        query: String,
+        filters: Option<innertube_rs::SearchFilters>,
+        continuation_token: Option<String>,
+    ) -> Result<SearchPageData> {
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let results = yt
-                .search(&query, None)
-                .await
-                .map_err(|e| anyhow::anyhow!("Search failed: {e}"))?;
+            let results = if let Some(tok) = continuation_token.as_deref() {
+                yt.search(&query, Some(tok)).await
+            } else if let Some(ref f) = filters {
+                yt.search_with_filters(&query, Some(f), None).await
+            } else {
+                yt.search(&query, None).await
+            }
+            .map_err(|e| anyhow::anyhow!("Search failed: {e}"))?;
 
             let videos = results
                 .items
                 .into_iter()
                 .filter_map(|item| match item {
-                    SearchResultItem::Video(v) => Some(VideoSummary {
-                        video_id: v.video_id,
-                        title: v.title,
-                        author: v.author,
-                        channel_id: Some(v.channel_id),
-                        duration: v.duration,
-                        view_count: v.view_count,
-                        published_time: v.published_time,
-                        thumbnail_url: v
-                            .thumbnails
-                            .last()
-                            .or_else(|| v.thumbnails.first())
-                            .map(|t| normalize_url(&t.url)),
-                        avatar_url: None,
-                        is_live: false,
-                    }),
+                    SearchResultItem::Video(v) => {
+                        let is_live = v.duration.is_none()
+                            && v.view_count
+                                .as_deref()
+                                .is_some_and(|s| s.to_ascii_lowercase().contains("watching"));
+                        Some(VideoSummary {
+                            video_id: v.video_id,
+                            title: v.title,
+                            author: v.author,
+                            channel_id: Some(v.channel_id),
+                            duration: v.duration,
+                            view_count: v.view_count,
+                            published_time: v.published_time,
+                            thumbnail_url: v
+                                .thumbnails
+                                .last()
+                                .or_else(|| v.thumbnails.first())
+                                .map(|t| normalize_url(&t.url)),
+                            avatar_url: None,
+                            is_live,
+                        })
+                    }
                     _ => None,
                 })
                 .collect();
 
-            Ok(videos)
+            Ok(SearchPageData {
+                videos,
+                continuation_token: results.continuation_token,
+            })
         })
     }
 

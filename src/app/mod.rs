@@ -149,6 +149,7 @@ pub struct YouTubeApp {
     pub quick_search_loading: bool,
     pub quick_search_results: Vec<VideoSummary>,
     quick_search_task: Option<Task<()>>,
+    quick_search_seq: u64,
 
     pub home_chips: Vec<CategoryChip>,
     pub active_chip: Option<String>,
@@ -168,6 +169,10 @@ pub struct YouTubeApp {
 
     pub search_videos: Vec<VideoSummary>,
     pub search_loading: bool,
+    pub search_loading_more: bool,
+    pub search_continuation: Option<String>,
+    pub search_filter_key: &'static str,
+    pub search_query: String,
     pub search_error: Option<String>,
 
     pub watch_data: Option<WatchData>,
@@ -417,13 +422,15 @@ impl YouTubeApp {
                         let query = state.read(cx).value().trim().to_string();
                         if !query.is_empty() {
                             this.quick_search_task = None;
-                            this.perform_quick_search(query, cx);
+                            this.show_quick_search = false;
+                            this.perform_search(query, cx);
                         }
                     }
                     InputEvent::Change => {
                         let query = state.read(cx).value().trim().to_string();
                         if query.is_empty() {
                             this.quick_search_task = None;
+                            this.quick_search_seq = this.quick_search_seq.wrapping_add(1);
                             this.quick_search_loading = false;
                             this.quick_search_results.clear();
                             cx.notify();
@@ -433,7 +440,7 @@ impl YouTubeApp {
                         cx.notify();
                         this.quick_search_task = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor()
-                                .timer(Duration::from_millis(280))
+                                .timer(Duration::from_millis(180))
                                 .await;
                             this.update(cx, |app, cx| {
                                 app.perform_quick_search(query, cx);
@@ -630,6 +637,7 @@ impl YouTubeApp {
             quick_search_loading: false,
             quick_search_results: Vec::new(),
             quick_search_task: None,
+            quick_search_seq: 0,
             home_chips: Vec::new(),
             active_chip: None,
             feed_videos: Vec::new(),
@@ -647,6 +655,10 @@ impl YouTubeApp {
             watch_right_scroll_handle: ScrollHandle::new(),
             search_videos: Vec::new(),
             search_loading: false,
+            search_loading_more: false,
+            search_continuation: None,
+            search_filter_key: "all",
+            search_query: String::new(),
             search_error: None,
             watch_data: None,
             watch_loading: false,
@@ -2245,32 +2257,87 @@ impl YouTubeApp {
 
     pub fn perform_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.stop_player_if_away();
+        self.search_filter_key = "all";
         self.set_route(Route::Search(query.clone()));
         self.load_search_only(query, cx);
     }
 
     fn load_search_only(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_query = query.clone();
         self.search_loading = true;
+        self.search_loading_more = false;
+        self.search_continuation = None;
         self.search_error = None;
         self.search_videos.clear();
         cx.notify();
 
+        let filters = search_filters_for_key(self.search_filter_key);
+        let expected_query = query.clone();
+        let expected_filter = self.search_filter_key;
         let yt = self.yt.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { yt.search_blocking(query) })
+                .background_spawn(async move { yt.search_page_blocking(query, filters, None) })
                 .await;
 
             this.update(cx, |app, cx| {
+                if app.search_query != expected_query || app.search_filter_key != expected_filter {
+                    return;
+                }
                 app.search_loading = false;
                 match res {
-                    Ok(videos) => {
-                        app.enqueue_video_images(&videos, cx);
-                        app.search_videos = videos;
+                    Ok(data) => {
+                        app.enqueue_video_images(&data.videos, cx);
+                        app.search_videos = data.videos;
+                        app.search_continuation = data.continuation_token;
                     }
                     Err(e) => {
                         app.search_error = Some(e.to_string());
                     }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn load_more_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_loading || self.search_loading_more {
+            return;
+        }
+        let Some(token) = self.search_continuation.clone() else {
+            return;
+        };
+        self.search_loading_more = true;
+        let query = self.search_query.clone();
+        let expected_query = query.clone();
+        let expected_filter = self.search_filter_key;
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.search_page_blocking(query, None, Some(token)) })
+                .await;
+
+            this.update(cx, |app, cx| {
+                if app.search_query != expected_query || app.search_filter_key != expected_filter {
+                    return;
+                }
+                app.search_loading_more = false;
+                if let Ok(data) = res {
+                    app.enqueue_video_images(&data.videos, cx);
+                    let existing: HashSet<String> = app
+                        .search_videos
+                        .iter()
+                        .map(|v| v.video_id.clone())
+                        .collect();
+                    let fresh: Vec<VideoSummary> = data
+                        .videos
+                        .into_iter()
+                        .filter(|v| !existing.contains(&v.video_id))
+                        .collect();
+                    app.search_videos.extend(fresh);
+                    app.search_continuation = data.continuation_token;
                 }
                 cx.notify();
             })
@@ -2953,8 +3020,9 @@ impl YouTubeApp {
     }
 
     pub fn perform_quick_search(&mut self, query: String, cx: &mut Context<Self>) {
+        self.quick_search_seq = self.quick_search_seq.wrapping_add(1);
+        let seq = self.quick_search_seq;
         self.quick_search_loading = true;
-        self.quick_search_results.clear();
         cx.notify();
 
         let yt = self.yt.clone();
@@ -2964,6 +3032,9 @@ impl YouTubeApp {
                 .await;
 
             this.update(cx, |app, cx| {
+                if app.quick_search_seq != seq {
+                    return;
+                }
                 app.quick_search_loading = false;
                 if let Ok(videos) = res {
                     app.enqueue_video_images(&videos, cx);
@@ -4647,6 +4718,7 @@ impl YouTubeApp {
                                     Button::new("toggle-all-subscriptions")
                                         .outline()
                                         .xsmall()
+                                        .rounded_full()
                                         .label(if self.subscriptions_show_all_channels {
                                             "Latest videos"
                                         } else {
@@ -4662,6 +4734,7 @@ impl YouTubeApp {
                                     Button::new("refresh-subscriptions")
                                         .outline()
                                         .xsmall()
+                                        .rounded_full()
                                         .loading(self.subscriptions_loading)
                                         .label("Refresh")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -5580,7 +5653,19 @@ impl YouTubeApp {
             .into_any_element()
     }
 
-    fn render_search_page(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_search_page(&mut self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        if !self.search_loading
+            && !self.search_loading_more
+            && self.search_continuation.is_some()
+        {
+            let offset_y: f32 = (-self.search_scroll_handle.offset().y).into();
+            let max_y: f32 = self.search_scroll_handle.max_offset().y.into();
+            if max_y > 0.0 && offset_y >= (max_y - 450.0) {
+                self.load_more_search(cx);
+            }
+        }
+
+        let query_owned = query.to_string();
         let search_inner = div()
             .id("search-scroll")
             .flex()
@@ -5603,6 +5688,43 @@ impl YouTubeApp {
                             .font_semibold()
                             .text_color(cx.theme().foreground)
                             .child(format!("Results for \"{query}\"")),
+                    )
+                    .child(
+                        div()
+                            .id("search-filter-chips")
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(SEARCH_FILTER_CATEGORIES.iter().map(|(key, label)| {
+                                let selected = self.search_filter_key == *key;
+                                let key_static: &'static str = key;
+                                let q = query_owned.clone();
+                                div()
+                                    .id(SharedString::from(format!("search-pill-{key}")))
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .when(selected, |s| {
+                                        s.bg(cx.theme().foreground)
+                                            .text_color(cx.theme().background)
+                                    })
+                                    .when(!selected, |s| {
+                                        s.bg(cx.theme().secondary)
+                                            .text_color(cx.theme().foreground)
+                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.search_filter_key != key_static {
+                                            this.search_filter_key = key_static;
+                                            this.load_search_only(q.clone(), cx);
+                                        }
+                                    }))
+                                    .child(*label)
+                            })),
                     )
                     .when(self.search_loading, |this| {
                         this.child(
@@ -5659,6 +5781,20 @@ impl YouTubeApp {
                                     )
                                 })),
                         )
+                        .when(self.search_loading_more, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .py_4()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(gpui_kit::component::spinner::Spinner::new())
+                                    .child("Loading more results…"),
+                            )
+                        })
                     }),
             );
 
@@ -5998,7 +6134,7 @@ impl YouTubeApp {
                                     .child("Esc"),
                             ),
                     )
-                    .when(self.quick_search_loading, |card| {
+                    .when(self.quick_search_loading && self.quick_search_results.is_empty(), |card| {
                         card.child(
                             div()
                                 .flex()
@@ -6008,7 +6144,8 @@ impl YouTubeApp {
                                 .children((0..4).map(|i| render_compact_skeleton_row(i, false, cx))),
                         )
                     })
-                    .when(!self.quick_search_loading && !self.quick_search_results.is_empty(), |card| {
+                    .when(!self.quick_search_results.is_empty(), |card| {
+                        let current_query = self.quick_search_input.read(cx).value().trim().to_string();
                         card.child(
                             div()
                                 .id("quick-search-results")
@@ -6021,6 +6158,21 @@ impl YouTubeApp {
                                 .max_h(px(420.))
                                 .p_2()
                                 .gap_1()
+                                .when(self.quick_search_loading, |list| {
+                                    list.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(gpui_kit::component::spinner::Spinner::new())
+                                            .child("Updating results…"),
+                                    )
+                                })
                                 .children(self.quick_search_results.iter().take(12).map(|video| {
                                     let thumb = video
                                         .thumbnail_url
@@ -6042,7 +6194,48 @@ impl YouTubeApp {
                                         None,
                                         cx,
                                     )
-                                })),
+                                }))
+                                .when(!current_query.is_empty(), |list| {
+                                    let q_open = current_query.clone();
+                                    list.child(
+                                        div()
+                                            .id("quick-search-see-all")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_3()
+                                            .py_2()
+                                            .mt_1()
+                                            .rounded(px(10.))
+                                            .cursor_pointer()
+                                            .bg(cx.theme().secondary.opacity(0.45))
+                                            .hover(|s| s.bg(cx.theme().secondary))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.show_quick_search = false;
+                                                this.focus_handle.focus(window, cx);
+                                                this.perform_search(q_open.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(Icon::new(LucideIcon::Search).size(px(14.)))
+                                                    .child(format!("See all results for \"{current_query}\"")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Enter ↵"),
+                                            ),
+                                    )
+                                }),
                         )
                     })
                     .when(
@@ -9279,6 +9472,42 @@ fn playlist_thumb_cache_path(url: &str) -> Option<std::path::PathBuf> {
         p.with_file_name("playlist_thumbs")
             .join(format!("{hash:016x}.img"))
     })
+}
+
+const SEARCH_FILTER_CATEGORIES: &[(&str, &str)] = &[
+    ("all", "All"),
+    ("videos", "Videos"),
+    ("live", "Live"),
+    ("today", "Today"),
+    ("week", "This week"),
+    ("shorts", "Shorts"),
+    ("short_dur", "Under 4 min"),
+    ("med_dur", "4–20 min"),
+    ("long_dur", "Over 20 min"),
+    ("4k", "4K"),
+    ("popular", "Popular"),
+];
+
+fn search_filters_for_key(key: &str) -> Option<innertube_rs::SearchFilters> {
+    use innertube_rs::{
+        DurationFilter, FeatureFilter, SearchFilters, SearchPrioritize, SearchTypeFilter,
+        UploadDateFilter,
+    };
+    let mut f = SearchFilters::default();
+    match key {
+        "videos" => f.search_type = Some(SearchTypeFilter::Video),
+        "live" => f.features.push(FeatureFilter::Live),
+        "today" => f.upload_date = Some(UploadDateFilter::Today),
+        "week" => f.upload_date = Some(UploadDateFilter::Week),
+        "shorts" => f.search_type = Some(SearchTypeFilter::Shorts),
+        "short_dur" => f.duration = Some(DurationFilter::UnderThreeMins),
+        "med_dur" => f.duration = Some(DurationFilter::ThreeToTwentyMins),
+        "long_dur" => f.duration = Some(DurationFilter::OverTwentyMins),
+        "4k" => f.features.push(FeatureFilter::Feature4k),
+        "popular" => f.prioritize = Some(SearchPrioritize::Popularity),
+        _ => return None,
+    }
+    Some(f)
 }
 
 fn is_recent_upload(published_time: Option<&str>, is_live: bool) -> bool {
