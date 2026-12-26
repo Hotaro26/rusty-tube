@@ -146,7 +146,7 @@ where
                         .gap_0p5()
                         .child(
                             div()
-                                .h(px(44.))
+                                .max_h(px(44.))
                                 .overflow_hidden()
                                 .text_sm()
                                 .line_height(px(20.))
