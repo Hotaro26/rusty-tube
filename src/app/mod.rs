@@ -987,6 +987,7 @@ impl YouTubeApp {
             let hist = app.history.clone();
             app.enqueue_video_images(&hist, cx);
         }
+        app.sync_zen_service_flags();
         app.load_home_feed(None, cx);
         app.fetch_github_profile(cx);
         app.check_for_updates(false, cx);
@@ -1754,6 +1755,7 @@ impl YouTubeApp {
             let hist = app.history.clone();
             app.enqueue_video_images(&hist, cx);
         }
+        app.sync_zen_service_flags();
         app.load_home_feed(None, cx);
                     }
                     Err(e) => {
@@ -1837,6 +1839,7 @@ impl YouTubeApp {
             let hist = app.history.clone();
             app.enqueue_video_images(&hist, cx);
         }
+        app.sync_zen_service_flags();
         app.load_home_feed(None, cx);
             })
             .ok();
@@ -1903,6 +1906,7 @@ impl YouTubeApp {
             let hist = app.history.clone();
             app.enqueue_video_images(&hist, cx);
         }
+        app.sync_zen_service_flags();
         app.load_home_feed(None, cx);
             })
             .ok();
@@ -2958,6 +2962,24 @@ impl YouTubeApp {
         self.stop_player_if_away();
         self.set_route(Route::Feed(NavSection::Home));
         self.active_chip = chip_params.clone();
+        if self.is_zen_home_hidden() {
+            self.feed_loading = false;
+            self.feed_error = None;
+            cx.notify();
+            return;
+        }
+        self.spawn_home_feed_fetch(chip_params, cx);
+    }
+
+    pub fn load_home_feed_bg(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
+        if self.is_zen_home_hidden() || self.feed_loading {
+            return;
+        }
+        self.active_chip = chip_params.clone();
+        self.spawn_home_feed_fetch(chip_params, cx);
+    }
+
+    fn spawn_home_feed_fetch(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
         self.feed_loading = true;
         self.feed_error = None;
         cx.notify();
@@ -3019,7 +3041,7 @@ impl YouTubeApp {
     }
 
     pub fn fetch_up_next_channel_videos(&mut self, channel_id: String, cx: &mut Context<Self>) {
-        if channel_id.is_empty() {
+        if channel_id.is_empty() || self.is_zen_up_next_hidden() {
             return;
         }
         let yt = self.yt.clone();
@@ -3057,7 +3079,7 @@ impl YouTubeApp {
     }
 
     pub fn load_more_up_next(&mut self, cx: &mut Context<Self>) {
-        if self.watch_loading || self.up_next_loading_more {
+        if self.watch_loading || self.up_next_loading_more || self.is_zen_up_next_hidden() {
             return;
         }
         let Some(watch) = &self.watch_data else {
@@ -3115,7 +3137,7 @@ impl YouTubeApp {
     }
 
     pub fn load_more_home_feed(&mut self, cx: &mut Context<Self>) {
-        if self.feed_loading || self.feed_loading_more {
+        if self.feed_loading || self.feed_loading_more || self.is_zen_home_hidden() {
             return;
         }
         let Some(token) = self.home_continuation.clone() else {
@@ -3396,13 +3418,17 @@ impl YouTubeApp {
                 app.watch_loading = false;
                 match res {
                     Ok(watch) => {
-                        app.enqueue_video_images(&watch.related_videos, cx);
+                        if !app.is_zen_up_next_hidden() {
+                            app.enqueue_video_images(&watch.related_videos, cx);
+                        }
                         if let Some(avatar) = &watch.detail.author_avatar {
                             app.enqueue_image(avatar.clone(), cx);
                         }
-                        for c in &watch.comments {
-                            if let Some(av) = &c.avatar_url {
-                                app.enqueue_image(av.clone(), cx);
+                        if !app.is_zen_comments_hidden() {
+                            for c in &watch.comments {
+                                if let Some(av) = &c.avatar_url {
+                                    app.enqueue_image(av.clone(), cx);
+                                }
                             }
                         }
 
@@ -5303,37 +5329,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Home feed is hidden to block distractions. Use search above or visit your Playlists, Downloads, or History."),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .pt_2()
-                        .child(
-                            Button::new("zen-open-settings-btn")
-                                .outline()
-                                .small()
-                                .icon(LucideIcon::Settings)
-                                .label("Zen Mode Settings")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_route(Route::Settings);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("zen-disable-btn")
-                                .ghost()
-                                .small()
-                                .label("Turn Off Zen Mode")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.zen_mode_enabled = false;
-                                    save_bool_setting("zen_mode_enabled", false);
-                                    cx.notify();
-                                })),
-                        ),
+                        .child("Home feed is hidden to block distractions. Use search above, visit Playlists/Downloads/History, or adjust Zen Mode in Settings."),
                 )
                 .into_any_element();
         }
@@ -9640,6 +9636,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                 save_bool_setting("zen_mode_enabled", val);
                                                 w.update(cx, |this, cx| {
                                                     this.zen_mode_enabled = val;
+                                                    this.on_zen_settings_changed(cx);
                                                     cx.notify();
                                                 });
                                             }
@@ -9667,6 +9664,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                 save_bool_setting("zen_hide_home_feed", val);
                                                 w.update(cx, |this, cx| {
                                                     this.zen_hide_home_feed = val;
+                                                    this.on_zen_settings_changed(cx);
                                                     cx.notify();
                                                 });
                                             }
@@ -9690,6 +9688,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                 save_bool_setting("zen_hide_comments", val);
                                                 w.update(cx, |this, cx| {
                                                     this.zen_hide_comments = val;
+                                                    this.on_zen_settings_changed(cx);
                                                     cx.notify();
                                                 });
                                             }
@@ -9713,6 +9712,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                 save_bool_setting("zen_hide_up_next", val);
                                                 w.update(cx, |this, cx| {
                                                     this.zen_hide_up_next = val;
+                                                    this.on_zen_settings_changed(cx);
                                                     cx.notify();
                                                 });
                                             }
@@ -10572,6 +10572,60 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                     ),
             ])
             .into_any_element()
+    }
+
+    pub(crate) fn sync_zen_service_flags(&self) {
+        self.yt
+            .set_zen_fetch_skips(self.is_zen_comments_hidden(), self.is_zen_up_next_hidden());
+    }
+
+    pub(crate) fn on_zen_settings_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_zen_service_flags();
+        if !self.is_zen_home_hidden() && self.feed_videos.is_empty() && !self.feed_loading {
+            self.load_home_feed_bg(self.active_chip.clone(), cx);
+        }
+        if !self.is_zen_up_next_hidden() {
+            if let Some(watch) = &self.watch_data {
+                if watch.related_videos.is_empty() && !self.up_next_loading_more {
+                    self.load_more_up_next(cx);
+                }
+            }
+        }
+        if !self.is_zen_comments_hidden() {
+            if let Some(watch) = &self.watch_data {
+                if watch.comments.is_empty() {
+                    let vid = watch.detail.video_id.clone();
+                    let expected_vid = vid.clone();
+                    let yt = self.yt.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_spawn(async move { yt.fetch_video_comments_blocking(vid) })
+                            .await;
+                        if let Ok((comments, total_text)) = res {
+                            let _ = this.update(cx, |app, cx| {
+                                for c in &comments {
+                                    if let Some(av) = &c.avatar_url {
+                                        app.enqueue_image(av.clone(), cx);
+                                    }
+                                }
+                                if let Some(watch) = &mut app.watch_data {
+                                    if watch.detail.video_id == expected_vid
+                                        && watch.comments.is_empty()
+                                    {
+                                        watch.comments = comments;
+                                        if total_text.is_some() {
+                                            watch.total_comments_text = total_text;
+                                        }
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
     }
 
     pub(crate) fn is_zen_home_hidden(&self) -> bool {

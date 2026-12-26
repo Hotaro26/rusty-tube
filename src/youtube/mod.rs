@@ -203,6 +203,8 @@ pub struct YouTubeService {
     image_cache: Arc<Mutex<HashMap<String, (Arc<RenderImage>, Option<gpui_kit::Hsla>)>>>,
     channel_avatar_urls: Arc<Mutex<HashMap<String, Option<String>>>>,
     sync_watch_history: Arc<std::sync::atomic::AtomicBool>,
+    skip_comments_fetch: Arc<std::sync::atomic::AtomicBool>,
+    skip_up_next_fetch: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn decode_render_image_with_color(
@@ -243,12 +245,21 @@ impl YouTubeService {
             image_cache: Arc::new(Mutex::new(HashMap::new())),
             channel_avatar_urls: Arc::new(Mutex::new(HashMap::new())),
             sync_watch_history: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            skip_comments_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            skip_up_next_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
     pub fn set_sync_watch_history(&self, enabled: bool) {
         self.sync_watch_history
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_zen_fetch_skips(&self, skip_comments: bool, skip_up_next: bool) {
+        self.skip_comments_fetch
+            .store(skip_comments, std::sync::atomic::Ordering::Relaxed);
+        self.skip_up_next_fetch
+            .store(skip_up_next, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn report_watch_time(&self, watchtime_url: String, cpn: String, position_secs: f64) {
@@ -1266,6 +1277,12 @@ impl YouTubeService {
         let sync_history = self
             .sync_watch_history
             .load(std::sync::atomic::Ordering::Relaxed);
+        let skip_comments = self
+            .skip_comments_fetch
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let skip_up_next = self
+            .skip_up_next_fetch
+            .load(std::sync::atomic::Ordering::Relaxed);
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let is_signed_in = cookie_lock.read().await.is_some();
@@ -1281,9 +1298,17 @@ impl YouTubeService {
                     }
                 },
                 yt.get_watch_next(&video_id),
-                yt.get_comments(&video_id),
                 async {
-                    if is_signed_in {
+                    if skip_comments {
+                        Err(anyhow::anyhow!("Skipped in Zen Mode"))
+                    } else {
+                        yt.get_comments(&video_id)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("{e}"))
+                    }
+                },
+                async {
+                    if !skip_up_next && is_signed_in {
                         yt.get_home_feed(None).await.ok()
                     } else {
                         None
@@ -1671,29 +1696,33 @@ impl YouTubeService {
             let (author_avatar, mut related_videos, next_cont_token) = match next_res {
                 Ok(next) => {
                     let avatar = next.current_author_avatar.map(|u| normalize_url(&u));
-                    let cont = next.continuation_token;
-                    let related = next
-                        .related_videos
-                        .into_iter()
-                        .filter(|r| !r.video_id.is_empty() && r.video_id != video_id)
-                        .map(|r| VideoSummary {
-                            video_id: r.video_id,
-                            title: r.title,
-                            author: r.author,
-                            channel_id: r.author_id,
-                            duration: r.duration_text,
-                            view_count: r.view_count_text,
-                            published_time: r.published_time_text,
-                            thumbnail_url: r
-                                .thumbnails
-                                .last()
-                                .or_else(|| r.thumbnails.first())
-                                .map(|t| normalize_url(&t.url)),
-                            avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
-                            is_live: r.is_live,
-                        })
-                        .collect();
-                    (avatar, related, cont)
+                    if skip_up_next {
+                        (avatar, Vec::new(), None)
+                    } else {
+                        let cont = next.continuation_token;
+                        let related = next
+                            .related_videos
+                            .into_iter()
+                            .filter(|r| !r.video_id.is_empty() && r.video_id != video_id)
+                            .map(|r| VideoSummary {
+                                video_id: r.video_id,
+                                title: r.title,
+                                author: r.author,
+                                channel_id: r.author_id,
+                                duration: r.duration_text,
+                                view_count: r.view_count_text,
+                                published_time: r.published_time_text,
+                                thumbnail_url: r
+                                    .thumbnails
+                                    .last()
+                                    .or_else(|| r.thumbnails.first())
+                                    .map(|t| normalize_url(&t.url)),
+                                avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
+                                is_live: r.is_live,
+                            })
+                            .collect();
+                        (avatar, related, cont)
+                    }
                 }
                 Err(_) => (None, Vec::new(), None),
             };
@@ -1701,7 +1730,7 @@ impl YouTubeService {
             let mut up_next_continuation = next_cont_token;
 
             // Only fall back to account home recommendations if /next returned no related videos
-            if related_videos.is_empty() {
+            if !skip_up_next && related_videos.is_empty() {
                 if let Some(home_feed) = home_rec_res {
                     up_next_continuation = home_feed.continuation_token;
                     related_videos = home_feed
@@ -1738,51 +1767,7 @@ impl YouTubeService {
             }
 
             let (comments, total_comments_text) = match comments_res {
-                Ok(c) => {
-                    let items = c
-                        .comments
-                        .into_iter()
-                        .take(30)
-                        .map(|thread| {
-                            let reply_cont = thread
-                                .comment
-                                .reply_continuation_token
-                                .or(thread.replies_continuation_token);
-                            let replies = thread
-                                .replies
-                                .into_iter()
-                                .map(|r| CommentItem {
-                                    id: r.comment_id,
-                                    author: r.author_name,
-                                    avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
-                                    text: r.text,
-                                    published_time: r.published_time,
-                                    like_count: r.like_count_text,
-                                    is_pinned: r.is_pinned,
-                                    reply_count: 0,
-                                    reply_continuation_token: None,
-                                    replies: Vec::new(),
-                                })
-                                .collect();
-                            CommentItem {
-                                id: thread.comment.comment_id,
-                                author: thread.comment.author_name,
-                                avatar_url: thread
-                                    .comment
-                                    .author_thumbnail
-                                    .map(|u| normalize_url(&u)),
-                                text: thread.comment.text,
-                                published_time: thread.comment.published_time,
-                                like_count: thread.comment.like_count_text,
-                                is_pinned: thread.comment.is_pinned,
-                                reply_count: thread.comment.reply_count.unwrap_or(0),
-                                reply_continuation_token: reply_cont,
-                                replies,
-                            }
-                        })
-                        .collect();
-                    (items, c.total_comments_text)
-                }
+                Ok(c) => parse_comments_page(c),
                 Err(_) => (Vec::new(), None),
             };
 
@@ -2452,6 +2437,19 @@ impl YouTubeService {
             ));
         }
         out
+    }
+
+    pub fn fetch_video_comments_blocking(
+        &self,
+        video_id: String,
+    ) -> Result<(Vec<CommentItem>, Option<String>)> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let c = yt.get_comments(&video_id).await?;
+            Ok(parse_comments_page(c))
+        })
     }
 
     pub fn fetch_image_blocking(&self, url: String) -> Result<Arc<RenderImage>> {
@@ -3208,6 +3206,54 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
         .send()
         .await
         .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
+}
+
+fn parse_comments_page(
+    c: innertube_rs::models::comments::CommentsResult,
+) -> (Vec<CommentItem>, Option<String>) {
+    let items = c
+        .comments
+        .into_iter()
+        .take(30)
+        .map(|thread| {
+            let reply_cont = thread
+                .comment
+                .reply_continuation_token
+                .or(thread.replies_continuation_token);
+            let replies = thread
+                .replies
+                .into_iter()
+                .map(|r| CommentItem {
+                    id: r.comment_id,
+                    author: r.author_name,
+                    avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
+                    text: r.text,
+                    published_time: r.published_time,
+                    like_count: r.like_count_text,
+                    is_pinned: r.is_pinned,
+                    reply_count: 0,
+                    reply_continuation_token: None,
+                    replies: Vec::new(),
+                })
+                .collect();
+            CommentItem {
+                id: thread.comment.comment_id,
+                author: thread.comment.author_name,
+                avatar_url: thread
+                    .comment
+                    .author_thumbnail
+                    .map(|u| normalize_url(&u)),
+                text: thread.comment.text,
+                published_time: thread.comment.published_time,
+                like_count: thread.comment.like_count_text,
+                is_pinned: thread.comment.is_pinned,
+                reply_count: thread.comment.reply_count.unwrap_or(0),
+                reply_continuation_token: reply_cont,
+                replies,
+            }
+        })
+        .collect();
+    (items, c.total_comments_text)
 }
 
 pub fn find_ytdlp_binary() -> Option<std::path::PathBuf> {
