@@ -3144,8 +3144,25 @@ async fn resolve_fallback_streams_async(
             .find(|o| o.height <= 720)
             .or_else(|| stream_options.first())
         {
-            if verify_stream_url(http, &cand.url).await {
+            let video_ok = verify_stream_url(http, &cand.url).await;
+            let audio_ok = if cand.is_muxed {
+                true
+            } else if let Some(ref au) = audio_url {
+                verify_stream_url(http, au).await
+            } else {
+                true
+            };
+            if video_ok && audio_ok {
                 return Some((stream_options, audio_url));
+            }
+        }
+        if let Some(muxed) = stream_options.iter().find(|o| o.is_muxed) {
+            if verify_stream_url(http, &muxed.url).await {
+                let muxed_only: Vec<StreamOption> = stream_options
+                    .into_iter()
+                    .filter(|o| o.is_muxed)
+                    .collect();
+                return Some((muxed_only, None));
             }
         }
     }
