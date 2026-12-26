@@ -43,64 +43,6 @@
 
 ---
 
-## Architecture
-
-RustyTube separates API resolution, hardware/software media decoding, and GPU UI rendering across four focused modules:
-
-| Layer | Module | Mechanism | Responsibilities |
-| :---: | :--- | :--- | :--- |
-| **1** | **InnerTube Service** | `src/youtube/mod.rs` | &bull; Authenticated & anonymous InnerTube sessions<br />&bull; Home feeds, search, channels, playlists, watch streams, captions |
-| **2** | **Media Engine** | `src/player/mod.rs` | &bull; `libmpv` software render context (`bgra` &rarr; `RenderImage`)<br />&bull; Local byte-range HTTP proxy, HLS live playback, audio-sync gating |
-| **3** | **Auth & Persistence** | `src/auth/mod.rs` | &bull; WebKit2GTK YouTube sign-in & multi-account switching<br />&bull; Cookie, cached avatar, settings, and download metadata storage |
-| **4** | **GPUI Interface** | `src/app/` | &bull; Reactive `YouTubeApp` state, watch layout, downloads manager<br />&bull; Spring animations, quick search, miniplayer, swipe navigation |
-
-```text
-src/
-├── main.rs              App bootstrap, embedded SVG asset loader, Tokio runtime, window setup
-├── auth/mod.rs          WebKit2GTK sign-in flow, multi-account store, cookie & avatar cache
-├── youtube/mod.rs       InnerTube client (home, channels, playlists, streams, HLS live, captions)
-├── player/mod.rs        libmpv FFI wrapper, render context, BGRA frame buffer, local HTTP proxy
-└── app/
-    ├── mod.rs           YouTubeApp state, navigation history, sidebars, channels, settings, miniplayer
-    ├── cards.rs         Logo, grid video cards, compact rows, avatars, LIVE badges, skeleton loaders
-    ├── watch.rs         Watch page, player viewport, controls, YouTube loading ring, metadata, comments
-    ├── downloads.rs     Download modal, pause/resume downloader, local media library & playback
-    └── swipe_cue.rs     Two-finger swipe tracker, edge arrow cue, and icon spring pop helper
-```
-
----
-
-## Core Capabilities
-
-### 1. Personalized Feeds, Channels & Infinite Scroll
-* **Fresh Randomized Home Feed**: Fetches fresh recommendations and continuation pages from your logged-in YouTube account on launch and refresh (`Ctrl+R`), with server-provided category chips and endless scrolling.
-* **YouTube-Style Channel Pages**: Clicking any channel avatar on the home feed or watch page opens its dedicated Channel screen featuring its banner, avatar, handle, subscriber/video counts, expandable description, Subscribe toggle, and infinite-scroll Videos grid.
-* **Playlists & History**: Browse your logged-in account playlists with cached thumbnails, save or create playlists directly from the Watch bar or right-click context menu, and revisit session watch history.
-
-### 2. Native `libmpv` Player & Live Stream Support
-* **Fast-Start Stream Playback**: Resolves playable streams immediately while metadata, comments, and Up Next load in parallel, rendering live video frames as soon as they decode.
-* **Audio-Sync Protection**: Keeps audio muted until decoded video frames and healthy buffer-ahead are ready, preventing audio from playing ahead of buffered video or during seeks.
-* **HLS Live Streams & `LIVE` Indicators**: Resolves `.m3u8` HLS manifests for active live broadcasts (`IOS` / `VISIONOS` / `WEB` fallback) and displays red `LIVE` badges on Home Feed, Up Next, and player controls.
-* **Quality, Speed, Audio & Subtitles**: Selectable resolutions (with adaptive Auto quality cooldown), `default > app language` audio track selection, playback speed controls, live `json3` captions with customizable font size/background/position, theater mode, and fullscreen.
-
-### 3. Downloads & Offline Library
-* **Quality & Track Selection**: Download videos with selectable video quality, audio track, and optional subtitle inclusion.
-* **Pause / Resume & Persistent Queue**: Pause ongoing downloads, resume them across app restarts, track active download counts via the sidebar badge, and play or delete downloaded media right from the Downloads screen.
-
-### 4. Draggable & Resizable Miniplayer
-* **Seamless Continuity**: Navigating away from a playing video drops it into a floating, resizable miniplayer with play/pause, seek, expand, and close controls.
-* **Edge Snapping**: Releasing a drag smoothly snaps the miniplayer to the nearest horizontal edge so it stays out of the center.
-
-### 5. Search, Voice Input & Motion Polish
-* **Quick Search (`Ctrl+K`)**: Debounced live search modal accessible from anywhere, with configurable Solid, Translucent, or Blurred appearance.
-* **Local Voice Search**: Optional microphone recording with local speech transcription (`whisper-cli` / `vosk-transcriber` on `PATH`).
-* **Spring Animations & Gestures**: Smooth collapsible sidebar (with **Attached** left-edge or **Detached** centered style), notifications drawer, two-finger touchpad back/forward swipe with edge cue, and adjustable UI scale.
-
-> [!TIP]
-> **Power User Navigation:** Use `Ctrl+K` from any screen to jump straight to a video via Quick Search, or `Ctrl+R` to refresh your homepage recommendations with unseen videos prioritized at the top.
-
----
-
 ## Get Started
 
 ### Quick Interactive Installer (Install / Update / Uninstall)
@@ -185,6 +127,64 @@ cargo test
 ```
 
 </details>
+
+---
+
+## Architecture
+
+RustyTube separates API resolution, hardware/software media decoding, and GPU UI rendering across four focused modules:
+
+| Layer | Module | Mechanism | Responsibilities |
+| :---: | :--- | :--- | :--- |
+| **1** | **InnerTube Service** | `src/youtube/mod.rs` | &bull; Authenticated & anonymous InnerTube sessions<br />&bull; Home feeds, search, channels, playlists, watch streams, captions |
+| **2** | **Media Engine** | `src/player/mod.rs` | &bull; `libmpv` software render context (`bgra` &rarr; `RenderImage`)<br />&bull; Local byte-range HTTP proxy, HLS live playback, audio-sync gating |
+| **3** | **Auth & Persistence** | `src/auth/mod.rs` | &bull; WebKit2GTK YouTube sign-in & multi-account switching<br />&bull; Cookie, cached avatar, settings, and download metadata storage |
+| **4** | **GPUI Interface** | `src/app/` | &bull; Reactive `YouTubeApp` state, watch layout, downloads manager<br />&bull; Spring animations, quick search, miniplayer, swipe navigation |
+
+```text
+src/
+├── main.rs              App bootstrap, embedded SVG asset loader, Tokio runtime, window setup
+├── auth/mod.rs          WebKit2GTK sign-in flow, multi-account store, cookie & avatar cache
+├── youtube/mod.rs       InnerTube client (home, channels, playlists, streams, HLS live, captions)
+├── player/mod.rs        libmpv FFI wrapper, render context, BGRA frame buffer, local HTTP proxy
+└── app/
+    ├── mod.rs           YouTubeApp state, navigation history, sidebars, channels, settings, miniplayer
+    ├── cards.rs         Logo, grid video cards, compact rows, avatars, LIVE badges, skeleton loaders
+    ├── watch.rs         Watch page, player viewport, controls, YouTube loading ring, metadata, comments
+    ├── downloads.rs     Download modal, pause/resume downloader, local media library & playback
+    └── swipe_cue.rs     Two-finger swipe tracker, edge arrow cue, and icon spring pop helper
+```
+
+---
+
+## Core Capabilities
+
+### 1. Personalized Feeds, Channels & Infinite Scroll
+* **Fresh Randomized Home Feed**: Fetches fresh recommendations and continuation pages from your logged-in YouTube account on launch and refresh (`Ctrl+R`), with server-provided category chips and endless scrolling.
+* **YouTube-Style Channel Pages**: Clicking any channel avatar on the home feed or watch page opens its dedicated Channel screen featuring its banner, avatar, handle, subscriber/video counts, expandable description, Subscribe toggle, and infinite-scroll Videos grid.
+* **Playlists & History**: Browse your logged-in account playlists with cached thumbnails, save or create playlists directly from the Watch bar or right-click context menu, and revisit session watch history.
+
+### 2. Native `libmpv` Player & Live Stream Support
+* **Fast-Start Stream Playback**: Resolves playable streams immediately while metadata, comments, and Up Next load in parallel, rendering live video frames as soon as they decode.
+* **Audio-Sync Protection**: Keeps audio muted until decoded video frames and healthy buffer-ahead are ready, preventing audio from playing ahead of buffered video or during seeks.
+* **HLS Live Streams & `LIVE` Indicators**: Resolves `.m3u8` HLS manifests for active live broadcasts (`IOS` / `VISIONOS` / `WEB` fallback) and displays red `LIVE` badges on Home Feed, Up Next, and player controls.
+* **Quality, Speed, Audio & Subtitles**: Selectable resolutions (with adaptive Auto quality cooldown), `default > app language` audio track selection, playback speed controls, live `json3` captions with customizable font size/background/position, theater mode, and fullscreen.
+
+### 3. Downloads & Offline Library
+* **Quality & Track Selection**: Download videos with selectable video quality, audio track, and optional subtitle inclusion.
+* **Pause / Resume & Persistent Queue**: Pause ongoing downloads, resume them across app restarts, track active download counts via the sidebar badge, and play or delete downloaded media right from the Downloads screen.
+
+### 4. Draggable & Resizable Miniplayer
+* **Seamless Continuity**: Navigating away from a playing video drops it into a floating, resizable miniplayer with play/pause, seek, expand, and close controls.
+* **Edge Snapping**: Releasing a drag smoothly snaps the miniplayer to the nearest horizontal edge so it stays out of the center.
+
+### 5. Search, Voice Input & Motion Polish
+* **Quick Search (`Ctrl+K`)**: Debounced live search modal accessible from anywhere, with configurable Solid, Translucent, or Blurred appearance.
+* **Local Voice Search**: Optional microphone recording with local speech transcription (`whisper-cli` / `vosk-transcriber` on `PATH`).
+* **Spring Animations & Gestures**: Smooth collapsible sidebar (with **Attached** left-edge or **Detached** centered style), notifications drawer, two-finger touchpad back/forward swipe with edge cue, and adjustable UI scale.
+
+> [!TIP]
+> **Power User Navigation:** Use `Ctrl+K` from any screen to jump straight to a video via Quick Search, or `Ctrl+R` to refresh your homepage recommendations with unseen videos prioritized at the top.
 
 ---
 
