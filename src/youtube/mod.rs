@@ -1589,10 +1589,19 @@ impl YouTubeService {
             // Verify top playable stream is reachable (200/206); if 403, refresh via fallback clients/yt-dlp before returning
             let top_ok = if let Some(cand) = stream_options
                 .iter()
-                .find(|o| o.height <= 720)
+                .find(|o| o.height <= 360)
+                .or_else(|| stream_options.iter().find(|o| o.height <= 720))
                 .or_else(|| stream_options.first())
             {
-                verify_stream_url(&self.http, &cand.url).await
+                let v_ok = verify_stream_url(&self.http, &cand.url).await;
+                let a_ok = if cand.is_muxed {
+                    true
+                } else if let Some(ref au) = audio_url {
+                    verify_stream_url(&self.http, au).await
+                } else {
+                    true
+                };
+                v_ok && a_ok
             } else {
                 false
             };

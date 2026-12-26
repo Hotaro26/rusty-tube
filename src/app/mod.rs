@@ -3468,7 +3468,8 @@ impl YouTubeApp {
     pub fn build_diagnostics_report(&self) -> String {
         let logs = crate::captured_logs();
         format!(
-            "RustyTube Diagnostics Report\nVersion: v0.1.5\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\n\n--- Logs ---\n{}\n",
+            "RustyTube Diagnostics Report\nVersion: v{}\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\n\n--- Logs ---\n{}\n",
+            env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.default_quality_pref,
