@@ -845,7 +845,7 @@ impl YouTubeApp {
                 };
 
                 let finished = this
-                    .update_in(cx, |app, window, cx| {
+                    .update_in(cx, |app, _window, cx| {
                         let Some(entry) = app.downloads.iter_mut().find(|d| d.id == poll_id) else {
                             return true;
                         };

@@ -501,6 +501,13 @@ impl YouTubeApp {
         let seek_bounds_cell = std::rc::Rc::new(std::cell::Cell::new((0.0_f32, 1.0_f32)));
         let seek_bounds_canvas = seek_bounds_cell.clone();
         let seek_bounds_down = seek_bounds_cell.clone();
+        let seek_bounds_move = seek_bounds_cell.clone();
+        let chapters = parse_video_chapters(&watch.detail.description);
+        let active_hover_frac = if self.is_seeking {
+            self.seek_preview_frac
+        } else {
+            self.seek_hover_frac
+        };
         let sidebar_w: f32 = if is_fullscreen {
             0.0
         } else if self.sidebar_collapsed {
@@ -674,7 +681,12 @@ impl YouTubeApp {
                     let (cat_label, hex_color) = sponsor_category_meta(&notice.category);
                     let start_str = format_duration(notice.start_secs);
                     let end_str = format_duration(notice.end_secs);
-                    let undo_secs = notice.start_secs;
+                    let is_manual = notice.is_manual;
+                    let target_secs = if is_manual {
+                        notice.end_secs
+                    } else {
+                        notice.start_secs
+                    };
                     this.child(
                         div()
                             .id("sponsorblock-skip-popup")
@@ -708,7 +720,11 @@ impl YouTubeApp {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(ctrl_fg)
-                                    .child(format!("Skipped {cat_label} ({start_str} → {end_str})")),
+                                    .child(if is_manual {
+                                        format!("{cat_label} ({start_str} → {end_str})")
+                                    } else {
+                                        format!("Skipped {cat_label} ({start_str} → {end_str})")
+                                    }),
                             )
                             .child(
                                 div()
@@ -723,11 +739,11 @@ impl YouTubeApp {
                                     .font_semibold()
                                     .text_color(ctrl_fg)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.player.seek(undo_secs);
+                                        this.player.seek(target_secs);
                                         this.sponsor_skip_notice = None;
                                         cx.notify();
                                     }))
-                                    .child("Undo"),
+                                    .child(if is_manual { "Skip" } else { "Undo" }),
                             ),
                     )
                 },
@@ -788,12 +804,63 @@ impl YouTubeApp {
                             .w_full()
                             .py_1p5()
                             .cursor_pointer()
-                            .on_hover(move |h, _, cx| {
+                            .on_hover(cx.listener(move |this, h, _, cx| {
                                 seek_hovered.update(cx, |v, cx| {
                                     *v = *h;
                                     cx.notify();
                                 });
-                            })
+                                if !*h {
+                                    this.seek_hover_frac = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                                let (left, width) = seek_bounds_move.get();
+                                let (eff_left, eff_width) = if width > 4.0 {
+                                    (left, width)
+                                } else {
+                                    (bar_left, bar_width)
+                                };
+                                let move_x: f32 = ev.position.x.into();
+                                let frac = ((move_x - eff_left) / eff_width.max(1.0)).clamp(0.0, 1.0);
+                                this.seek_hover_frac = Some(frac);
+                                cx.notify();
+                            }))
+                            .when_some(
+                                active_hover_frac.filter(|_| dur_secs > 0.0 && !is_live),
+                                |track, frac| {
+                                    let hover_secs = dur_secs * (frac as f64);
+                                    let hover_time = format_duration(hover_secs);
+                                    let chap_title = chapters
+                                        .iter()
+                                        .rfind(|(s, _)| hover_secs >= *s)
+                                        .map(|(_, t)| t.clone());
+                                    let label = if let Some(t) = chap_title {
+                                        format!("{hover_time} · {t}")
+                                    } else {
+                                        hover_time
+                                    };
+                                    let px_left = (frac * (player_width - 28.0) - 48.0)
+                                        .clamp(0.0, (player_width - 140.0).max(0.0));
+                                    track.child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(18.))
+                                            .left(px(px_left))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .bg(rgb(0x141418).opacity(0.9))
+                                            .border_1()
+                                            .border_color(rgb(0xffffff).opacity(0.14))
+                                            .shadow_md()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(rgb(0xffffff))
+                                            .child(label),
+                                    )
+                                },
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
@@ -852,8 +919,33 @@ impl YouTubeApp {
                                             .w(gpui_kit::relative(progress))
                                             .bg(rgb(0xff0033)),
                                     )
+                                    .when(dur_secs > 0.0 && !is_live && !chapters.is_empty(), |bar| {
+                                        bar.children(chapters.iter().filter_map(|(start_s, _)| {
+                                            if *start_s <= 0.5 || *start_s >= dur_secs {
+                                                return None;
+                                            }
+                                            let f = (*start_s / dur_secs).clamp(0.0, 1.0) as f32;
+                                            Some(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .h_full()
+                                                    .w(px(2.))
+                                                    .left(gpui_kit::relative(f))
+                                                    .bg(rgb(0x000000).opacity(0.75)),
+                                            )
+                                        }))
+                                    })
                                     .when(self.sponsorblock_enabled && dur_secs > 0.0 && !is_live, |bar| {
                                         bar.children(self.sponsor_segments.iter().filter_map(|seg| {
+                                            let mode = self
+                                                .sponsorblock_categories
+                                                .get(&seg.category)
+                                                .map(String::as_str)
+                                                .unwrap_or("auto");
+                                            if mode == "off" {
+                                                return None;
+                                            }
                                             let start_frac = (seg.start_secs / dur_secs).clamp(0.0, 1.0) as f32;
                                             let end_frac = (seg.end_secs / dur_secs).clamp(0.0, 1.0) as f32;
                                             let width_frac = (end_frac - start_frac).max(0.004);
@@ -1946,7 +2038,63 @@ impl YouTubeApp {
                                 )
                         })
                         .when(self.description_expanded, |this| {
-                            this.child(
+                            let chapters = parse_video_chapters(&detail.description);
+                            this.when(!chapters.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .pb_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Chapters"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(chapters.into_iter().enumerate().map(|(ci, (start_s, title))| {
+                                                    let ts = format_duration(start_s);
+                                                    div()
+                                                        .id(SharedString::from(format!("desc-chapter-{ci}")))
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(cx.theme().secondary)
+                                                        .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.player.seek(start_s);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .text_color(cx.theme().primary)
+                                                                .child(ts),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child(title),
+                                                        )
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
                                 div()
                                     .text_sm()
                                     .text_color(cx.theme().foreground)
@@ -3077,6 +3225,72 @@ where
             s.child(div().text_xs().text_color(rgb(0xff0033)).child("●"))
         })
         .into_any_element()
+}
+
+pub(crate) fn parse_video_chapters(description: &str) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    for line in description.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut found: Option<(f64, String)> = None;
+        for (idx, _) in trimmed.match_indices(':') {
+            if idx == 0 {
+                continue;
+            }
+            let prefix = &trimmed[..idx];
+            let start = prefix
+                .rfind(|c: char| !c.is_ascii_digit())
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let candidate_prefix = &trimmed[start..];
+            let end = candidate_prefix
+                .find(|c: char| !c.is_ascii_digit() && c != ':')
+                .unwrap_or(candidate_prefix.len());
+            let ts_str = &candidate_prefix[..end];
+            let parts: Vec<&str> = ts_str.split(':').collect();
+            if !(parts.len() == 2 || parts.len() == 3) {
+                continue;
+            }
+            let nums: Option<Vec<u64>> = parts.iter().map(|p| p.parse::<u64>().ok()).collect();
+            let Some(nums) = nums else {
+                continue;
+            };
+            let secs = if nums.len() == 2 {
+                if nums[1] >= 60 {
+                    continue;
+                }
+                (nums[0] * 60 + nums[1]) as f64
+            } else {
+                if nums[1] >= 60 || nums[2] >= 60 {
+                    continue;
+                }
+                (nums[0] * 3600 + nums[1] * 60 + nums[2]) as f64
+            };
+            let before = trimmed[..start].trim_matches(|c: char| matches!(c, '[' | '(' | '-' | '•' | ' '));
+            let after = trimmed[start + end..]
+                .trim_matches(|c: char| matches!(c, ']' | ')' | '-' | ':' | '•' | ' '));
+            let title = if !after.is_empty() {
+                after.to_string()
+            } else if !before.is_empty() {
+                before.to_string()
+            } else {
+                format!("Chapter {}", out.len() + 1)
+            };
+            found = Some((secs, title));
+            break;
+        }
+        if let Some(c) = found {
+            out.push(c);
+        }
+    }
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    out.dedup_by(|a, b| (a.0 - b.0).abs() < 0.5);
+    out
 }
 
 pub(crate) fn sponsor_category_meta(category: &str) -> (&'static str, u32) {

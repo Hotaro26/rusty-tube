@@ -9599,6 +9599,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "whisper-rs",
+ "windows-sys 0.61.2",
  "zbus 5.19.0",
 ]
 

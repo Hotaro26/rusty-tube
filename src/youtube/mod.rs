@@ -4,7 +4,7 @@ use smallvec::smallvec;
 use image::Frame;
 use innertube_rs::{
     FormatFilter, FormatType, GetVideoInfoOptions, HomeFeed, Innertube, QualityPreference,
-    SearchResultItem, SessionOptions,
+    SearchResultItem, Session, SessionOptions,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -374,16 +374,37 @@ impl YouTubeService {
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let is_signed_in = cookie_lock.read().await.is_some();
-            if fresh && is_signed_in {
-                let mut guard = client_lock.write().await;
-                *guard = None;
-            }
-            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let feed: HomeFeed = yt
-                .get_home_feed(params.as_deref())
-                .await
-                .unwrap_or_default();
+            let cookie = cookie_lock.read().await.clone();
+            let is_signed_in = cookie.is_some();
+            let existing_yt = if !fresh {
+                client_lock.read().await.clone()
+            } else {
+                None
+            };
+
+            // Cold-start & fresh refresh: use a lightweight Session without Player::create (skips player.js).
+            let light_session = if existing_yt.is_none() {
+                Some(
+                    Session::create(SessionOptions {
+                        cookie,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to initialize InnerTube session: {e}"))?,
+                )
+            } else {
+                None
+            };
+
+            let feed: HomeFeed = if let Some(yt) = &existing_yt {
+                yt.get_home_feed(params.as_deref()).await.unwrap_or_default()
+            } else if let Some(session) = &light_session {
+                innertube_rs::endpoints::feed::get_home_feed(session, params.as_deref())
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HomeFeed::default()
+            };
 
             let mut chips: Vec<CategoryChip> = feed
                 .filter_chips
@@ -431,7 +452,15 @@ impl YouTubeService {
 
             if fresh && params.is_none() {
                 if let Some(tok) = continuation_token.clone() {
-                    if let Ok(page2) = yt.get_home_feed_continuation(&tok).await {
+                    let page2_res = if let Some(yt) = &existing_yt {
+                        yt.get_home_feed_continuation(&tok).await
+                    } else if let Some(session) = &light_session {
+                        innertube_rs::endpoints::feed::get_home_feed_continuation(session, &tok)
+                            .await
+                    } else {
+                        Err(innertube_rs::InnertubeError::Other("no session".into()))
+                    };
+                    if let Ok(page2) = page2_res {
                         continuation_token = page2.continuation_token;
                         let mut seen: std::collections::HashSet<String> =
                             videos.iter().map(|v| v.video_id.clone()).collect();
@@ -478,7 +507,8 @@ impl YouTubeService {
             // Unauthenticated YouTube home feed often returns 0 videos;
             // fall back to Trending (using server-provided Trending tabs as chips).
             if videos.is_empty() && params.is_none() {
-                if let Ok(trending) = yt.get_trending(None).await {
+                if let Ok(yt) = Self::innertube(&client_lock, &cookie_lock).await {
+                    if let Ok(trending) = yt.get_trending(None).await {
                     if chips.is_empty() {
                         chips = trending
                             .tabs
@@ -520,11 +550,13 @@ impl YouTubeService {
                             is_live: v.is_live,
                         })
                         .collect();
+                    }
                 }
             }
 
             if videos.is_empty() && params.is_none() {
-                if let Ok(results) = yt.search("popular videos", None).await {
+                if let Ok(yt) = Self::innertube(&client_lock, &cookie_lock).await {
+                    if let Ok(results) = yt.search("popular videos", None).await {
                     videos = results
                         .items
                         .into_iter()
@@ -548,6 +580,7 @@ impl YouTubeService {
                             _ => None,
                         })
                         .collect();
+                    }
                 }
             }
 

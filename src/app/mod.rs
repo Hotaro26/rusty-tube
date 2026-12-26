@@ -75,6 +75,7 @@ pub struct SponsorSkipNotice {
     pub category: String,
     pub start_secs: f64,
     pub end_secs: f64,
+    pub is_manual: bool,
     pub shown_at: std::time::Instant,
 }
 
@@ -367,6 +368,7 @@ pub struct YouTubeApp {
     pub video_progress: HashMap<String, f64>,
     last_progress_save: std::time::Instant,
     pub sponsorblock_enabled: bool,
+    pub sponsorblock_categories: HashMap<String, String>,
     pub sponsor_segments: Vec<crate::youtube::SponsorSegment>,
     pub skipped_sponsor_uuids: HashSet<String>,
     pub sponsor_skip_notice: Option<SponsorSkipNotice>,
@@ -379,6 +381,7 @@ pub struct YouTubeApp {
 
     is_seeking: bool,
     pub seek_preview_frac: Option<f32>,
+    pub seek_hover_frac: Option<f32>,
     pub seek_bar_bounds: Option<(f32, f32)>,
     pub seek_dur_secs: f64,
     last_frame_seq: u64,
@@ -524,7 +527,6 @@ impl YouTubeApp {
                         });
                     }));
                 }
-                _ => {}
             }
         });
 
@@ -853,6 +855,7 @@ impl YouTubeApp {
             video_progress: load_video_progress(),
             last_progress_save: std::time::Instant::now(),
             sponsorblock_enabled: load_saved_bool("sponsorblock_enabled", true),
+            sponsorblock_categories: load_sponsorblock_categories(),
             sponsor_segments: Vec::new(),
             skipped_sponsor_uuids: HashSet::new(),
             sponsor_skip_notice: None,
@@ -864,6 +867,7 @@ impl YouTubeApp {
             next_toast_id: 1,
             is_seeking: false,
             seek_preview_frac: None,
+            seek_hover_frac: None,
             seek_bar_bounds: None,
             seek_dur_secs: 0.0,
             last_frame_seq: 0,
@@ -990,6 +994,42 @@ impl YouTubeApp {
         self.player.stop();
     }
 
+    pub fn handle_tray_media_action(
+        &mut self,
+        action: crate::tray::TrayAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::tray::TrayAction::Play => self.player.set_paused(false),
+            crate::tray::TrayAction::Pause => self.player.set_paused(true),
+            crate::tray::TrayAction::PlayPause => self.player.toggle_play(),
+            crate::tray::TrayAction::Stop => self.player.stop(),
+            crate::tray::TrayAction::SeekDelta(delta) => {
+                let pos = self.player.snapshot().position_secs;
+                self.player.seek((pos + delta).max(0.0));
+            }
+            crate::tray::TrayAction::SetPositionSecs(pos) => {
+                self.player.seek(pos.max(0.0));
+            }
+            crate::tray::TrayAction::Next => {
+                if let Some(w) = window {
+                    let next = if !self.play_next_queue.is_empty() {
+                        Some(self.play_next_queue.remove(0))
+                    } else {
+                        self.watch_data
+                            .as_ref()
+                            .and_then(|d| d.related_videos.first().cloned())
+                    };
+                    if let Some(v) = next {
+                        self.open_video(v, w, cx);
+                    }
+                }
+            }
+            crate::tray::TrayAction::Show | crate::tray::TrayAction::Quit => {}
+        }
+    }
+
     fn spawn_player_poll_task(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
             loop {
@@ -1090,18 +1130,33 @@ impl YouTubeApp {
                                 .sponsor_segments
                                 .iter()
                                 .find(|s| {
-                                    !app.skipped_sponsor_uuids.contains(&s.uuid)
+                                    let mode = app
+                                        .sponsorblock_categories
+                                        .get(&s.category)
+                                        .map(String::as_str)
+                                        .unwrap_or("auto");
+                                    (mode == "auto" || mode == "manual")
+                                        && !app.skipped_sponsor_uuids.contains(&s.uuid)
                                         && snap.position_secs >= s.start_secs
                                         && snap.position_secs < (s.end_secs - 0.35).max(s.start_secs)
                                 })
                                 .cloned()
                             {
+                                let mode = app
+                                    .sponsorblock_categories
+                                    .get(&seg.category)
+                                    .map(String::as_str)
+                                    .unwrap_or("auto");
                                 app.skipped_sponsor_uuids.insert(seg.uuid.clone());
-                                app.player.seek(seg.end_secs);
+                                let is_manual = mode == "manual";
+                                if !is_manual {
+                                    app.player.seek(seg.end_secs);
+                                }
                                 app.sponsor_skip_notice = Some(SponsorSkipNotice {
                                     category: seg.category,
                                     start_secs: seg.start_secs,
                                     end_secs: seg.end_secs,
+                                    is_manual,
                                     shown_at: std::time::Instant::now(),
                                 });
                                 sponsor_changed = true;
@@ -1129,6 +1184,44 @@ impl YouTubeApp {
                             if pos_tenths > 0 {
                                 app.record_current_playback_progress(false);
                             }
+                            let mpris_title = app
+                                .watch_data
+                                .as_ref()
+                                .map(|d| d.detail.title.clone())
+                                .or_else(|| app.miniplayer_video.as_ref().map(|v| v.title.clone()))
+                                .unwrap_or_default();
+                            let mpris_artist = app
+                                .watch_data
+                                .as_ref()
+                                .map(|d| d.detail.author.clone())
+                                .or_else(|| app.miniplayer_video.as_ref().map(|v| v.author.clone()))
+                                .unwrap_or_default();
+                            let mpris_art = app
+                                .watch_thumbnail_url
+                                .clone()
+                                .or_else(|| {
+                                    app.miniplayer_video
+                                        .as_ref()
+                                        .and_then(|v| v.thumbnail_url.clone())
+                                })
+                                .unwrap_or_default();
+                            let mpris_vid = app
+                                .watch_data
+                                .as_ref()
+                                .map(|d| d.detail.video_id.clone())
+                                .or_else(|| app.miniplayer_video.as_ref().map(|v| v.video_id.clone()))
+                                .unwrap_or_default();
+                            crate::tray::update_mpris_state(crate::tray::MprisState {
+                                title: mpris_title,
+                                artist: mpris_artist,
+                                art_url: mpris_art,
+                                video_id: mpris_vid,
+                                is_playing: snap.is_playing,
+                                has_track: app.watch_data.is_some()
+                                    || app.miniplayer_video.is_some(),
+                                duration_secs: snap.duration_secs,
+                                position_secs: snap.position_secs,
+                            });
                             cx.notify();
                         }
                     })
@@ -2987,6 +3080,9 @@ impl YouTubeApp {
         self.sponsor_segments.clear();
         self.skipped_sponsor_uuids.clear();
         self.sponsor_skip_notice = None;
+        self.is_seeking = false;
+        self.seek_preview_frac = None;
+        self.seek_hover_frac = None;
 
         if summary.thumbnail_url.is_none() && !video_id.is_empty() {
             summary.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -7020,7 +7116,7 @@ impl YouTubeApp {
     pub fn add_to_play_next(
         &mut self,
         video: VideoSummary,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.play_next_queue
@@ -7214,7 +7310,7 @@ impl YouTubeApp {
                             .rounded(px(9.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.video_context_menu = None;
                                 let url = format!("https://www.youtube.com/watch?v={v_copy}");
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
@@ -7386,7 +7482,7 @@ impl YouTubeApp {
             let res = cx
                 .background_spawn(async move { yt.create_playlist_with_video_blocking(t, video_id) })
                 .await;
-            this.update_in(cx, |app, window, cx| {
+            this.update_in(cx, |app, _window, cx| {
                 app.saving_playlist = false;
                 match res {
                     Ok(new_id) => {
@@ -8751,6 +8847,45 @@ impl YouTubeApp {
                                 )
                                 .description("Choose where live subtitles appear on the video player."),
                             ),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("SponsorBlock Categories")
+                            .items(SPONSORBLOCK_CATEGORY_KEYS.iter().map(|&(cat_key, cat_label)| {
+                                let r = app_entity.clone();
+                                let w = app_entity.clone();
+                                SettingItem::new(
+                                    cat_label,
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("auto".into(), "Auto-skip".into()),
+                                            ("manual".into(), "Manual skip button".into()),
+                                            ("marker".into(), "Timeline marker only".into()),
+                                            ("off".into(), "Off".into()),
+                                        ],
+                                        move |cx| {
+                                            r.read(cx)
+                                                .sponsorblock_categories
+                                                .get(cat_key)
+                                                .cloned()
+                                                .unwrap_or_else(|| "auto".to_string())
+                                                .into()
+                                        },
+                                        move |val, cx| {
+                                            save_string_setting(
+                                                &format!("sponsorblock_cat_{cat_key}"),
+                                                val.as_ref(),
+                                            );
+                                            w.update(cx, |this, cx| {
+                                                this.sponsorblock_categories
+                                                    .insert(cat_key.to_string(), val.to_string());
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("auto"),
+                                )
+                            })),
                     ),
                 SettingPage::new("Home Feed")
                     .icon(LucideIcon::House)
@@ -11238,6 +11373,26 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
         Ok(())
     }
+}
+
+const SPONSORBLOCK_CATEGORY_KEYS: &[(&str, &str)] = &[
+    ("sponsor", "Sponsor"),
+    ("selfpromo", "Self-Promotion"),
+    ("interaction", "Interaction Reminder"),
+    ("intro", "Intro"),
+    ("outro", "Outro"),
+    ("preview", "Preview / Recap"),
+    ("music_offtopic", "Non-Music Section"),
+    ("filler", "Filler / Tangent"),
+];
+
+fn load_sponsorblock_categories() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for &(key, _) in SPONSORBLOCK_CATEGORY_KEYS {
+        let mode = load_saved_string(&format!("sponsorblock_cat_{key}"), "auto");
+        map.insert(key.to_string(), mode);
+    }
+    map
 }
 
 fn default_sidebar_order() -> Vec<NavSection> {

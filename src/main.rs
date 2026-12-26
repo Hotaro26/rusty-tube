@@ -136,7 +136,13 @@ fn main() {
 
             cx.set_global(HeldApp(None));
 
-            let open_main_window = |cx: &mut gpui_kit::App| {
+            let open_or_activate_window = |cx: &mut gpui_kit::App| {
+                if let Some(win) = cx.windows().first().cloned() {
+                    let _ = win.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                    return;
+                }
                 let bounds = Bounds::centered(None, Size::new(px(1360.0), px(860.0)), cx);
                 let options = WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -160,7 +166,7 @@ fn main() {
                 .detach_and_log_err(cx);
             };
 
-            open_main_window(cx);
+            open_or_activate_window(cx);
 
             cx.spawn(async move |cx| {
                 loop {
@@ -171,38 +177,7 @@ fn main() {
                         match action {
                             tray::TrayAction::Show => {
                                 let _ = cx.update(|cx| {
-                                    if let Some(win) = cx.windows().first().cloned() {
-                                        let _ = win.update(cx, |_, window, _| {
-                                            window.activate_window();
-                                        });
-                                    } else {
-                                        let bounds = Bounds::centered(
-                                            None,
-                                            Size::new(px(1360.0), px(860.0)),
-                                            cx,
-                                        );
-                                        let options = WindowOptions {
-                                            window_bounds: Some(WindowBounds::Windowed(bounds)),
-                                            app_id: Some("com.hotaro26.rustytube".to_string()),
-                                            icon: load_window_icon(),
-                                            ..Default::default()
-                                        };
-                                        gpui_kit::open_window(options, cx, |window, cx| {
-                                            let existing = cx.global::<HeldApp>().0.clone();
-                                            if let Some(entity) = existing {
-                                                entity.update(cx, |app, cx| {
-                                                    app.attach_window(window, cx);
-                                                });
-                                                entity
-                                            } else {
-                                                let entity =
-                                                    cx.new(|cx| YouTubeApp::new(window, cx));
-                                                cx.set_global(HeldApp(Some(entity.clone())));
-                                                entity
-                                            }
-                                        })
-                                        .detach_and_log_err(cx);
-                                    }
+                                    open_or_activate_window(cx);
                                 });
                             }
                             tray::TrayAction::Quit => {
@@ -216,6 +191,31 @@ fn main() {
                                     cx.quit();
                                 });
                                 return;
+                            }
+                            media_action => {
+                                let _ = cx.update(|cx| {
+                                    if let Some(entity) = cx.global::<HeldApp>().0.clone() {
+                                        if let Some(win) = cx.windows().first().cloned() {
+                                            let _ = win.update(cx, |_, window, cx| {
+                                                entity.update(cx, |app, cx| {
+                                                    app.handle_tray_media_action(
+                                                        media_action,
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                });
+                                            });
+                                        } else {
+                                            entity.update(cx, |app, cx| {
+                                                app.handle_tray_media_action(
+                                                    media_action,
+                                                    None,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }
+                                });
                             }
                         }
                     }

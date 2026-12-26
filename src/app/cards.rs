@@ -1,8 +1,7 @@
 use crate::youtube::VideoSummary;
-use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::{ActiveTheme, Icon, StyledExt as _};
+use gpui_kit::component::{ActiveTheme, StyledExt as _};
 use gpui_kit::{
     AnyElement, Hsla, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
     RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,

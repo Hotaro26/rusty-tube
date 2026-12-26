@@ -67,7 +67,7 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv dylibbundler
           MPV_PREFIX="$(brew --prefix mpv)"
           HB_PREFIX="$(brew --prefix)"
           echo "LIBRARY_PATH=${MPV_PREFIX}/lib:${HB_PREFIX}/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
@@ -162,15 +162,14 @@ jobs:
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 
           MPV_PREFIX="$(brew --prefix mpv)"
-          if compgen -G "${MPV_PREFIX}/lib/libmpv*.dylib" > /dev/null; then
-            cp -L "${MPV_PREFIX}"/lib/libmpv*.dylib "$APP/Contents/Frameworks/" || true
-          fi
+          HB_PREFIX="$(brew --prefix)"
+          dylibbundler -od -b \
+            -x "$APP/Contents/MacOS/youtube-gpui" \
+            -d "$APP/Contents/Frameworks/" \
+            -p "@executable_path/../Frameworks/" \
+            -s "${MPV_PREFIX}/lib" \
+            -s "${HB_PREFIX}/lib" || true
           install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/youtube-gpui" || true
-          MPV_DEP="$(otool -L "$APP/Contents/MacOS/youtube-gpui" | awk '/libmpv/{print $1}' | head -n1)"
-          if [ -n "${MPV_DEP:-}" ]; then
-            MPV_BASE="$(basename "$MPV_DEP")"
-            install_name_tool -change "$MPV_DEP" "@rpath/$MPV_BASE" "$APP/Contents/MacOS/youtube-gpui" || true
-          fi
 
           mkdir -p rustytube.iconset
           for sz in 16 32 128 256 512; do
