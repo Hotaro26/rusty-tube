@@ -3,37 +3,51 @@
 $Repo = "Hotaro26/rusty-tube"
 $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
 $InstallDir = Join-Path $env:LOCALAPPDATA "RustyTube"
+$ExeTarget = Join-Path $InstallDir "youtube-gpui.exe"
 
 function Show-Header {
     Clear-Host
+    $banner = @(
+        "  ____            _       _____      _          ",
+        " |  _ \ _   _ ___| |_ _  |_   _|   _| |__   ___ ",
+        " | |_) | | | / __| __| | | | || | | | '_ \ / _ \",
+        " |  _ <| |_| \__ \ |_| |_| | || |_| | |_) |  __/",
+        " |_| \_\\__,_|___/\__|\__, |_| \__,_|_.__/ \___|",
+        "                      |___/                     "
+    )
     Write-Host ""
-    Write-Host "  ____            _       _____      _          " -ForegroundColor Red
-    Write-Host " |  _ \ _   _ ___| |_ _  |_   _|   _| |__   ___ " -ForegroundColor Red
-    Write-Host " | |_) | | | / __| __| | | | || | | | '_ \ / _ \" -ForegroundColor Red
-    Write-Host " |  _ <| |_| \__ \ |_| |_| | || |_| | |_) |  __/" -ForegroundColor Red
-    Write-Host " |_| \_\\__,_|___/\__|\__, |_| \__,_|_.__/ \___|" -ForegroundColor Red
-    Write-Host "                      |___/                     " -ForegroundColor Red
-    Write-Host "  Developer: Hotaro26  •  https://github.com/$Repo" -ForegroundColor Gray
-    Write-Host "  Desktop Installer • Windows (x86_64)" -ForegroundColor DarkGray
-    Write-Host ""
-    Write-Host "  Use Up/Down (or 1-4) and press Enter:" -ForegroundColor White
+    foreach ($line in $banner) {
+        Write-Host $line -ForegroundColor Red
+        Start-Sleep -Milliseconds 25
+    }
+    $installed = Test-Path $ExeTarget
+    $statusText = if ($installed) { "Installed ($InstallDir)" } else { "Not installed" }
+    $statusColor = if ($installed) { "Green" } else { "DarkGray" }
+
+    Write-Host "  Developer: Hotaro26  •  https://github.com/$Repo" -ForegroundColor White
+    Write-Host -NoNewline "  Desktop Installer • Windows (x86_64) • " -ForegroundColor DarkGray
+    Write-Host $statusText -ForegroundColor $statusColor
     Write-Host ""
 }
 
 function Show-Options {
     param([int]$Selected, [int]$MenuTop)
     $options = @("Install RustyTube", "Update RustyTube", "Uninstall RustyTube", "Exit")
+    $hints = @("Download & install latest release", "Upgrade existing installation", "Remove app & shortcuts", "Quit installer")
     [Console]::SetCursorPosition(0, $MenuTop)
+    Write-Host ("  +----------------------------------------------------+") -ForegroundColor DarkGray
     for ($i = 0; $i -lt $options.Length; $i++) {
         $num = $i + 1
-        $line = if ($i -eq $Selected) { "  > $num) $($options[$i])" } else { "    $num) $($options[$i])" }
-        $padded = $line.PadRight(48)
         if ($i -eq $Selected) {
-            Write-Host $padded -ForegroundColor Red
+            $txt = "  | > $num) $($options[$i]) - $($hints[$i])"
+            Write-Host $txt.PadRight(56) -ForegroundColor Red
         } else {
-            Write-Host $padded -ForegroundColor Gray
+            $txt = "  |   $num) $($options[$i])"
+            Write-Host $txt.PadRight(56) -ForegroundColor Gray
         }
     }
+    Write-Host ("  +----------------------------------------------------+") -ForegroundColor DarkGray
+    Write-Host "  Up/Down or 1-4 to select • Enter to confirm • Q to quit" -ForegroundColor DarkGray
 }
 
 function Choose-Action {
@@ -67,10 +81,35 @@ function Choose-Action {
     }
 }
 
-function Confirm-Action {
-    param([string]$Prompt)
-    $ans = Read-Host "  $Prompt [Y/n]"
-    return ($ans -eq "" -or $ans -match "^[yY]")
+function Confirm-Toggle {
+    param([string]$Title, [string]$YesLabel = "Yes", [string]$NoLabel = "No")
+    $choice = 0
+    $prevCursor = [Console]::CursorVisible
+    try {
+        [Console]::CursorVisible = $false
+        $row = [Console]::CursorTop
+        while ($true) {
+            [Console]::SetCursorPosition(0, $row)
+            Write-Host -NoNewline ("  $Title  ") -ForegroundColor White
+            if ($choice -eq 0) {
+                Write-Host -NoNewline " [v $YesLabel] " -BackgroundColor Green -ForegroundColor Black
+                Write-Host -NoNewline "   $NoLabel   " -ForegroundColor DarkGray
+            } else {
+                Write-Host -NoNewline "   $YesLabel   " -ForegroundColor DarkGray
+                Write-Host -NoNewline " [x $NoLabel] " -BackgroundColor Red -ForegroundColor White
+            }
+            $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            switch ($key.VirtualKeyCode) {
+                37 { $choice = 1 - $choice }
+                39 { $choice = 1 - $choice }
+                89 { Write-Host ""; return $true }
+                78 { Write-Host ""; return $false }
+                13 { Write-Host ""; return ($choice -eq 0) }
+            }
+        }
+    } finally {
+        [Console]::CursorVisible = $prevCursor
+    }
 }
 
 function Add-ToUserPath {
@@ -97,12 +136,14 @@ function Install-Or-Update {
     }
 
     Write-Host ""
-    Write-Host "  Action:  $Mode RustyTube" -ForegroundColor White
-    Write-Host "  Version: $version" -ForegroundColor Green
-    Write-Host "  Path:    $InstallDir" -ForegroundColor Gray
+    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
+    Write-Host "  | Action:  $Mode RustyTube" -ForegroundColor White
+    Write-Host "  | Version: $version" -ForegroundColor Green
+    Write-Host "  | Target:  $InstallDir" -ForegroundColor Gray
+    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
     Write-Host ""
-    if (-not (Confirm-Action "Proceed with $($Mode.ToLower())?")) {
-        Write-Host "  Cancelled."
+    if (-not (Confirm-Toggle -Title "Proceed with $($Mode.ToLower())?" -YesLabel "Confirm" -NoLabel "Cancel")) {
+        Write-Host "  Cancelled." -ForegroundColor DarkGray
         return
     }
 
@@ -114,6 +155,7 @@ function Install-Or-Update {
         Write-Host ""
         Write-Host "  Downloading $version..." -ForegroundColor Cyan
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath
+        Write-Host "  Extracting archive..." -ForegroundColor Cyan
         Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
         $installer = Get-ChildItem -Path $extractDir -Recurse -Filter "install.ps1" | Select-Object -First 1
@@ -124,7 +166,11 @@ function Install-Or-Update {
         }
         Add-ToUserPath -Dir $InstallDir
         Write-Host ""
-        Write-Host "  RustyTube $version installed to $InstallDir!" -ForegroundColor Green
+        Write-Host "  [ok] RustyTube $version installed cleanly to $InstallDir" -ForegroundColor Green
+        Write-Host ""
+        if (Confirm-Toggle -Title "Launch RustyTube now?" -YesLabel "Launch" -NoLabel "Done") {
+            Start-Process -FilePath $ExeTarget -WorkingDirectory $InstallDir
+        }
     } finally {
         Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -132,11 +178,13 @@ function Install-Or-Update {
 
 function Uninstall-RustyTube {
     Write-Host ""
-    Write-Host "  Action: Uninstall RustyTube" -ForegroundColor White
-    Write-Host "  Path:   $InstallDir" -ForegroundColor Gray
+    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
+    Write-Host "  | Action: Uninstall RustyTube" -ForegroundColor White
+    Write-Host "  | Target: $InstallDir" -ForegroundColor Gray
+    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
     Write-Host ""
-    if (-not (Confirm-Action "Proceed with uninstall?")) {
-        Write-Host "  Cancelled."
+    if (-not (Confirm-Toggle -Title "Remove RustyTube from this system?" -YesLabel "Uninstall" -NoLabel "Cancel")) {
+        Write-Host "  Cancelled." -ForegroundColor DarkGray
         return
     }
 
@@ -149,7 +197,7 @@ function Uninstall-RustyTube {
         Remove-Item $InstallDir -Recurse -Force
     }
     Write-Host ""
-    Write-Host "  Uninstalled RustyTube from $InstallDir" -ForegroundColor Green
+    Write-Host "  [ok] Uninstalled RustyTube from $InstallDir" -ForegroundColor Green
 }
 
 $choice = Choose-Action
