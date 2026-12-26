@@ -39,6 +39,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -152,15 +157,28 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           APP="RustyTube.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
           cp "target/${{ matrix.target }}/release/youtube-gpui" "$APP/Contents/MacOS/youtube-gpui"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+
+          MPV_PREFIX="$(brew --prefix mpv)"
+          if compgen -G "${MPV_PREFIX}/lib/libmpv*.dylib" > /dev/null; then
+            cp -L "${MPV_PREFIX}"/lib/libmpv*.dylib "$APP/Contents/Frameworks/" || true
+          fi
+          install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/youtube-gpui" || true
+          MPV_DEP="$(otool -L "$APP/Contents/MacOS/youtube-gpui" | awk '/libmpv/{print $1}' | head -n1)"
+          if [ -n "${MPV_DEP:-}" ]; then
+            MPV_BASE="$(basename "$MPV_DEP")"
+            install_name_tool -change "$MPV_DEP" "@rpath/$MPV_BASE" "$APP/Contents/MacOS/youtube-gpui" || true
+          fi
+
           mkdir -p rustytube.iconset
           for sz in 16 32 128 256 512; do
             sips -z $sz $sz assets/rustytube-512.png --out "rustytube.iconset/icon_${sz}x${sz}.png"
           done
           cp assets/rustytube-512.png "rustytube.iconset/icon_256x256@2x.png"
           iconutil -c icns rustytube.iconset -o "$APP/Contents/Resources/rustytube.icns"
+          codesign --force --deep --sign - "$APP" || true
           ditto -c -k --sequesterRsrc --keepParent "$APP" "rustytube-${{ matrix.platform }}.zip"
 
       - name: Upload release artifacts
