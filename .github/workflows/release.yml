@@ -153,6 +153,8 @@ jobs:
           Copy-Item "assets/rustytube.ico" "$stage/"
           Copy-Item "packaging/windows/install.ps1" "$stage/"
           Copy-Item "packaging/windows/install.bat" "$stage/"
+          Copy-Item "packaging/windows/uninstall.ps1" "$stage/"
+          Copy-Item "packaging/windows/uninstall.bat" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
 
       - name: Package macOS artifact
@@ -184,7 +186,8 @@ jobs:
           mkdir -p "$STAGE_MAC"
           mv "$APP" "$STAGE_MAC/"
           cp packaging/macos/install.sh "$STAGE_MAC/install.sh"
-          chmod +x "$STAGE_MAC/install.sh"
+          cp packaging/macos/uninstall.sh "$STAGE_MAC/uninstall.sh"
+          chmod +x "$STAGE_MAC/install.sh" "$STAGE_MAC/uninstall.sh"
           ditto -c -k --sequesterRsrc --keepParent "$STAGE_MAC" "rustytube-${{ matrix.platform }}.zip"
 
       - name: Upload release artifacts
