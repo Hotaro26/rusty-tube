@@ -509,6 +509,8 @@ fn run_mpv_worker(
         let mut active_seek_target: Option<(f64, std::time::Instant)> = None;
         let mut active_epoch: u64 = 0;
         let mut file_loaded = false;
+        let mut file_loaded_at: Option<std::time::Instant> = None;
+        let mut stall_logged = false;
         let mut user_muted = initial_muted;
         let mut temp_muted_for_frame = false;
         let mut is_live_stream = false;
@@ -526,6 +528,8 @@ fn run_mpv_worker(
                     } => {
                         active_epoch = epoch;
                         file_loaded = false;
+                        file_loaded_at = None;
+                        stall_logged = false;
                         is_live_stream = video_url.contains(".m3u8")
                             || video_url.contains("hls_playlist")
                             || video_url.contains("manifest/hls");
@@ -572,6 +576,8 @@ fn run_mpv_worker(
                     }
                     PlayerCommand::Stop => {
                         file_loaded = false;
+                        file_loaded_at = None;
+                        stall_logged = false;
                         temp_muted_for_frame = false;
                         frames_rendered_since_load = 0;
                         frames_since_unbuffer = 0;
@@ -597,6 +603,8 @@ fn run_mpv_worker(
                     tracing::info!("mpv file loaded");
                     file_loaded = active_epoch == playback_epoch.load(Ordering::Acquire);
                     if file_loaded {
+                        file_loaded_at = Some(std::time::Instant::now());
+                        stall_logged = false;
                         if let Some(audio) = pending_audio_url.take() {
                             run_cmd(mpv, &["audio-add", &audio, "select"]);
                         }
@@ -707,6 +715,31 @@ fn run_mpv_worker(
             let speed = get_prop_double(mpv, "speed").unwrap_or(1.0);
 
             let buffer_ahead = (buffered - pos).max(0.0);
+            let loaded_elapsed = file_loaded_at
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::ZERO);
+            if file_loaded
+                && temp_muted_for_frame
+                && !stall_logged
+                && loaded_elapsed >= Duration::from_secs(4)
+            {
+                stall_logged = true;
+                tracing::warn!(
+                    paused,
+                    paused_for_cache,
+                    seeking,
+                    pos,
+                    dur,
+                    buffered,
+                    buffer_ahead,
+                    frames = frames_rendered_since_load,
+                    frames_since_unbuffer,
+                    "mpv stalled before unmute"
+                );
+                if paused && pending_pause.load(Ordering::Acquire) == -1 {
+                    set_prop_flag(mpv, "pause", false);
+                }
+            }
             if (paused_for_cache || seeking) && file_loaded && !temp_muted_for_frame {
                 tracing::info!(
                     paused_for_cache,
@@ -723,13 +756,18 @@ fn run_mpv_worker(
             } else if temp_muted_for_frame
                 && file_loaded
                 && active_epoch == playback_epoch.load(Ordering::Acquire)
-                && frames_rendered_since_load >= if is_live_stream { 4 } else { 8 }
-                && frames_since_unbuffer >= if is_live_stream { 2 } else { 4 }
-                && !paused_for_cache
-                && !seeking
-                && !paused
-                && (is_live_stream || pos > 0.1)
-                && (is_live_stream || buffer_ahead >= 0.4 || (dur > 0.0 && pos + 0.6 >= dur))
+                && ((frames_rendered_since_load >= if is_live_stream { 4 } else { 8 }
+                    && frames_since_unbuffer >= if is_live_stream { 2 } else { 4 }
+                    && !paused_for_cache
+                    && !seeking
+                    && !paused
+                    && (is_live_stream || pos > 0.1)
+                    && (is_live_stream || buffer_ahead >= 0.4 || (dur > 0.0 && pos + 0.6 >= dur)))
+                    || (loaded_elapsed >= Duration::from_secs(3)
+                        && frames_rendered_since_load >= 1
+                        && !paused_for_cache
+                        && !seeking
+                        && !paused))
             {
                 tracing::info!(
                     pos,
