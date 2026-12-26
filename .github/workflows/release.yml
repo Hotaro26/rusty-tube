@@ -107,7 +107,8 @@ jobs:
           cp packaging/linux/com.hotaro26.rustytube.desktop "$STAGE/"
           cp packaging/linux/install.sh "$STAGE/"
           cp packaging/linux/uninstall.sh "$STAGE/"
-          chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/youtube-gpui"
+          cp packaging/linux/update.sh "$STAGE/"
+          chmod +x "$STAGE/install.sh" "$STAGE/uninstall.sh" "$STAGE/update.sh" "$STAGE/youtube-gpui"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
           APP_VER="$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)"

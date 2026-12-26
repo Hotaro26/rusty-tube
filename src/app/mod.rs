@@ -60,6 +60,16 @@ pub enum NavSection {
 }
 
 #[derive(Clone, Debug)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub has_update: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct GitHubProfile {
     pub login: String,
     pub name: Option<String>,
@@ -257,6 +267,7 @@ pub struct YouTubeApp {
     pub subscriptions_error: Option<String>,
     pub subscriptions_continuation: Option<String>,
     pub subscriptions_scroll_handle: ScrollHandle,
+    pub subscriptions_channels_scroll_handle: ScrollHandle,
     pub subscriptions_show_all_channels: bool,
     pub recently_subscribed_channels: Vec<String>,
     pub seen_subscription_channels: HashSet<String>,
@@ -319,6 +330,13 @@ pub struct YouTubeApp {
     miniplayer_resize_start_w: f32,
     pub github_profile: Option<GitHubProfile>,
     pub github_profile_loading: bool,
+    pub update_info: Option<UpdateInfo>,
+    pub update_checking: bool,
+    pub update_error: Option<String>,
+    pub show_update_modal: bool,
+    pub updating_app: bool,
+    pub video_progress: HashMap<String, f64>,
+    last_progress_save: std::time::Instant,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
 
@@ -578,6 +596,9 @@ impl YouTubeApp {
                             app.last_is_loading = snap.is_loading;
                             app.last_is_playing = snap.is_playing;
                             app.last_has_error = has_error;
+                            if pos_tenths > 0 {
+                                app.record_current_playback_progress(false);
+                            }
                             cx.notify();
                         }
                     })
@@ -759,6 +780,7 @@ impl YouTubeApp {
             subscriptions_error: None,
             subscriptions_continuation: None,
             subscriptions_scroll_handle: ScrollHandle::new(),
+            subscriptions_channels_scroll_handle: ScrollHandle::new(),
             subscriptions_show_all_channels: false,
             recently_subscribed_channels: Vec::new(),
             seen_subscription_channels: HashSet::new(),
@@ -818,6 +840,13 @@ impl YouTubeApp {
             miniplayer_resize_start_w: 340.0,
             github_profile: None,
             github_profile_loading: false,
+            update_info: None,
+            update_checking: false,
+            update_error: None,
+            show_update_modal: false,
+            updating_app: false,
+            video_progress: load_video_progress(),
+            last_progress_save: std::time::Instant::now(),
             toasts: Vec::new(),
             next_toast_id: 1,
             is_seeking: false,
@@ -911,7 +940,222 @@ impl YouTubeApp {
         }
         app.load_home_feed(None, cx);
         app.fetch_github_profile(cx);
+        app.check_for_updates(false, cx);
         app
+    }
+
+    pub fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        if user_initiated {
+            cx.notify();
+        }
+        let yt = self.yt.clone();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        let expected_suffix = expected_platform_asset_suffix();
+        cx.spawn(async move |this, cx| {
+            let res: Result<UpdateInfo, String> = cx
+                .background_spawn(async move {
+                    yt.runtime().block_on(async move {
+                        let client = reqwest::Client::builder()
+                            .user_agent("RustyTube-Updater")
+                            .timeout(std::time::Duration::from_secs(12))
+                            .build()
+                            .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+                        let resp = client
+                            .get("https://api.github.com/repos/Hotaro26/rusty-tube/releases/latest")
+                            .send()
+                            .await
+                            .map_err(|e| format!("Update check failed: {e}"))?;
+                        if !resp.status().is_success() {
+                            return Err(format!("GitHub API returned {}", resp.status()));
+                        }
+                        let text = resp
+                            .text()
+                            .await
+                            .map_err(|e| format!("Failed to read release response: {e}"))?;
+                        let v: serde_json::Value = serde_json::from_str(&text)
+                            .map_err(|e| format!("Invalid release JSON: {e}"))?;
+                        let tag = v
+                            .get("tag_name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .trim_start_matches(['v', 'V'])
+                            .to_string();
+                        let release_url = v
+                            .get("html_url")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("https://github.com/Hotaro26/rusty-tube/releases/latest")
+                            .to_string();
+                        let mut download_url = None;
+                        let mut asset_name = None;
+                        if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
+                            for asset in assets {
+                                let name = asset
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("");
+                                if name.ends_with(expected_suffix) {
+                                    asset_name = Some(name.to_string());
+                                    download_url = asset
+                                        .get("browser_download_url")
+                                        .and_then(|s| s.as_str())
+                                        .map(str::to_string);
+                                    break;
+                                }
+                            }
+                        }
+                        let has_update = !tag.is_empty()
+                            && is_newer_version(&tag, &current_ver)
+                            && download_url.is_some();
+                        Ok(UpdateInfo {
+                            current_version: current_ver,
+                            latest_version: tag,
+                            release_url,
+                            download_url,
+                            asset_name,
+                            has_update,
+                        })
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                app.update_checking = false;
+                match res {
+                    Ok(info) => {
+                        let has_update = info.has_update;
+                        let latest = info.latest_version.clone();
+                        app.update_info = Some(info);
+                        if has_update {
+                            app.show_update_modal = true;
+                        } else if user_initiated {
+                            app.show_toast(
+                                format!("You're on the latest version (v{})", env!("CARGO_PKG_VERSION")),
+                                cx,
+                            );
+                        }
+                        let _ = latest;
+                    }
+                    Err(e) => {
+                        app.update_error = Some(e.clone());
+                        if user_initiated {
+                            app.show_toast(e, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.updating_app {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(info) = &self.update_info {
+                let target = info
+                    .download_url
+                    .as_deref()
+                    .unwrap_or(&info.release_url);
+                let _ = open_url_in_browser(target);
+                self.show_update_modal = false;
+                self.show_toast("Opened latest Windows release download in browser", cx);
+                cx.notify();
+            }
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.updating_app = true;
+            self.show_toast("Updating RustyTube via update.sh…", cx);
+            cx.notify();
+            let yt = self.yt.clone();
+            cx.spawn(async move |this, cx| {
+                let res: Result<String, String> = cx
+                    .background_spawn(async move {
+                        let script_path = find_local_update_script();
+                        if let Some(path) = script_path {
+                            let out = std::process::Command::new("bash")
+                                .arg(&path)
+                                .output()
+                                .map_err(|e| format!("Failed to run update.sh: {e}"))?;
+                            if out.status.success() {
+                                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+                            }
+                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            return Err(if err.is_empty() {
+                                "update.sh failed".to_string()
+                            } else {
+                                err
+                            });
+                        }
+
+                        // Fallback: download update.sh from main branch and run it
+                        let script_bytes = yt
+                            .runtime()
+                            .block_on(async {
+                                let client = reqwest::Client::builder()
+                                    .user_agent("RustyTube-Updater")
+                                    .timeout(std::time::Duration::from_secs(15))
+                                    .build()
+                                    .map_err(|e| e.to_string())?;
+                                let resp = client
+                                    .get("https://raw.githubusercontent.com/Hotaro26/rusty-tube/main/packaging/linux/update.sh")
+                                    .send()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                if !resp.status().is_success() {
+                                    return Err(format!("HTTP {} fetching update.sh", resp.status()));
+                                }
+                                resp.bytes().await.map_err(|e| e.to_string())
+                            })?;
+                        let tmp = std::env::temp_dir().join("rustytube-update.sh");
+                        std::fs::write(&tmp, &script_bytes)
+                            .map_err(|e| format!("Failed to write temp update.sh: {e}"))?;
+                        let out = std::process::Command::new("bash")
+                            .arg(&tmp)
+                            .output()
+                            .map_err(|e| format!("Failed to run update.sh: {e}"))?;
+                        let _ = std::fs::remove_file(&tmp);
+                        if out.status.success() {
+                            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+                        } else {
+                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            Err(if err.is_empty() {
+                                "update.sh failed".to_string()
+                            } else {
+                                err
+                            })
+                        }
+                    })
+                    .await;
+
+                let _ = this.update(cx, |app, cx| {
+                    app.updating_app = false;
+                    match res {
+                        Ok(_) => {
+                            app.show_update_modal = false;
+                            app.show_toast(
+                                "Updated! Restart RustyTube to launch the new version.",
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            app.show_toast(format!("Update failed: {e}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn fetch_github_profile(&mut self, cx: &mut Context<Self>) {
@@ -1699,6 +1943,7 @@ impl YouTubeApp {
     }
 
     fn stop_player_if_away(&mut self) {
+        self.record_current_playback_progress(true);
         self.player_fullscreen = false;
         if matches!(self.route, Route::Watch(_)) {
             if let Some(watch) = &self.watch_data {
@@ -1725,12 +1970,54 @@ impl YouTubeApp {
     }
 
     pub fn close_miniplayer(&mut self, cx: &mut Context<Self>) {
+        self.record_current_playback_progress(true);
         self.player.stop();
         self.miniplayer_active = false;
         self.miniplayer_video = None;
         self.miniplayer_drag_offset = None;
         self.watch_data = None;
         cx.notify();
+    }
+
+    fn saved_resume_position(&self, video_id: &str) -> Option<f64> {
+        self.video_progress
+            .get(video_id)
+            .copied()
+            .filter(|&p| p > 3.0)
+    }
+
+    fn record_current_playback_progress(&mut self, flush_disk: bool) {
+        let active_vid = match &self.route {
+            Route::Watch(vid) => Some(vid.clone()),
+            _ if self.miniplayer_active => {
+                self.miniplayer_video.as_ref().map(|v| v.video_id.clone())
+            }
+            _ => None,
+        };
+        let Some(vid) = active_vid else {
+            return;
+        };
+        if self.watch_data.as_ref().is_some_and(|w| w.detail.is_live) {
+            return;
+        }
+        let snap = self.player.snapshot();
+        if snap.frame.is_none() || snap.is_loading {
+            return;
+        }
+        if snap.duration_secs > 15.0 && snap.position_secs >= snap.duration_secs - 5.0 {
+            if self.video_progress.remove(&vid).is_some() && flush_disk {
+                save_video_progress(&self.video_progress);
+                self.last_progress_save = std::time::Instant::now();
+            }
+            return;
+        }
+        if snap.position_secs > 3.0 {
+            self.video_progress.insert(vid, snap.position_secs);
+            if flush_disk || self.last_progress_save.elapsed() >= Duration::from_secs(5) {
+                save_video_progress(&self.video_progress);
+                self.last_progress_save = std::time::Instant::now();
+            }
+        }
     }
 
     pub fn expand_miniplayer(&mut self, cx: &mut Context<Self>) {
@@ -2363,6 +2650,7 @@ impl YouTubeApp {
         cx: &mut Context<Self>,
     ) {
         let video_id = summary.video_id.clone();
+        self.record_current_playback_progress(true);
         self.player.stop();
         self.play_next_queue.retain(|v| v.video_id != video_id);
         self.miniplayer_active = false;
@@ -2434,7 +2722,12 @@ impl YouTubeApp {
                         app.fast_stream_started = true;
                         app.selected_quality = opt.label.clone();
                         let audio = if opt.is_muxed { None } else { audio_url };
-                        app.player.load(opt.url, audio, None);
+                        let resume = if opt.label.starts_with("Live") {
+                            None
+                        } else {
+                            app.saved_resume_position(&fast_expected)
+                        };
+                        app.player.load(opt.url, audio, resume);
                         cx.notify();
                     }
                 }
@@ -2468,6 +2761,11 @@ impl YouTubeApp {
                         }
 
                         if !app.fast_stream_started {
+                            let resume = if watch.detail.is_live {
+                                None
+                            } else {
+                                app.saved_resume_position(&watch.detail.video_id)
+                            };
                             if let Some(opt) =
                                 pick_stream_for_pref(&watch.stream_options, &app.default_quality_pref)
                                     .cloned()
@@ -2478,10 +2776,10 @@ impl YouTubeApp {
                                 } else {
                                     watch.audio_url.clone()
                                 };
-                                app.player.load(opt.url, audio, None);
+                                app.player.load(opt.url, audio, resume);
                             } else if let Some(url) = &watch.selected_video_url {
                                 app.selected_quality = "Auto".to_string();
-                                app.player.load(url.clone(), watch.audio_url.clone(), None);
+                                app.player.load(url.clone(), watch.audio_url.clone(), resume);
                             }
                         }
                         let app_lang = crate::youtube::detect_app_language();
@@ -2951,7 +3249,12 @@ impl YouTubeApp {
                     if let Some(opt) = pick_stream_for_pref(&options, &pref).cloned() {
                         app.selected_quality = opt.label.clone();
                         let audio = if opt.is_muxed { None } else { audio_url.clone() };
-                        app.player.load(opt.url, audio, None);
+                        let resume = if opt.label.starts_with("Live") {
+                            None
+                        } else {
+                            app.saved_resume_position(&expected_id)
+                        };
+                        app.player.load(opt.url, audio, resume);
                     }
                     if let Some(watch) = &mut app.watch_data {
                         watch.stream_options = options;
@@ -4585,6 +4888,8 @@ impl YouTubeApp {
                     page.child(
                         div()
                             .id("subscriptions-channels-strip")
+                            .track_scroll(&self.subscriptions_channels_scroll_handle)
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .flex()
                             .flex_row()
                             .items_start()
@@ -8557,68 +8862,226 @@ impl YouTubeApp {
                     .description("About RustyTube, contributors, and open-source acknowledgments.")
                     .group(
                         SettingGroup::new()
-                            .item(SettingItem::render(|_, _, cx| {
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_4()
-                                    .py_1()
-                                    .w_full()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(64.))
-                                            .h(px(64.))
-                                            .rounded(px(16.))
-                                            .bg(cx.theme().secondary.opacity(0.65))
-                                            .child(
-                                                gpui_kit::svg()
-                                                    .path("rustytube-logo.svg")
-                                                    .w(px(46.))
-                                                    .h(px(32.))
-                                                    .text_color(cx.theme().foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_lg()
-                                                            .font_bold()
-                                                            .text_color(cx.theme().foreground)
-                                                            .child("RustyTube"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px_2()
-                                                            .py_0p5()
-                                                            .rounded_full()
-                                                            .bg(cx.theme().secondary)
-                                                            .text_xs()
-                                                            .font_medium()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child("v0.1.5"),
-                                                    ),
+                            .item(SettingItem::render({
+                                let pill_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let app = pill_app.read(cx);
+                                    let build_kind = if cfg!(debug_assertions) {
+                                        "Debug"
+                                    } else {
+                                        "Prebuilt"
+                                    };
+                                    let has_update = app.update_info.as_ref().is_some_and(|u| u.has_update);
+                                    let pill_label = if app.update_checking {
+                                        format!("v{} · {} · Checking…", env!("CARGO_PKG_VERSION"), build_kind)
+                                    } else if let Some(ref u) = app.update_info {
+                                        if u.has_update {
+                                            format!(
+                                                "v{} · {} · Update v{} available",
+                                                u.current_version, build_kind, u.latest_version
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child("Native GPU-accelerated YouTube desktop client built in Rust."),
-                                            ),
-                                    )
+                                        } else if !u.latest_version.is_empty() {
+                                            format!("v{} · {} · Up to date", u.current_version, build_kind)
+                                        } else {
+                                            format!("v{} · {}", u.current_version, build_kind)
+                                        }
+                                    } else {
+                                        format!("v{} · {}", env!("CARGO_PKG_VERSION"), build_kind)
+                                    };
+                                    let click_app = pill_app.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_4()
+                                        .py_1()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .w(px(64.))
+                                                .h(px(64.))
+                                                .rounded(px(16.))
+                                                .bg(cx.theme().secondary.opacity(0.65))
+                                                .child(
+                                                    gpui_kit::svg()
+                                                        .path("rustytube-logo.svg")
+                                                        .w(px(46.))
+                                                        .h(px(32.))
+                                                        .text_color(cx.theme().foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_lg()
+                                                                .font_bold()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child("RustyTube"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("about-version-pill")
+                                                                .px_2p5()
+                                                                .py_0p5()
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .bg(if has_update {
+                                                                    cx.theme().primary.opacity(0.18)
+                                                                } else {
+                                                                    cx.theme().secondary
+                                                                })
+                                                                .hover(|s| {
+                                                                    s.bg(if has_update {
+                                                                        cx.theme().primary.opacity(0.28)
+                                                                    } else {
+                                                                        cx.theme().secondary.opacity(0.8)
+                                                                    })
+                                                                })
+                                                                .text_xs()
+                                                                .font_medium()
+                                                                .text_color(if has_update {
+                                                                    cx.theme().primary
+                                                                } else {
+                                                                    cx.theme().muted_foreground
+                                                                })
+                                                                .on_click(move |_, _, cx| {
+                                                                    click_app.update(cx, |this, cx| {
+                                                                        if this.update_info.as_ref().is_some_and(|u| u.has_update) {
+                                                                            this.show_update_modal = true;
+                                                                            cx.notify();
+                                                                        } else {
+                                                                            this.check_for_updates(true, cx);
+                                                                        }
+                                                                    });
+                                                                })
+                                                                .child(pill_label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Native GPU-accelerated YouTube desktop client built in Rust."),
+                                                ),
+                                        )
+                                }
+                            })),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Updates")
+                            .item(SettingItem::render({
+                                let upd_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let app = upd_app.read(cx);
+                                    let checking = app.update_checking;
+                                    let updating = app.updating_app;
+                                    let info = app.update_info.clone();
+                                    let err = app.update_error.clone();
+                                    let status_text = if checking {
+                                        "Checking GitHub Releases…".to_string()
+                                    } else if let Some(ref u) = info {
+                                        if u.has_update {
+                                            format!(
+                                                "Update available: v{} (current v{})",
+                                                u.latest_version, u.current_version
+                                            )
+                                        } else if !u.latest_version.is_empty() {
+                                            format!(
+                                                "You're up to date (v{})",
+                                                u.current_version
+                                            )
+                                        } else {
+                                            format!("Current version: v{}", u.current_version)
+                                        }
+                                    } else if let Some(ref e) = err {
+                                        e.clone()
+                                    } else {
+                                        format!("Current build: v{}", env!("CARGO_PKG_VERSION"))
+                                    };
+                                    let has_update = info.as_ref().is_some_and(|u| u.has_update);
+                                    let check_app = upd_app.clone();
+                                    let run_app = upd_app.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Software Update"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(if has_update {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        })
+                                                        .child(status_text),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("settings-check-update-btn")
+                                                        .rounded_full()
+                                                        .small()
+                                                        .outline()
+                                                        .loading(checking)
+                                                        .label("Check for Updates")
+                                                        .on_click(move |_, _, cx| {
+                                                            check_app.update(cx, |this, cx| {
+                                                                this.check_for_updates(true, cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .when(has_update, |row| {
+                                                    row.child(
+                                                        Button::new("settings-install-update-btn")
+                                                            .rounded_full()
+                                                            .small()
+                                                            .primary()
+                                                            .loading(updating)
+                                                            .icon(LucideIcon::Download)
+                                                            .label("Update")
+                                                            .on_click(move |_, _, cx| {
+                                                                run_app.update(cx, |this, cx| {
+                                                                    this.run_app_update(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                }
                             })),
                     )
                     .group(
@@ -9164,6 +9627,126 @@ impl Render for YouTubeApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.confirm_logout_account = None;
                                                     this.remove_account(id_confirm.clone(), cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when(self.show_update_modal, |this| {
+                let info = self.update_info.clone();
+                let updating = self.updating_app;
+                let latest = info
+                    .as_ref()
+                    .map(|u| u.latest_version.clone())
+                    .unwrap_or_default();
+                let current = info
+                    .as_ref()
+                    .map(|u| u.current_version.clone())
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                let asset = info
+                    .as_ref()
+                    .and_then(|u| u.asset_name.clone())
+                    .unwrap_or_else(|| expected_platform_asset_suffix().to_string());
+                let release_url = info
+                    .as_ref()
+                    .map(|u| u.release_url.clone())
+                    .unwrap_or_else(|| "https://github.com/Hotaro26/rusty-tube/releases/latest".to_string());
+                this.child(
+                    div()
+                        .id("update-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x000000).opacity(0.55))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.updating_app {
+                                this.show_update_modal = false;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .id("update-modal-card")
+                                .w(px(400.))
+                                .p_5()
+                                .rounded(px(16.))
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .shadow_xl()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            Icon::new(LucideIcon::Download)
+                                                .size(px(18.))
+                                                .text_color(cx.theme().primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!("RustyTube v{latest} is available")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "You are running v{current}. Ready to update {asset} via update.sh."
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            Button::new("update-later-btn")
+                                                .rounded_full()
+                                                .ghost()
+                                                .small()
+                                                .label("Later")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_update_modal = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("update-release-btn")
+                                                .rounded_full()
+                                                .outline()
+                                                .small()
+                                                .label("View Release")
+                                                .on_click(move |_, _, _| {
+                                                    let _ = open_url_in_browser(&release_url);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("update-now-btn")
+                                                .rounded_full()
+                                                .primary()
+                                                .small()
+                                                .loading(updating)
+                                                .icon(LucideIcon::Download)
+                                                .label(if updating { "Updating…" } else { "Update" })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.run_app_update(cx);
                                                 })),
                                         ),
                                 ),
@@ -9788,5 +10371,119 @@ fn load_history_cache(account_id: Option<&str>) -> Vec<VideoSummary> {
             })
         })
         .collect()
+}
+
+fn video_progress_path() -> Option<std::path::PathBuf> {
+    settings_file_path().map(|p| p.with_file_name("video_progress.json"))
+}
+
+fn load_video_progress() -> HashMap<String, f64> {
+    let Some(path) = video_progress_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, f64>>(&raw).unwrap_or_default()
+}
+
+fn save_video_progress(progress: &HashMap<String, f64>) {
+    let Some(path) = video_progress_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(progress) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn expected_platform_asset_suffix() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows-x86_64.zip"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos-arm64.zip"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "linux-x86_64.tar.gz"
+    }
+}
+
+fn parse_semver_tuple(v: &str) -> Option<(u64, u64, u64)> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver_tuple(latest), parse_semver_tuple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_local_update_script() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("update.sh");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let installed = std::path::PathBuf::from(home).join(".local/share/rustytube/update.sh");
+        if installed.is_file() {
+            return Some(installed);
+        }
+    }
+    let repo_script = std::path::PathBuf::from("packaging/linux/update.sh");
+    if repo_script.is_file() {
+        return Some(repo_script);
+    }
+    None
+}
+
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::is_newer_version;
+
+    #[test]
+    fn compares_semver_versions() {
+        assert!(is_newer_version("0.1.9", "0.1.8"));
+        assert!(is_newer_version("v0.2.0", "0.1.8"));
+        assert!(!is_newer_version("0.1.8", "0.1.8"));
+        assert!(!is_newer_version("0.1.7", "0.1.8"));
+    }
 }
 
