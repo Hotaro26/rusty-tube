@@ -145,11 +145,20 @@ fn main() {
             cx.set_global(HeldApp(None));
 
             let open_or_activate_window = |cx: &mut gpui_kit::App| {
-                if let Some(win) = cx.windows().first().cloned() {
-                    let _ = win.update(cx, |_, window, _| {
-                        window.activate_window();
-                    });
-                    return;
+                let main_handle = cx
+                    .global::<HeldApp>()
+                    .0
+                    .as_ref()
+                    .and_then(|e| e.read(cx).main_window_handle);
+                if let Some(win) = main_handle {
+                    if win
+                        .update(cx, |_, window, _| {
+                            window.activate_window();
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
                 }
                 let bounds = Bounds::centered(None, Size::new(px(1360.0), px(860.0)), cx);
                 let options = WindowOptions {
@@ -203,7 +212,11 @@ fn main() {
                             media_action => {
                                 let _ = cx.update(|cx| {
                                     if let Some(entity) = cx.global::<HeldApp>().0.clone() {
-                                        if let Some(win) = cx.windows().first().cloned() {
+                                        let main_win = entity
+                                            .read(cx)
+                                            .main_window_handle
+                                            .or_else(|| cx.windows().first().cloned());
+                                        if let Some(win) = main_win {
                                             let _ = win.update(cx, |_, window, cx| {
                                                 entity.update(cx, |app, cx| {
                                                     app.handle_tray_media_action(

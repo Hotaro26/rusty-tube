@@ -1,5 +1,6 @@
 pub mod cards;
 pub mod downloads;
+pub mod miniplayer;
 pub mod swipe_cue;
 pub mod watch;
 
@@ -351,6 +352,8 @@ pub struct YouTubeApp {
 
     pub miniplayer_active: bool,
     pub miniplayer_video: Option<VideoSummary>,
+    pub main_window_handle: Option<gpui_kit::AnyWindowHandle>,
+    pub true_miniplayer_window: Option<gpui_kit::AnyWindowHandle>,
     miniplayer_pos: Option<Point<Pixels>>,
     miniplayer_snap_anim: Option<(f32, f32, f32, f32, std::time::Instant)>,
     miniplayer_drag_offset: Option<Point<Pixels>>,
@@ -852,6 +855,8 @@ impl YouTubeApp {
             voice_child: None,
             miniplayer_active: false,
             miniplayer_video: None,
+            main_window_handle: Some(window.window_handle()),
+            true_miniplayer_window: None,
             miniplayer_pos: None,
             miniplayer_snap_anim: None,
             miniplayer_drag_offset: None,
@@ -1006,6 +1011,7 @@ impl YouTubeApp {
     }
 
     pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.main_window_handle = Some(window.window_handle());
         Self::register_window_close_handler(window, cx);
         self.focus_handle.focus(window, cx);
         self._player_poll_task = Self::spawn_player_poll_task(window, cx);
@@ -2304,6 +2310,118 @@ impl YouTubeApp {
         }
     }
 
+    pub fn open_true_miniplayer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.route, Route::Watch(_)) && self.miniplayer_video.is_none() {
+            return;
+        }
+        if let Some(watch) = &self.watch_data {
+            self.miniplayer_video = Some(VideoSummary {
+                video_id: watch.detail.video_id.clone(),
+                title: watch.detail.title.clone(),
+                author: watch.detail.author.clone(),
+                channel_id: Some(watch.detail.channel_id.clone()),
+                duration: None,
+                view_count: watch.detail.view_count.clone(),
+                published_time: None,
+                thumbnail_url: None,
+                avatar_url: watch.detail.author_avatar.clone(),
+                is_live: false,
+            });
+        }
+        self.main_window_handle = Some(window.window_handle());
+        self.miniplayer_active = false;
+        self.player_fullscreen = false;
+        self.show_quality_menu = false;
+        self.show_speed_menu = false;
+        self.show_player_settings = false;
+
+        if let Some(existing) = self.true_miniplayer_window {
+            if existing
+                .update(cx, |_, mini_win, _| {
+                    mini_win.activate_window();
+                })
+                .is_ok()
+            {
+                window.minimize_window();
+                cx.notify();
+                return;
+            }
+            self.true_miniplayer_window = None;
+        }
+
+        let mini_size = gpui_kit::Size::new(px(384.0), px(264.0));
+        let bounds = if let Some(display) = window.display(cx) {
+            let db = display.bounds();
+            let margin = px(24.0);
+            let x = (db.origin.x + db.size.width - mini_size.width - margin).max(db.origin.x);
+            let y = (db.origin.y + db.size.height - mini_size.height - margin - px(32.0))
+                .max(db.origin.y);
+            gpui_kit::Bounds::new(point(x, y), mini_size)
+        } else {
+            gpui_kit::Bounds::centered(None, mini_size, cx)
+        };
+
+        #[cfg(target_os = "windows")]
+        let kind = gpui_kit::WindowKind::PopUp;
+        #[cfg(not(target_os = "windows"))]
+        let kind = gpui_kit::WindowKind::Floating;
+
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            window_decorations: Some(gpui_kit::WindowDecorations::Client),
+            kind,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: false,
+            window_min_size: Some(gpui_kit::Size::new(px(280.0), px(200.0))),
+            inactive_frame_interval: None,
+            app_id: Some("com.hotaro26.rustytube.miniplayer".to_string()),
+            ..Default::default()
+        };
+
+        let app_entity = cx.entity().clone();
+        window.minimize_window();
+        let open_task = gpui_kit::open_window(options, cx, move |mini_win, cx| {
+            cx.new(|cx| crate::app::miniplayer::TrueMiniplayerView::new(app_entity, mini_win, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((handle, _)) = open_task.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.true_miniplayer_window = Some(handle);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn expand_true_miniplayer(&mut self, mini_window: &mut Window, cx: &mut Context<Self>) {
+        self.true_miniplayer_window = None;
+        self.miniplayer_active = false;
+        self.miniplayer_drag_offset = None;
+        if let Some(v) = &self.miniplayer_video {
+            let vid = v.video_id.clone();
+            if !matches!(self.route, Route::Watch(ref cur) if cur == &vid) {
+                self.set_route(Route::Watch(vid));
+            }
+        }
+        mini_window.remove_window();
+        if let Some(main_win) = self.main_window_handle {
+            let _ = main_win.update(cx, |_, w, _| {
+                w.activate_window();
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn close_true_miniplayer(&mut self, mini_window: &mut Window, cx: &mut Context<Self>) {
+        self.true_miniplayer_window = None;
+        self.close_miniplayer(cx);
+        mini_window.remove_window();
+    }
+
     pub fn select_audio_track(
         &mut self,
         track: &crate::youtube::AudioTrackOption,
@@ -2389,8 +2507,10 @@ impl YouTubeApp {
                     avatar_url: watch.detail.author_avatar.clone(),
                     is_live: false,
                 });
-                self.miniplayer_active = true;
-            } else if self.miniplayer_video.is_some() {
+                if self.true_miniplayer_window.is_none() {
+                    self.miniplayer_active = true;
+                }
+            } else if self.miniplayer_video.is_some() && self.true_miniplayer_window.is_none() {
                 self.miniplayer_active = true;
             }
             self.show_quality_menu = false;
@@ -4116,7 +4236,7 @@ impl YouTubeApp {
                 if self.player_fullscreen || window.is_fullscreen() {
                     self.toggle_player_fullscreen(window, cx);
                 }
-                self.activate_miniplayer(cx);
+                self.open_true_miniplayer(window, cx);
             }
             "escape" if self.player_fullscreen || window.is_fullscreen() => {
                 self.toggle_player_fullscreen(window, cx);

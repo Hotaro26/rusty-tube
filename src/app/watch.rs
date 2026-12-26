@@ -1428,8 +1428,8 @@ impl YouTubeApp {
                                             .rounded_full()
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(ctrl_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.activate_miniplayer(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_true_miniplayer(window, cx);
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::PictureInPicture2)
