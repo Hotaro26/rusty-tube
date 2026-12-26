@@ -665,6 +665,70 @@ impl YouTubeApp {
                         ),
                 )
             })
+            // SponsorBlock skipped segment popup
+            .when_some(
+                self.sponsor_skip_notice.clone().filter(|n| {
+                    self.sponsorblock_enabled && n.shown_at.elapsed() < std::time::Duration::from_secs(4)
+                }),
+                |this, notice| {
+                    let (cat_label, hex_color) = sponsor_category_meta(&notice.category);
+                    let start_str = format_duration(notice.start_secs);
+                    let end_str = format_duration(notice.end_secs);
+                    let undo_secs = notice.start_secs;
+                    this.child(
+                        div()
+                            .id("sponsorblock-skip-popup")
+                            .absolute()
+                            .top_3()
+                            .right_3()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_3p5()
+                            .py_2()
+                            .rounded_full()
+                            .bg(rgb(0x16161a).opacity(0.88))
+                            .border_1()
+                            .border_color(rgb(hex_color).opacity(0.55))
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(hex_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(rgb(0xffffff))
+                                    .child(format!("Skipped {cat_label} ({start_str} → {end_str})")),
+                            )
+                            .child(
+                                div()
+                                    .id("sponsorblock-undo-btn")
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(0xffffff).opacity(0.16))
+                                    .hover(|h| h.bg(rgb(0xffffff).opacity(0.28)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.player.seek(undo_secs);
+                                        this.sponsor_skip_notice = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Undo"),
+                            ),
+                    )
+                },
+            )
             // Live captions overlay
             .when_some(active_caption, |this, text| {
                 let sub_size = self.subtitle_font_size;
@@ -784,7 +848,27 @@ impl YouTubeApp {
                                             .rounded_full()
                                             .w(gpui_kit::relative(progress))
                                             .bg(rgb(0xff0033)),
-                                    ),
+                                    )
+                                    .when(self.sponsorblock_enabled && dur_secs > 0.0 && !is_live, |bar| {
+                                        bar.children(self.sponsor_segments.iter().filter_map(|seg| {
+                                            let start_frac = (seg.start_secs / dur_secs).clamp(0.0, 1.0) as f32;
+                                            let end_frac = (seg.end_secs / dur_secs).clamp(0.0, 1.0) as f32;
+                                            let width_frac = (end_frac - start_frac).max(0.004);
+                                            if end_frac <= start_frac {
+                                                return None;
+                                            }
+                                            let (_, hex_color) = sponsor_category_meta(&seg.category);
+                                            Some(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .h_full()
+                                                    .left(gpui_kit::relative(start_frac))
+                                                    .w(gpui_kit::relative(width_frac))
+                                                    .bg(rgb(hex_color).opacity(0.92)),
+                                            )
+                                        }))
+                                    }),
                             ),
                     )
                     // Left & Right glossy frosted pill clusters
@@ -2856,6 +2940,20 @@ where
             s.child(div().text_xs().text_color(rgb(0xff0033)).child("●"))
         })
         .into_any_element()
+}
+
+pub(crate) fn sponsor_category_meta(category: &str) -> (&'static str, u32) {
+    match category {
+        "sponsor" => ("Sponsor", 0x00d400),
+        "selfpromo" => ("Self-Promo", 0xffff00),
+        "interaction" => ("Interaction", 0xcc00ff),
+        "intro" => ("Intro", 0x00ffff),
+        "outro" => ("Outro", 0x0202ed),
+        "preview" => ("Preview", 0x008fd6),
+        "music_offtopic" => ("Non-Music", 0xff9900),
+        "filler" => ("Filler", 0x7300ff),
+        _ => ("Segment", 0x00d400),
+    }
 }
 
 pub(crate) fn format_compact_views(raw: &str) -> String {

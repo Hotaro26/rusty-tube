@@ -175,6 +175,14 @@ pub struct SearchPageData {
     pub continuation_token: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SponsorSegment {
+    pub uuid: String,
+    pub category: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+}
+
 pub struct YouTubeService {
     runtime: Arc<tokio::runtime::Runtime>,
     cookie: Arc<RwLock<Option<String>>>,
@@ -838,6 +846,60 @@ impl YouTubeService {
                 videos,
                 continuation_token: results.continuation_token,
             })
+        })
+    }
+
+    pub fn fetch_sponsorblock_segments_blocking(&self, video_id: String) -> Vec<SponsorSegment> {
+        let http = self.http.clone();
+        self.runtime.block_on(async move {
+            let url = format!(
+                "https://sponsor.ajay.app/api/skipSegments?videoID={}&categories=%5B%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22%2C%22intro%22%2C%22outro%22%2C%22preview%22%2C%22music_offtopic%22%2C%22filler%22%5D",
+                video_id
+            );
+            let Ok(resp) = http
+                .get(&url)
+                .header("User-Agent", "RustyTube-SponsorBlock")
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            else {
+                return Vec::new();
+            };
+            if !resp.status().is_success() {
+                return Vec::new();
+            }
+            let Ok(text) = resp.text().await else {
+                return Vec::new();
+            };
+            let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+                return Vec::new();
+            };
+            arr.into_iter()
+                .filter_map(|item| {
+                    let seg = item.get("segment")?.as_array()?;
+                    let start = seg.first()?.as_f64()?;
+                    let end = seg.get(1)?.as_f64()?;
+                    if end <= start {
+                        return None;
+                    }
+                    let uuid = item
+                        .get("UUID")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let category = item
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("sponsor")
+                        .to_string();
+                    Some(SponsorSegment {
+                        uuid,
+                        category,
+                        start_secs: start,
+                        end_secs: end,
+                    })
+                })
+                .collect()
         })
     }
 

@@ -60,6 +60,14 @@ pub enum NavSection {
 }
 
 #[derive(Clone, Debug)]
+pub struct SponsorSkipNotice {
+    pub category: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub shown_at: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
@@ -337,6 +345,10 @@ pub struct YouTubeApp {
     pub updating_app: bool,
     pub video_progress: HashMap<String, f64>,
     last_progress_save: std::time::Instant,
+    pub sponsorblock_enabled: bool,
+    pub sponsor_segments: Vec<crate::youtube::SponsorSegment>,
+    pub skipped_sponsor_uuids: HashSet<String>,
+    pub sponsor_skip_notice: Option<SponsorSkipNotice>,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
 
@@ -589,7 +601,43 @@ impl YouTubeApp {
                         let hide_changed = should_hide != app.controls_auto_hidden;
                         app.controls_auto_hidden = should_hide;
 
-                        if changed || hide_changed {
+                        let mut sponsor_changed = false;
+                        if let Some(notice) = &app.sponsor_skip_notice {
+                            if notice.shown_at.elapsed() >= Duration::from_secs(4) {
+                                app.sponsor_skip_notice = None;
+                                sponsor_changed = true;
+                            }
+                        }
+                        if app.sponsorblock_enabled
+                            && !app.is_seeking
+                            && snap.frame.is_some()
+                            && snap.is_playing
+                            && !snap.is_loading
+                            && matches!(app.route, Route::Watch(_))
+                        {
+                            if let Some(seg) = app
+                                .sponsor_segments
+                                .iter()
+                                .find(|s| {
+                                    !app.skipped_sponsor_uuids.contains(&s.uuid)
+                                        && snap.position_secs >= s.start_secs
+                                        && snap.position_secs < (s.end_secs - 0.35).max(s.start_secs)
+                                })
+                                .cloned()
+                            {
+                                app.skipped_sponsor_uuids.insert(seg.uuid.clone());
+                                app.player.seek(seg.end_secs);
+                                app.sponsor_skip_notice = Some(SponsorSkipNotice {
+                                    category: seg.category,
+                                    start_secs: seg.start_secs,
+                                    end_secs: seg.end_secs,
+                                    shown_at: std::time::Instant::now(),
+                                });
+                                sponsor_changed = true;
+                            }
+                        }
+
+                        if changed || hide_changed || sponsor_changed {
                             app.last_frame_seq = snap.frame_seq;
                             app.last_pos_tenths = pos_tenths;
                             app.last_is_buffering = snap.is_buffering;
@@ -847,6 +895,10 @@ impl YouTubeApp {
             updating_app: false,
             video_progress: load_video_progress(),
             last_progress_save: std::time::Instant::now(),
+            sponsorblock_enabled: load_saved_bool("sponsorblock_enabled", true),
+            sponsor_segments: Vec::new(),
+            skipped_sponsor_uuids: HashSet::new(),
+            sponsor_skip_notice: None,
             toasts: Vec::new(),
             next_toast_id: 1,
             is_seeking: false,
@@ -2662,6 +2714,9 @@ impl YouTubeApp {
         self.last_quality_step_down = None;
         self.last_player_activity = std::time::Instant::now();
         self.controls_auto_hidden = false;
+        self.sponsor_segments.clear();
+        self.skipped_sponsor_uuids.clear();
+        self.sponsor_skip_notice = None;
 
         if summary.thumbnail_url.is_none() && !video_id.is_empty() {
             summary.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -2700,6 +2755,24 @@ impl YouTubeApp {
 
         if self.account.is_some() {
             self.fetch_watch_account_status(video_id.clone(), cx);
+        }
+
+        {
+            let yt_sb = self.yt.clone();
+            let sb_vid = video_id.clone();
+            let sb_expected = video_id.clone();
+            cx.spawn(async move |this, cx| {
+                let segments = cx
+                    .background_spawn(async move { yt_sb.fetch_sponsorblock_segments_blocking(sb_vid) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if matches!(&app.route, Route::Watch(cur) if *cur == sb_expected) {
+                        app.sponsor_segments = segments;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         let yt_fast = self.yt.clone();
@@ -8103,6 +8176,32 @@ impl YouTubeApp {
                                     .default_value("solid"),
                                 )
                                 .description("Choose solid theme-colored pills, translucent glass, or no background pill."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "SponsorBlock",
+                                    SettingField::switch(
+                                        {
+                                            let app_r = app_entity.clone();
+                                            move |cx| app_r.read(cx).sponsorblock_enabled
+                                        },
+                                        {
+                                            let app_w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("sponsorblock_enabled", val);
+                                                app_w.update(cx, |this, cx| {
+                                                    this.sponsorblock_enabled = val;
+                                                    if !val {
+                                                        this.sponsor_skip_notice = None;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Automatically skip sponsored segments, intros, outros, and self-promotions with colored timeline markers."),
                             )
                             .item(
                                 SettingItem::new(
