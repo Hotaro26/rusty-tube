@@ -1733,16 +1733,7 @@ impl YouTubeService {
                 }
             }
 
-            let preferred_track = caption_tracks
-                .iter()
-                .find(|t| t.language_code.eq_ignore_ascii_case(&app_lang))
-                .or_else(|| {
-                    let base = app_lang.split('-').next().unwrap_or(&app_lang);
-                    caption_tracks
-                        .iter()
-                        .find(|t| t.language_code.to_ascii_lowercase().starts_with(&base.to_ascii_lowercase()))
-                })
-                .or_else(|| caption_tracks.first());
+            let preferred_track = pick_preferred_caption_track(&caption_tracks, &app_lang);
 
             let cookie_str = cookie_lock.read().await.clone();
             let mut captions = if let Some(track) = preferred_track {
@@ -2949,7 +2940,9 @@ async fn fetch_json3_captions(
         format!("{base_url}?fmt=json3")
     };
 
-    let mut req = http.get(&url);
+    let mut req = http
+        .get(&url)
+        .header("User-Agent", innertube_rs::constants::clients::WEB_USER_AGENT);
     if let Some(c) = cookie {
         req = req.header("Cookie", c);
     }
@@ -3028,6 +3021,54 @@ pub fn detect_app_language() -> String {
         .and_then(|v| v.split(['_', '.', '-']).next().map(|s| s.to_ascii_lowercase()))
         .filter(|s| !s.is_empty() && s != "c" && s != "posix")
         .unwrap_or_else(|| "en".to_string())
+}
+
+pub fn pick_preferred_caption_track<'a>(
+    tracks: &'a [CaptionTrackOption],
+    app_lang: &str,
+) -> Option<&'a CaptionTrackOption> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let norm = |s: &str| s.trim().to_ascii_lowercase();
+    let app_full = norm(app_lang);
+    let app_base = app_full.split('-').next().unwrap_or(&app_full).to_string();
+    let matches_lang = |t: &CaptionTrackOption, full: &str, base: &str| -> bool {
+        let code = norm(&t.language_code);
+        code == full || code == base || code.starts_with(&format!("{base}-"))
+    };
+    let is_auto = |t: &CaptionTrackOption| -> bool {
+        t.name.to_ascii_lowercase().contains("auto-generated")
+    };
+
+    // 1. Exact/base app language, non-auto-generated
+    if let Some(t) = tracks
+        .iter()
+        .find(|t| !is_auto(t) && matches_lang(t, &app_full, &app_base))
+    {
+        return Some(t);
+    }
+    // 2. App language, auto-generated
+    if let Some(t) = tracks
+        .iter()
+        .find(|t| matches_lang(t, &app_full, &app_base))
+    {
+        return Some(t);
+    }
+    // 3. English fallback (non-auto, then auto) when app_lang is not English
+    if app_base != "en" {
+        if let Some(t) = tracks
+            .iter()
+            .find(|t| !is_auto(t) && matches_lang(t, "en", "en"))
+        {
+            return Some(t);
+        }
+        if let Some(t) = tracks.iter().find(|t| matches_lang(t, "en", "en")) {
+            return Some(t);
+        }
+    }
+    // 4. Any non-auto-generated track, else first
+    tracks.iter().find(|t| !is_auto(t)).or_else(|| tracks.first())
 }
 
 pub fn pick_preferred_audio_track<'a>(

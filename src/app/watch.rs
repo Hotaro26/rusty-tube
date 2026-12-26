@@ -541,7 +541,15 @@ impl YouTubeApp {
             None
         };
         let has_captions = !watch.captions.is_empty();
-        let first_caption_track = watch.caption_tracks.first().cloned();
+        let preferred_caption_track = self
+            .selected_caption_lang
+            .as_deref()
+            .and_then(|name| watch.caption_tracks.iter().find(|t| t.name == name))
+            .or_else(|| {
+                let app_lang = crate::youtube::detect_app_language();
+                crate::youtube::pick_preferred_caption_track(&watch.caption_tracks, &app_lang)
+            })
+            .cloned();
         let controls_visible = !self.auto_hide_controls
             || !snapshot.is_playing
             || snapshot.is_loading
@@ -1306,7 +1314,7 @@ impl YouTubeApp {
                                                 } else if has_captions {
                                                     this.captions_enabled = true;
                                                     save_bool_setting("captions_enabled", true);
-                                                } else if let Some(track) = &first_caption_track {
+                                                } else if let Some(track) = &preferred_caption_track {
                                                     save_bool_setting("captions_enabled", true);
                                                     this.select_caption_track(Some(track), cx);
                                                     return;

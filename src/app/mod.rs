@@ -2313,7 +2313,6 @@ impl YouTubeApp {
         let Some(t) = track else {
             self.captions_enabled = false;
             save_bool_setting("captions_enabled", false);
-            self.selected_caption_lang = None;
             self.show_player_settings = false;
             self.player_settings_tab = PlayerSettingsTab::Root;
             cx.notify();
@@ -2326,6 +2325,10 @@ impl YouTubeApp {
         self.show_player_settings = false;
         self.player_settings_tab = PlayerSettingsTab::Root;
         let base_url = t.base_url.clone();
+        let expected_vid = self
+            .watch_data
+            .as_ref()
+            .map(|w| w.detail.video_id.clone());
         let yt = self.yt.clone();
         cx.notify();
 
@@ -2334,10 +2337,20 @@ impl YouTubeApp {
                 .background_spawn(async move { yt.fetch_captions_track_blocking(base_url) })
                 .await;
             this.update(cx, |app, cx| {
-                if let (Ok(cues), Some(watch)) = (res, &mut app.watch_data) {
-                    watch.captions = cues;
-                    cx.notify();
+                match res {
+                    Ok(cues) => {
+                        if let Some(watch) = &mut app.watch_data {
+                            if expected_vid.as_deref() == Some(watch.detail.video_id.as_str()) {
+                                watch.captions = cues;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to fetch selected caption track: {e}");
+                        app.show_toast("Failed to load selected captions", cx);
+                    }
                 }
+                cx.notify();
             })
             .ok();
         })
@@ -3270,8 +3283,11 @@ impl YouTubeApp {
                         app.selected_audio_label = preferred_audio
                             .map(|a| a.label)
                             .unwrap_or_else(|| "Original".to_string());
-                        app.selected_caption_lang =
-                            watch.caption_tracks.first().map(|t| t.name.clone());
+                        app.selected_caption_lang = crate::youtube::pick_preferred_caption_track(
+                            &watch.caption_tracks,
+                            &app_lang,
+                        )
+                        .map(|t| t.name.clone());
                         if let Some(subbed) = app.pending_watch_sub_status.remove(&watch.detail.video_id) {
                             if !watch.detail.channel_id.is_empty() {
                                 if subbed {
