@@ -13,6 +13,8 @@ pub type RightClickHandler =
     Box<dyn Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut gpui_kit::App) + 'static>;
 pub type ChannelClickHandler =
     Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static>;
+pub type HoverPrefetchHandler =
+    Box<dyn Fn(&bool, &mut Window, &mut gpui_kit::App) + 'static>;
 
 pub fn render_grid_video_card<F>(
     video: &VideoSummary,
@@ -23,6 +25,7 @@ pub fn render_grid_video_card<F>(
     on_open: F,
     on_right_click: Option<RightClickHandler>,
     on_channel_click: Option<ChannelClickHandler>,
+    on_hover: Option<HoverPrefetchHandler>,
     cx: &gpui_kit::App,
 ) -> AnyElement
 where
@@ -56,6 +59,9 @@ where
         .p_1()
         .hover(move |s| s.bg(hover_bg))
         .on_click(on_open)
+        .when_some(on_hover, |d, cb| {
+            d.on_hover(move |hovered, w, cx| cb(hovered, w, cx))
+        })
         .when_some(on_right_click, |d, cb| {
             d.on_mouse_down(gpui_kit::MouseButton::Right, move |ev, w, cx| {
                 cb(ev, w, cx);

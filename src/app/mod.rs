@@ -288,6 +288,9 @@ pub struct YouTubeApp {
     pub resizing_downloads_split: bool,
     pub use_ytdlp_downloads: bool,
     pub ytdlp_status: String,
+    pub home_feed_cache_enabled: bool,
+    pub cache_size_bytes: u64,
+    hover_prefetch_task: Option<Task<()>>,
     pub video_context_menu: Option<VideoContextMenu>,
     pub play_next_queue: Vec<VideoSummary>,
     pub show_save_playlist_modal: bool,
@@ -796,6 +799,9 @@ impl YouTubeApp {
             resizing_downloads_split: false,
             use_ytdlp_downloads: load_saved_bool("use_ytdlp_downloads", false),
             ytdlp_status: "Checking...".to_string(),
+            home_feed_cache_enabled: load_saved_bool("home_feed_cache_enabled", true),
+            cache_size_bytes: 0,
+            hover_prefetch_task: None,
             video_context_menu: None,
             play_next_queue: Vec::new(),
             show_save_playlist_modal: false,
@@ -988,10 +994,29 @@ impl YouTubeApp {
             app.enqueue_video_images(&hist, cx);
         }
         app.sync_zen_service_flags();
-        app.load_home_feed(None, cx);
+        if app.home_feed_cache_enabled && !app.is_zen_home_hidden() {
+            if let Some(cached_home) = load_home_feed_cache(app.active_account_id.as_deref()) {
+                if !cached_home.chips.is_empty() {
+                    app.home_chips = cached_home.chips;
+                }
+                if !cached_home.videos.is_empty() {
+                    app.enqueue_video_images(&cached_home.videos, cx);
+                    app.feed_videos = cached_home.videos;
+                    app.home_continuation = cached_home.continuation_token;
+                    app.load_home_feed_bg(None, cx);
+                } else {
+                    app.load_home_feed(None, cx);
+                }
+            } else {
+                app.load_home_feed(None, cx);
+            }
+        } else {
+            app.load_home_feed(None, cx);
+        }
         app.fetch_github_profile(cx);
         app.check_for_updates(false, cx);
         app.refresh_ytdlp_status(cx);
+        app.refresh_cache_size(cx);
         app
     }
 
@@ -2968,7 +2993,7 @@ impl YouTubeApp {
             cx.notify();
             return;
         }
-        self.spawn_home_feed_fetch(chip_params, cx);
+        self.spawn_home_feed_fetch(chip_params, false, cx);
     }
 
     pub fn load_home_feed_bg(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
@@ -2976,13 +3001,20 @@ impl YouTubeApp {
             return;
         }
         self.active_chip = chip_params.clone();
-        self.spawn_home_feed_fetch(chip_params, cx);
+        self.spawn_home_feed_fetch(chip_params, !self.feed_videos.is_empty(), cx);
     }
 
-    fn spawn_home_feed_fetch(&mut self, chip_params: Option<String>, cx: &mut Context<Self>) {
-        self.feed_loading = true;
-        self.feed_error = None;
-        cx.notify();
+    fn spawn_home_feed_fetch(
+        &mut self,
+        chip_params: Option<String>,
+        keep_visible_while_loading: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !keep_visible_while_loading {
+            self.feed_loading = true;
+            self.feed_error = None;
+            cx.notify();
+        }
 
         let is_default_home = chip_params.is_none();
         let yt = self.yt.clone();
@@ -3026,11 +3058,22 @@ impl YouTubeApp {
                             }
                         }
                         app.enqueue_video_images(&data.videos, cx);
+                        if is_default_home && app.home_feed_cache_enabled {
+                            save_home_feed_cache(
+                                app.active_account_id.as_deref(),
+                                &data.videos,
+                                &app.home_chips,
+                                data.continuation_token.as_deref(),
+                            );
+                        }
                         app.feed_videos = data.videos;
                         app.home_continuation = data.continuation_token;
+                        app.refresh_cache_size(cx);
                     }
                     Err(e) => {
-                        app.feed_error = Some(e.to_string());
+                        if !keep_visible_while_loading || app.feed_videos.is_empty() {
+                            app.feed_error = Some(e.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -4416,6 +4459,64 @@ impl YouTubeApp {
         .detach();
     }
 
+    fn schedule_hover_prefetch(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if video_id.is_empty() {
+            return;
+        }
+        let yt = self.yt.clone();
+        self.hover_prefetch_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            yt.prefetch_fast_streams(video_id);
+        }));
+    }
+
+    fn make_hover_prefetch_handler(
+        &self,
+        video_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::app::cards::HoverPrefetchHandler> {
+        let vid = video_id.to_string();
+        Some(Box::new(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.schedule_hover_prefetch(vid.clone(), cx);
+            }
+        })))
+    }
+
+    pub fn refresh_cache_size(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let bytes = cx
+                .background_spawn(async move { compute_app_cache_size_bytes() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.cache_size_bytes = bytes;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_app_cache(&mut self, cx: &mut Context<Self>) {
+        self.yt.clear_stream_cache();
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move {
+                clear_app_cache_files();
+            })
+            .await;
+            let bytes = cx
+                .background_spawn(async move { compute_app_cache_size_bytes() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.cache_size_bytes = bytes;
+                app.show_toast("Cache cleared", cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn enqueue_image(&mut self, url: String, cx: &mut Context<Self>) {
         if self.thumbnails.contains_key(&url) || self.loading_thumbs.contains(&url) {
             return;
@@ -4425,7 +4526,13 @@ impl YouTubeApp {
         cx.spawn(async move |this, cx| {
             let url_bg = url.clone();
             let res = cx
-                .background_spawn(async move { yt.fetch_image_with_color_blocking(url_bg) })
+                .background_spawn(async move {
+                    if let Some(cache_path) = image_disk_cache_path(&url_bg) {
+                        yt.fetch_or_load_cached_image_with_color_blocking(url_bg, cache_path)
+                    } else {
+                        yt.fetch_image_with_color_blocking(url_bg)
+                    }
+                })
                 .await;
 
             this.update(cx, |app, cx| {
@@ -5528,6 +5635,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     },
                                 ))),
                                 ch_click,
+                                self.make_hover_prefetch_handler(&video.video_id, cx),
                                 cx,
                             )
                         }))
@@ -6051,6 +6159,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                         },
                                     ))),
                                     ch_click,
+                                    self.make_hover_prefetch_handler(&video.video_id, cx),
                                     cx,
                                 )
                             })),
@@ -6371,6 +6480,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                         },
                                     ))),
                                     ch_click,
+                                    self.make_hover_prefetch_handler(&video.video_id, cx),
                                     cx,
                                 )
                             })),
@@ -6632,6 +6742,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                 },
                                             ))),
                                             None,
+                                            self.make_hover_prefetch_handler(&video.video_id, cx),
                                             cx,
                                         )
                                     }))
@@ -6738,6 +6849,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     },
                                 ))),
                                 ch_click,
+                                self.make_hover_prefetch_handler(&video.video_id, cx),
                                 cx,
                             )
                         })),
@@ -9220,7 +9332,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                 SettingPage::new("Home Feed")
                     .icon(LucideIcon::House)
                     .resettable(false)
-                    .description("Configure homepage loading skeletons.")
+                    .description("Configure homepage loading skeletons and caching.")
                     .group(
                         SettingGroup::new()
                             .title("Loading Display")
@@ -9246,7 +9358,82 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value(true),
                                 )
                                 .description("Display skeleton card placeholders while loading homepage feeds."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Cache Home Feed",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).home_feed_cache_enabled
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("home_feed_cache_enabled", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.home_feed_cache_enabled = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show cached Home Feed instantly on startup while refreshing in the background. Turn off to load feeds without cache."),
                             ),
+                    )
+                    .group(
+                        SettingGroup::new()
+                            .title("Cache")
+                            .item(SettingItem::render({
+                                let cache_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let clear_app = cache_app.clone();
+                                    let size_label = format_cache_size(cache_app.read(cx).cache_size_bytes);
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("Disk Cache"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!(
+                                                            "Accumulated thumbnails & feed cache: {size_label}"
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("clear-app-cache-btn")
+                                                .rounded_full()
+                                                .small()
+                                                .outline()
+                                                .icon(LucideIcon::Trash)
+                                                .label("Clear Cache")
+                                                .on_click(move |_, _, cx| {
+                                                    clear_app.update(cx, |this, cx| {
+                                                        this.clear_app_cache(cx);
+                                                    });
+                                                }),
+                                        )
+                                }
+                            })),
                     ),
                 SettingPage::new("Interface")
                     .icon(LucideIcon::Settings)
@@ -11471,15 +11658,213 @@ pub(crate) fn save_bool_setting(key: &str, value: bool) {
     }
 }
 
-fn playlist_thumb_cache_path(url: &str) -> Option<std::path::PathBuf> {
+fn hashed_thumb_cache_path(subdir: &str, url: &str) -> Option<std::path::PathBuf> {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in url.as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    settings_file_path().map(|p| {
-        p.with_file_name("playlist_thumbs")
-            .join(format!("{hash:016x}.img"))
+    settings_file_path().map(|p| p.with_file_name(subdir).join(format!("{hash:016x}.img")))
+}
+
+fn playlist_thumb_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    hashed_thumb_cache_path("playlist_thumbs", url)
+}
+
+fn image_disk_cache_path(url: &str) -> Option<std::path::PathBuf> {
+    hashed_thumb_cache_path("thumb_cache", url)
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += dir_size_bytes(&p);
+        } else if let Ok(meta) = entry.metadata() {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+fn compute_app_cache_size_bytes() -> u64 {
+    let Some(base) = settings_file_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return 0;
+    };
+    let mut total = dir_size_bytes(&base.join("thumb_cache"))
+        + dir_size_bytes(&base.join("playlist_thumbs"));
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("home_feed_cache_")
+                || s.starts_with("subscriptions_cache_")
+                || s.starts_with("playlists_cache_")
+            {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+fn clear_app_cache_files() {
+    let Some(base) = settings_file_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return;
+    };
+    let _ = std::fs::remove_dir_all(base.join("thumb_cache"));
+    let _ = std::fs::remove_dir_all(base.join("playlist_thumbs"));
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("home_feed_cache_")
+                || s.starts_with("subscriptions_cache_")
+                || s.starts_with("playlists_cache_")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn format_cache_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn home_feed_cache_path(account_id: Option<&str>) -> Option<std::path::PathBuf> {
+    let key = account_id.unwrap_or("anon");
+    let safe: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    settings_file_path().map(|p| p.with_file_name(format!("home_feed_cache_{safe}.json")))
+}
+
+fn save_home_feed_cache(
+    account_id: Option<&str>,
+    videos: &[VideoSummary],
+    chips: &[CategoryChip],
+    continuation_token: Option<&str>,
+) {
+    let Some(path) = home_feed_cache_path(account_id) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::json!({
+        "continuation_token": continuation_token,
+        "chips": chips.iter().map(|c| serde_json::json!({
+            "text": c.text,
+            "params": c.params,
+            "is_selected": c.is_selected,
+        })).collect::<Vec<_>>(),
+        "videos": videos.iter().take(60).map(|v| serde_json::json!({
+            "video_id": v.video_id,
+            "title": v.title,
+            "author": v.author,
+            "channel_id": v.channel_id,
+            "duration": v.duration,
+            "view_count": v.view_count,
+            "published_time": v.published_time,
+            "thumbnail_url": v.thumbnail_url,
+            "avatar_url": v.avatar_url,
+            "is_live": v.is_live,
+        })).collect::<Vec<_>>(),
+    });
+    if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn load_home_feed_cache(account_id: Option<&str>) -> Option<crate::youtube::HomeData> {
+    let path = home_feed_cache_path(account_id)?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let chips = val
+        .get("chips")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    Some(CategoryChip {
+                        text: c.get("text")?.as_str()?.to_string(),
+                        params: c
+                            .get("params")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        is_selected: c
+                            .get("is_selected")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let videos = val
+        .get("videos")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    Some(VideoSummary {
+                        video_id: v.get("video_id")?.as_str()?.to_string(),
+                        title: v.get("title")?.as_str()?.to_string(),
+                        author: v.get("author")?.as_str()?.to_string(),
+                        channel_id: v
+                            .get("channel_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        duration: v
+                            .get("duration")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        view_count: v
+                            .get("view_count")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        published_time: v
+                            .get("published_time")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        thumbnail_url: v
+                            .get("thumbnail_url")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        avatar_url: v
+                            .get("avatar_url")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
+                        is_live: v.get("is_live").and_then(|x| x.as_bool()).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let continuation_token = val
+        .get("continuation_token")
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
+    Some(crate::youtube::HomeData {
+        videos,
+        chips,
+        continuation_token,
     })
 }
 

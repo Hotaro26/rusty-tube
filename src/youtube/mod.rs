@@ -206,6 +206,7 @@ pub struct YouTubeService {
     skip_comments_fetch: Arc<std::sync::atomic::AtomicBool>,
     skip_up_next_fetch: Arc<std::sync::atomic::AtomicBool>,
     stream_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<StreamOption>, Option<String>)>>>,
+    last_working_client: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
 fn decode_render_image_with_color(
@@ -249,7 +250,14 @@ impl YouTubeService {
             skip_comments_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             skip_up_next_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            last_working_client: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    pub fn clear_stream_cache(&self) {
+        if let Ok(mut guard) = self.stream_cache.lock() {
+            guard.clear();
+        }
     }
 
     fn get_cached_streams(
@@ -1328,6 +1336,7 @@ impl YouTubeService {
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
         let stream_cache = self.stream_cache.clone();
+        let last_client_lock = self.last_working_client.clone();
         let sync_history = self
             .sync_watch_history
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -1675,20 +1684,31 @@ impl YouTubeService {
                     .or_else(|| stream_options.iter().find(|o| o.height <= 720))
                     .or_else(|| stream_options.first())
                 {
-                    let v_ok = verify_stream_url(&self.http, &cand.url).await;
-                    let a_ok = if cand.is_muxed {
-                        true
-                    } else if let Some(ref au) = audio_url {
-                        verify_stream_url(&self.http, au).await
-                    } else {
-                        true
-                    };
+                    let (v_ok, a_ok) = tokio::join!(
+                        verify_stream_url(&self.http, &cand.url),
+                        async {
+                            if cand.is_muxed {
+                                true
+                            } else if let Some(ref au) = audio_url {
+                                verify_stream_url(&self.http, au).await
+                            } else {
+                                true
+                            }
+                        }
+                    );
                     v_ok && a_ok
                 } else {
                     false
                 };
                 if !top_ok {
-                    if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(&anon_lock, &self.http, &video_id).await {
+                    if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
+                        &anon_lock,
+                        &self.http,
+                        &video_id,
+                        Some(&last_client_lock),
+                    )
+                    .await
+                    {
                         stream_options = fb_opts;
                         if fb_audio.is_some() {
                             audio_url = fb_audio;
@@ -2420,8 +2440,9 @@ impl YouTubeService {
     ) -> Result<(Vec<StreamOption>, Option<String>)> {
         let anon_lock = self.anon_client.clone();
         let http = self.http.clone();
+        let last_client_lock = self.last_working_client.clone();
         self.runtime.block_on(async move {
-            resolve_fallback_streams_async(&anon_lock, &http, &video_id)
+            resolve_fallback_streams_async(&anon_lock, &http, &video_id, Some(&last_client_lock))
                 .await
                 .ok_or_else(|| anyhow::anyhow!("No playable fallback stream URLs available"))
         })
@@ -3072,10 +3093,23 @@ async fn resolve_fallback_streams_async(
     anon_lock: &RwLock<Option<Arc<Innertube>>>,
     http: &reqwest::Client,
     video_id: &str,
+    last_working_client: Option<&std::sync::Mutex<Option<&'static str>>>,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
     let yt = YouTubeService::innertube_anon(anon_lock).await.ok()?;
 
-    for client_name in ["VISIONOS", "IOS", "ANDROID_VR", "ANDROID", "MWEB", "WEB"] {
+    let preferred_first = last_working_client
+        .and_then(|l| l.lock().ok().and_then(|g| *g));
+    let mut clients: Vec<&'static str> = Vec::with_capacity(6);
+    if let Some(p) = preferred_first {
+        clients.push(p);
+    }
+    for c in ["VISIONOS", "IOS", "ANDROID_VR", "ANDROID", "MWEB", "WEB"] {
+        if !clients.contains(&c) {
+            clients.push(c);
+        }
+    }
+
+    for client_name in clients {
         let mut stream_options = Vec::new();
         let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
         let mut audio_url = None;
@@ -3182,15 +3216,24 @@ async fn resolve_fallback_streams_async(
             .find(|o| o.height <= 720)
             .or_else(|| stream_options.first())
         {
-            let video_ok = verify_stream_url(http, &cand.url).await;
-            let audio_ok = if cand.is_muxed {
-                true
-            } else if let Some(ref au) = audio_url {
-                verify_stream_url(http, au).await
-            } else {
-                true
-            };
+            let (video_ok, audio_ok) = tokio::join!(
+                verify_stream_url(http, &cand.url),
+                async {
+                    if cand.is_muxed {
+                        true
+                    } else if let Some(ref au) = audio_url {
+                        verify_stream_url(http, au).await
+                    } else {
+                        true
+                    }
+                }
+            );
             if video_ok && audio_ok {
+                if let Some(lock) = last_working_client {
+                    if let Ok(mut g) = lock.lock() {
+                        *g = Some(client_name);
+                    }
+                }
                 return Some((stream_options, audio_url));
             }
         }
