@@ -2421,6 +2421,17 @@ impl YouTubeService {
         })
     }
 
+    pub fn fetch_ytdlp_streams_blocking(
+        &self,
+        video_id: String,
+    ) -> Result<(Vec<StreamOption>, Option<String>)> {
+        self.runtime.block_on(async move {
+            resolve_via_ytdlp(&video_id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("yt-dlp could not resolve playable streams"))
+        })
+    }
+
     pub fn captions_to_srt(cues: &[CaptionCue]) -> String {
         fn fmt_ts(ms: u64) -> String {
             let h = ms / 3_600_000;
@@ -3199,11 +3210,152 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
         .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
 }
 
+pub fn find_ytdlp_binary() -> Option<std::path::PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut extra_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        extra_dirs.push(home.join(".local/bin"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extra_dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+        extra_dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extra_dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+        extra_dirs.push(std::path::PathBuf::from("/usr/bin"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+        extra_dirs.push(local_app_data.join("Programs").join("RustyTube"));
+        extra_dirs.push(local_app_data.join("RustyTube").join("bin"));
+    }
+    for dir in extra_dirs {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn ytdlp_status_string() -> String {
+    let Some(bin) = find_ytdlp_binary() else {
+        return "Not installed".to_string();
+    };
+    let out = std::process::Command::new(&bin).arg("--version").output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if ver.is_empty() {
+                format!("Installed ({})", bin.display())
+            } else {
+                format!("Installed (v{ver}, {})", bin.display())
+            }
+        }
+        _ => format!("Installed ({})", bin.display()),
+    }
+}
+
 async fn resolve_via_ytdlp(video_id: &str) -> Option<(Vec<StreamOption>, Option<String>)> {
+    let ytdlp_bin = find_ytdlp_binary()?;
     let vid = video_id.to_string();
     tokio::task::spawn_blocking(move || {
         let watch_url = format!("https://www.youtube.com/watch?v={vid}");
-        let out = std::process::Command::new("yt-dlp")
+        if let Ok(out) = std::process::Command::new(&ytdlp_bin)
+            .args(["--no-playlist", "--no-warnings", "-J", &watch_url])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(formats) = json.get("formats").and_then(|f| f.as_array()) {
+                        let mut video_opts: Vec<StreamOption> = Vec::new();
+                        let mut muxed_opts: Vec<StreamOption> = Vec::new();
+                        let mut best_audio: Option<(f64, String)> = None;
+
+                        for fmt in formats {
+                            let Some(url) = fmt.get("url").and_then(|u| u.as_str()) else {
+                                continue;
+                            };
+                            if !url.starts_with("http") {
+                                continue;
+                            }
+                            let proto = fmt.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
+                            if proto.contains("m3u8") || proto.contains("dash") {
+                                continue;
+                            }
+                            let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+                            let acodec = fmt.get("acodec").and_then(|a| a.as_str()).unwrap_or("none");
+                            let has_v = vcodec != "none";
+                            let has_a = acodec != "none";
+
+                            if has_v && !has_a {
+                                let height = fmt.get("height").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
+                                if height == 0 {
+                                    continue;
+                                }
+                                let fps = fmt.get("fps").and_then(|f| f.as_f64()).unwrap_or(30.0);
+                                let label = if fps >= 50.0 {
+                                    format!("{height}p60")
+                                } else {
+                                    format!("{height}p")
+                                };
+                                if !video_opts.iter().any(|o| o.label == label) {
+                                    video_opts.push(StreamOption {
+                                        label,
+                                        url: url.to_string(),
+                                        height,
+                                        is_muxed: false,
+                                    });
+                                }
+                            } else if !has_v && has_a {
+                                let abr = fmt.get("abr").and_then(|a| a.as_f64()).unwrap_or(0.0);
+                                let ext = fmt.get("ext").and_then(|e| e.as_str()).unwrap_or("");
+                                let score = abr + if ext == "m4a" { 50.0 } else { 0.0 };
+                                if best_audio.as_ref().is_none_or(|(s, _)| score > *s) {
+                                    best_audio = Some((score, url.to_string()));
+                                }
+                            } else if has_v && has_a {
+                                let height = fmt.get("height").and_then(|h| h.as_u64()).unwrap_or(360) as u32;
+                                let label = format!("{height}p");
+                                if !muxed_opts.iter().any(|o| o.label == label) {
+                                    muxed_opts.push(StreamOption {
+                                        label,
+                                        url: url.to_string(),
+                                        height,
+                                        is_muxed: true,
+                                    });
+                                }
+                            }
+                        }
+
+                        video_opts.sort_by_key(|o| std::cmp::Reverse(o.height));
+                        if !video_opts.is_empty() && best_audio.is_some() {
+                            return Some((video_opts, best_audio.map(|(_, u)| u)));
+                        }
+                        if !muxed_opts.is_empty() {
+                            muxed_opts.sort_by_key(|o| std::cmp::Reverse(o.height));
+                            return Some((muxed_opts, None));
+                        }
+                    }
+                }
+            }
+        }
+
+        let out = std::process::Command::new(&ytdlp_bin)
             .args([
                 "--no-playlist",
                 "--no-warnings",

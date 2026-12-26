@@ -40,4 +40,15 @@ else
 fi
 xattr -dr com.apple.quarantine "${APP_DST}" 2>/dev/null || true
 
+if ! command -v yt-dlp >/dev/null 2>&1 && [[ ! -x "${HOME}/.local/bin/yt-dlp" ]]; then
+  echo "yt-dlp not found. Installing yt-dlp..."
+  if command -v brew >/dev/null 2>&1; then
+    brew install yt-dlp || true
+  else
+    mkdir -p "${HOME}/.local/bin"
+    curl -fL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos" -o "${HOME}/.local/bin/yt-dlp" && chmod +x "${HOME}/.local/bin/yt-dlp" || \
+      echo "Warning: Failed to download yt-dlp; fallback playback/download will remain optional." >&2
+  fi
+fi
+
 echo "Installed RustyTube to ${APP_DST}"

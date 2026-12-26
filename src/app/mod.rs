@@ -286,6 +286,8 @@ pub struct YouTubeApp {
     pub downloads_split_layout: DownloadsSplitLayout,
     pub downloads_split_size: f32,
     pub resizing_downloads_split: bool,
+    pub use_ytdlp_downloads: bool,
+    pub ytdlp_status: String,
     pub video_context_menu: Option<VideoContextMenu>,
     pub play_next_queue: Vec<VideoSummary>,
     pub show_save_playlist_modal: bool,
@@ -792,6 +794,8 @@ impl YouTubeApp {
             },
             downloads_split_size: load_saved_f32("downloads_split_size", 380.0).clamp(160.0, 720.0),
             resizing_downloads_split: false,
+            use_ytdlp_downloads: load_saved_bool("use_ytdlp_downloads", false),
+            ytdlp_status: "Checking...".to_string(),
             video_context_menu: None,
             play_next_queue: Vec::new(),
             show_save_playlist_modal: false,
@@ -986,6 +990,7 @@ impl YouTubeApp {
         app.load_home_feed(None, cx);
         app.fetch_github_profile(cx);
         app.check_for_updates(false, cx);
+        app.refresh_ytdlp_status(cx);
         app
     }
 
@@ -3465,10 +3470,23 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn refresh_ytdlp_status(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_spawn(async move { crate::youtube::ytdlp_status_string() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.ytdlp_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn build_diagnostics_report(&self) -> String {
         let logs = crate::captured_logs();
         format!(
-            "RustyTube Diagnostics Report\nVersion: v{}\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\n\n--- Logs ---\n{}\n",
+            "RustyTube Diagnostics Report\nVersion: v{}\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\nyt-dlp: {}\n\n--- Logs ---\n{}\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -3478,6 +3496,7 @@ impl YouTubeApp {
             self.auto_hide_controls,
             self.auto_hide_delay_secs,
             self.account.is_some(),
+            self.ytdlp_status,
             if logs.is_empty() {
                 "(no logs recorded yet)".to_string()
             } else {
@@ -3911,7 +3930,10 @@ impl YouTubeApp {
         tracing::info!(video_id = %video_id, "Retrying playback with fallback InnerTube client");
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { yt.fetch_fallback_streams_blocking(video_id) })
+                .background_spawn(async move {
+                    yt.fetch_fallback_streams_blocking(video_id.clone())
+                        .or_else(|_| yt.fetch_ytdlp_streams_blocking(video_id))
+                })
                 .await;
             this.update(cx, |app, cx| {
                 if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
@@ -8347,6 +8369,8 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let dl_dir_write = app_entity.clone();
         let dl_layout_read = app_entity.clone();
         let dl_layout_write = app_entity.clone();
+        let ytdlp_dl_read = app_entity.clone();
+        let ytdlp_dl_write = app_entity.clone();
 
         Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
@@ -9940,6 +9964,23 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value("vertical"),
                                 )
                                 .description("Layout for separating active downloads from downloaded videos (drag the separator to resize)."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Use yt-dlp for Downloads",
+                                    SettingField::switch(
+                                        move |cx| ytdlp_dl_read.read(cx).use_ytdlp_downloads,
+                                        move |val, cx| {
+                                            save_bool_setting("use_ytdlp_downloads", val);
+                                            ytdlp_dl_write.update(cx, |this, cx| {
+                                                this.use_ytdlp_downloads = val;
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Download videos using yt-dlp directly when enabled. When off (default), RustyTube uses direct downloads and automatically falls back to yt-dlp if needed."),
                             ),
                     ),
                 SettingPage::new("About")
@@ -10346,6 +10387,57 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                     .group(
                         SettingGroup::new()
                             .title("Diagnostics")
+                            .item(SettingItem::render({
+                                let ytdlp_app = app_entity.clone();
+                                move |_, _, cx| {
+                                    let refresh_app = ytdlp_app.clone();
+                                    let status = ytdlp_app.read(cx).ytdlp_status.clone();
+                                    let installed = status.starts_with("Installed");
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .w_full()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child("yt-dlp Status"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(if installed {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().muted_foreground
+                                                        })
+                                                        .child(status),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("refresh-ytdlp-status-btn")
+                                                .rounded_full()
+                                                .small()
+                                                .outline()
+                                                .icon(LucideIcon::RefreshCw)
+                                                .label("Recheck")
+                                                .on_click(move |_, _, cx| {
+                                                    refresh_app.update(cx, |this, cx| {
+                                                        this.refresh_ytdlp_status(cx);
+                                                    });
+                                                }),
+                                        )
+                                }
+                            }))
                             .item(SettingItem::render({
                                 let logs_app = app_entity.clone();
                                 move |_, _, cx| {

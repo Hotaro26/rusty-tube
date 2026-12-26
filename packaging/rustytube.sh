@@ -418,6 +418,7 @@ do_install_or_update() {
       cp -R "${app_src}" "/Applications/RustyTube.app"
       xattr -dr com.apple.quarantine "/Applications/RustyTube.app" 2>/dev/null || true
     fi
+    ensure_local_bin_on_path
     echo ""
     echo -e "  ${BGREEN}✓ RustyTube ${version} installed cleanly to ${INSTALL_TARGET}${RESET}"
     echo ""

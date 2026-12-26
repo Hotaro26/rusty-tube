@@ -500,39 +500,88 @@ impl YouTubeApp {
         let progress_bg = progress.clone();
         let control_bg = control.clone();
 
+        let use_ytdlp = self.use_ytdlp_downloads;
+        let vid_for_ytdlp = vid.clone();
         std::thread::spawn(move || {
-            let res = yt.load_watch_blocking(vid).map_err(|e| e.to_string()).and_then(|watch| {
-                let stream = watch
-                    .stream_options
-                    .iter()
-                    .find(|s| s.label == target_quality)
-                    .or_else(|| watch.stream_options.first())
-                    .cloned()
-                    .ok_or_else(|| "No video stream found".to_string())?;
-                let audio_url = if stream.is_muxed {
-                    None
-                } else if let Some(lbl) = &target_audio {
-                    watch
-                        .audio_tracks
-                        .iter()
-                        .find(|a| &a.label == lbl)
-                        .map(|a| a.url.clone())
-                        .or(watch.audio_url.clone())
-                } else {
-                    watch.audio_url.clone()
-                };
-                run_download_job(
-                    &yt,
+            let res = if use_ytdlp {
+                let target_h: u32 = target_quality
+                    .trim_end_matches("p60")
+                    .trim_end_matches('p')
+                    .parse()
+                    .unwrap_or(720);
+                run_ytdlp_download_job(
+                    &vid_for_ytdlp,
                     &dir,
                     &safe_title,
-                    &stream.label,
-                    &stream.url,
-                    audio_url.as_deref(),
+                    &target_quality,
+                    target_h,
                     None,
                     &progress_bg,
                     &control_bg,
                 )
-            });
+            } else {
+                yt.load_watch_blocking(vid)
+                    .map_err(|e| e.to_string())
+                    .and_then(|watch| {
+                        let stream = watch
+                            .stream_options
+                            .iter()
+                            .find(|s| s.label == target_quality)
+                            .or_else(|| watch.stream_options.first())
+                            .cloned()
+                            .ok_or_else(|| "No video stream found".to_string())?;
+                        let audio_url = if stream.is_muxed {
+                            None
+                        } else if let Some(lbl) = &target_audio {
+                            watch
+                                .audio_tracks
+                                .iter()
+                                .find(|a| &a.label == lbl)
+                                .map(|a| a.url.clone())
+                                .or(watch.audio_url.clone())
+                        } else {
+                            watch.audio_url.clone()
+                        };
+                        execute_download_with_policy(
+                            false,
+                            &yt,
+                            &vid_for_ytdlp,
+                            &dir,
+                            &safe_title,
+                            &stream.label,
+                            stream.height,
+                            &stream.url,
+                            audio_url.as_deref(),
+                            None,
+                            &progress_bg,
+                            &control_bg,
+                        )
+                    })
+                    .or_else(|err| {
+                        if !control_bg.cancelled.load(Ordering::Relaxed)
+                            && crate::youtube::find_ytdlp_binary().is_some()
+                        {
+                            tracing::warn!(error = %err, video_id = %vid_for_ytdlp, "Direct download resume failed, falling back to yt-dlp");
+                            let target_h: u32 = target_quality
+                                .trim_end_matches("p60")
+                                .trim_end_matches('p')
+                                .parse()
+                                .unwrap_or(720);
+                            run_ytdlp_download_job(
+                                &vid_for_ytdlp,
+                                &dir,
+                                &safe_title,
+                                &target_quality,
+                                target_h,
+                                None,
+                                &progress_bg,
+                                &control_bg,
+                            )
+                        } else {
+                            Err(err)
+                        }
+                    })
+            };
             let mut guard = progress_bg.lock().unwrap();
             match res {
                 Ok((final_path, size)) => {
@@ -789,16 +838,22 @@ impl YouTubeApp {
         let progress_bg = progress.clone();
         let control_bg = control.clone();
         let yt = self.yt.clone();
+        let use_ytdlp = self.use_ytdlp_downloads;
+        let video_id_for_dl = modal.summary.video_id.clone();
         let video_url = stream.url.clone();
+        let target_height = stream.height;
         let title_for_file = safe_title;
         let quality_for_file = stream.label.clone();
 
         std::thread::spawn(move || {
-            let res = run_download_job(
+            let res = execute_download_with_policy(
+                use_ytdlp,
                 &yt,
+                &video_id_for_dl,
                 &dir,
                 &title_for_file,
                 &quality_for_file,
+                target_height,
                 &video_url,
                 audio_url.as_deref(),
                 caption_opt.as_ref(),
@@ -1937,6 +1992,160 @@ impl YouTubeApp {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn execute_download_with_policy(
+    use_ytdlp: bool,
+    yt: &YouTubeService,
+    video_id: &str,
+    dir: &std::path::Path,
+    title: &str,
+    quality: &str,
+    target_height: u32,
+    video_url: &str,
+    audio_url: Option<&str>,
+    caption: Option<&CaptionTrackOption>,
+    progress: &Arc<Mutex<ProgressSnapshot>>,
+    control: &DownloadControl,
+) -> Result<(String, u64), String> {
+    if use_ytdlp {
+        return run_ytdlp_download_job(
+            video_id,
+            dir,
+            title,
+            quality,
+            target_height,
+            caption,
+            progress,
+            control,
+        );
+    }
+    match run_download_job(
+        yt,
+        dir,
+        title,
+        quality,
+        video_url,
+        audio_url,
+        caption,
+        progress,
+        control,
+    ) {
+        Ok(ok) => Ok(ok),
+        Err(err) => {
+            if !control.cancelled.load(Ordering::Relaxed)
+                && crate::youtube::find_ytdlp_binary().is_some()
+            {
+                tracing::warn!(error = %err, video_id = %video_id, "Direct download failed, falling back to yt-dlp");
+                run_ytdlp_download_job(
+                    video_id,
+                    dir,
+                    title,
+                    quality,
+                    target_height,
+                    caption,
+                    progress,
+                    control,
+                )
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn run_ytdlp_download_job(
+    video_id: &str,
+    dir: &std::path::Path,
+    title: &str,
+    quality: &str,
+    target_height: u32,
+    caption: Option<&CaptionTrackOption>,
+    progress: &Arc<Mutex<ProgressSnapshot>>,
+    control: &DownloadControl,
+) -> Result<(String, u64), String> {
+    let ytdlp_bin = crate::youtube::find_ytdlp_binary()
+        .ok_or_else(|| "yt-dlp is not installed or not in PATH".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("Failed to create folder: {e}"))?;
+
+    let base_name = format!("{title} [{quality}]");
+    let out_path = unique_output_path(dir, &base_name, "mp4");
+    let h = target_height.max(144);
+    let fmt = format!(
+        "bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+    );
+    let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+
+    {
+        let mut g = progress.lock().unwrap();
+        g.stage = "Downloading via yt-dlp...".to_string();
+        g.muxing = false;
+    }
+
+    let mut cmd = std::process::Command::new(&ytdlp_bin);
+    cmd.args([
+        "--newline",
+        "--no-playlist",
+        "--no-warnings",
+        "--progress",
+        "-f",
+        &fmt,
+        "--merge-output-format",
+        "mp4",
+        "-o",
+    ])
+    .arg(&out_path);
+    if let Some(cap) = caption {
+        cmd.args(["--write-subs", "--sub-langs", &cap.language_code, "--embed-subs"]);
+    }
+    cmd.arg(&watch_url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start yt-dlp: {e}"))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if control.cancelled.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&out_path);
+                return Err("Cancelled".to_string());
+            }
+            if let Some(pct_pos) = line.find('%') {
+                let prefix = &line[..pct_pos];
+                if let Some(num_str) = prefix.split_whitespace().last() {
+                    if let Ok(pct) = num_str.parse::<f32>() {
+                        let mut g = progress.lock().unwrap();
+                        g.progress = (pct / 100.0).clamp(0.0, 0.99);
+                        g.stage = format!("Downloading via yt-dlp ({pct:.0}%)...");
+                    }
+                }
+            } else if line.contains("[Merger]") || line.contains("[EmbedSubtitle]") {
+                let mut g = progress.lock().unwrap();
+                g.muxing = true;
+                g.stage = "Muxing via yt-dlp...".to_string();
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("yt-dlp process failed: {e}"))?;
+    if control.cancelled.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&out_path);
+        return Err("Cancelled".to_string());
+    }
+    if !status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        return Err(format!("yt-dlp failed with exit code {:?}", status.code()));
+    }
+    let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    Ok((out_path.to_string_lossy().to_string(), size))
+}
+
 fn run_download_job(
     yt: &YouTubeService,
     dir: &std::path::Path,

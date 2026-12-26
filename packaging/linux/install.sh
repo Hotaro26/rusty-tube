@@ -64,6 +64,17 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "${HOME}/.local/share/applications" || true
 fi
+
+if ! command -v yt-dlp >/dev/null 2>&1 && [[ ! -x "${HOME}/.local/bin/yt-dlp" ]]; then
+  echo "yt-dlp not found. Installing yt-dlp to ${HOME}/.local/bin/yt-dlp..."
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o "${HOME}/.local/bin/yt-dlp" && chmod +x "${HOME}/.local/bin/yt-dlp" || \
+      echo "Warning: Failed to download yt-dlp; fallback playback/download will remain optional." >&2
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "${HOME}/.local/bin/yt-dlp" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" && chmod +x "${HOME}/.local/bin/yt-dlp" || \
+      echo "Warning: Failed to download yt-dlp; fallback playback/download will remain optional." >&2
+  fi
+fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" || true
 fi

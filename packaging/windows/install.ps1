@@ -34,6 +34,25 @@ if (Test-Path $IcoSrc) {
     Copy-Item $IcoSrc (Join-Path $InstallDir "rustytube.ico") -Force
 }
 
+$YtDlpExe = Join-Path $InstallDir "yt-dlp.exe"
+if (-not (Get-Command yt-dlp -ErrorAction SilentlyContinue) -and -not (Test-Path $YtDlpExe)) {
+    Write-Host "yt-dlp not found. Downloading yt-dlp.exe..."
+    try {
+        Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $YtDlpExe
+    } catch {
+        Write-Warning "Failed to download yt-dlp.exe; fallback playback/download will remain optional."
+    }
+}
+
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if (-not $userPath) { $userPath = "" }
+$pathParts = $userPath -split ";" | Where-Object { $_ -ne "" }
+if ($pathParts -notcontains $InstallDir) {
+    $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    $env:Path = "$env:Path;$InstallDir"
+}
+
 $WshShell = New-Object -ComObject WScript.Shell
 $TargetExe = Join-Path $InstallDir "youtube-gpui.exe"
 $TargetIco = Join-Path $InstallDir "rustytube.ico"
