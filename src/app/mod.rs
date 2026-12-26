@@ -362,6 +362,8 @@ pub struct YouTubeApp {
     pub sponsor_segments: Vec<crate::youtube::SponsorSegment>,
     pub skipped_sponsor_uuids: HashSet<String>,
     pub sponsor_skip_notice: Option<SponsorSkipNotice>,
+    pub startup_init_active: bool,
+    pub startup_init_dismissed: bool,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
 
@@ -714,6 +716,17 @@ impl YouTubeApp {
                             }
                         }
 
+                        if app.startup_init_active
+                            && !app.feed_loading
+                            && !app.playlists_loading
+                            && !app.subscriptions_loading
+                            && !app.update_checking
+                            && !app.github_profile_loading
+                        {
+                            app.startup_init_active = false;
+                            cx.notify();
+                        }
+
                         if changed || hide_changed || sponsor_changed {
                             app.last_frame_seq = snap.frame_seq;
                             app.last_pos_tenths = pos_tenths;
@@ -986,6 +999,8 @@ impl YouTubeApp {
             sponsor_segments: Vec::new(),
             skipped_sponsor_uuids: HashSet::new(),
             sponsor_skip_notice: None,
+            startup_init_active: true,
+            startup_init_dismissed: false,
             toasts: Vec::new(),
             next_toast_id: 1,
             is_seeking: false,
@@ -1803,7 +1818,27 @@ impl YouTubeApp {
     }
 
     fn render_toasts(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.toasts.is_empty() {
+        let mut init_tasks: Vec<&'static str> = Vec::new();
+        if self.startup_init_active && !self.startup_init_dismissed {
+            if self.feed_loading {
+                init_tasks.push("Home feed");
+            }
+            if self.playlists_loading {
+                init_tasks.push("Playlists");
+            }
+            if self.subscriptions_loading {
+                init_tasks.push("Subscriptions");
+            }
+            if self.update_checking {
+                init_tasks.push("Updates");
+            }
+            if self.github_profile_loading {
+                init_tasks.push("Profile");
+            }
+        }
+        let show_init = !init_tasks.is_empty();
+
+        if self.toasts.is_empty() && !show_init {
             return div().into_any_element();
         }
 
@@ -1816,6 +1851,72 @@ impl YouTubeApp {
             .flex_col()
             .items_end()
             .gap_2()
+            .when(show_init, |container| {
+                let summary = format!("Loading {}", init_tasks.join(" · "));
+                container.child(
+                    div()
+                        .id("startup-init-toast")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2p5()
+                        .max_w(px(360.))
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(12.))
+                        .backdrop_blur(px(24.))
+                        .backdrop_saturate(1.35)
+                        .bg(cx.theme().popover.opacity(0.88))
+                        .shadow_lg()
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.5))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(gpui_kit::component::spinner::Spinner::new())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child("Initializing RustyTube…"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(summary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-startup-init-toast")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().secondary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.startup_init_dismissed = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(LucideIcon::X)
+                                        .size(px(12.))
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
+                        ),
+                )
+            })
             .children(self.toasts.iter().map(|toast| {
                 let tid = toast.id;
                 div()
