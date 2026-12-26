@@ -147,9 +147,10 @@ where
                         .gap_0p5()
                         .child(
                             div()
-                                .h(px(38.))
+                                .h(px(44.))
                                 .overflow_hidden()
                                 .text_sm()
+                                .line_height(px(20.))
                                 .font_semibold()
                                 .text_color(cx.theme().foreground)
                                 .line_clamp(2)
@@ -157,7 +158,8 @@ where
                         )
                         .child(
                             div()
-                                .h(px(16.))
+                                .h(px(18.))
+                                .line_height(px(18.))
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .truncate()

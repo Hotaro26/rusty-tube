@@ -9599,6 +9599,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "whisper-rs",
+ "zbus 5.19.0",
 ]
 
 [[package]]

@@ -53,6 +53,14 @@ pub fn set_animated_icons_enabled(enabled: bool) {
     ANIMATED_ICONS_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+pub fn set_force_quit_requested(force: bool) {
+    FORCE_QUIT_REQUESTED.store(force, Ordering::Relaxed);
+}
+
+pub fn minimize_to_tray_enabled() -> bool {
+    MINIMIZE_TO_TRAY_ENABLED.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
     Home,
@@ -364,6 +372,8 @@ pub struct YouTubeApp {
     pub sponsor_skip_notice: Option<SponsorSkipNotice>,
     pub startup_init_active: bool,
     pub startup_init_dismissed: bool,
+    pub show_startup_notifications: bool,
+    pub search_bar_bounds: std::cell::Cell<(f32, f32, f32)>,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
 
@@ -412,18 +422,12 @@ impl YouTubeApp {
         set_animated_icons_enabled(saved_animated_icons);
         let saved_minimize_to_tray = load_saved_bool("minimize_to_tray", false);
         MINIMIZE_TO_TRAY_ENABLED.store(saved_minimize_to_tray, Ordering::Relaxed);
-        window.on_window_should_close(cx, |window, cx| {
-            if MINIMIZE_TO_TRAY_ENABLED.load(Ordering::Relaxed)
-                && !FORCE_QUIT_REQUESTED.load(Ordering::Relaxed)
-            {
-                window.minimize_window();
-                #[cfg(target_os = "macos")]
-                cx.hide();
-                let _ = cx;
-                return false;
-            }
-            true
+        cx.set_quit_mode(if saved_minimize_to_tray {
+            gpui_kit::QuitMode::Explicit
+        } else {
+            gpui_kit::QuitMode::Default
         });
+        Self::register_window_close_handler(window, cx);
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
@@ -599,154 +603,7 @@ impl YouTubeApp {
             cx.notify();
         });
 
-        let poll_task = cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-
-                let should_continue = this
-                    .update_in(cx, |app, window, cx| {
-                        if !matches!(app.route, Route::Watch(_)) && !app.miniplayer_active {
-                            return;
-                        }
-                        let snap = app.player.snapshot();
-                        let pos_tenths = (snap.position_secs * 10.0) as u64;
-                        let has_error = snap.error.is_some();
-                        let changed = snap.frame_seq != app.last_frame_seq
-                            || pos_tenths != app.last_pos_tenths
-                            || snap.is_buffering != app.last_is_buffering
-                            || snap.is_loading != app.last_is_loading
-                            || snap.is_playing != app.last_is_playing
-                            || has_error != app.last_has_error;
-
-                        if snap.duration_secs > 0.0 && !app.is_seeking {
-                            let max_dur = snap.duration_secs as f32;
-                            let cur_pos = (snap.position_secs as f32).clamp(0.0, max_dur);
-                            app.seek_slider.update(cx, |s, cx| {
-                                if (s.max_value() - max_dur).abs() > 0.5 {
-                                    s.set_max(max_dur, window, cx);
-                                }
-                                s.set_value(SliderValue::Single(cur_pos), window, cx);
-                            });
-                        }
-
-                        // Auto quality adaptive step-down if genuine mid-playback buffering persists
-                        let cooldown_ok = app
-                            .last_quality_step_down
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
-                        if app.default_quality_pref == "auto"
-                            && !app.manual_quality_override
-                            && matches!(app.route, Route::Watch(_))
-                            && !app.watch_loading
-                            && !app.is_seeking
-                            && !snap.is_loading
-                            && cooldown_ok
-                        {
-                            if snap.is_buffering {
-                                let since = *app.buffering_since.get_or_insert_with(std::time::Instant::now);
-                                if since.elapsed() >= Duration::from_millis(6000) {
-                                    app.buffering_since = None;
-                                    app.step_down_auto_quality(cx);
-                                }
-                            } else {
-                                app.buffering_since = None;
-                            }
-                        } else {
-                            app.buffering_since = None;
-                        }
-
-                        // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams
-                        if snap.error.is_some()
-                            && !app.stream_fallback_attempted
-                            && !app.watch_loading
-                        {
-                            if let Route::Watch(vid) = app.route.clone() {
-                                app.stream_fallback_attempted = true;
-                                app.retry_with_fallback_streams(vid, cx);
-                            }
-                        }
-
-                        let should_hide = app.auto_hide_controls
-                            && matches!(app.route, Route::Watch(_))
-                            && !app.watch_loading
-                            && snap.is_playing
-                            && !snap.is_loading
-                            && !app.is_seeking
-                            && !app.show_quality_menu
-                            && !app.show_speed_menu
-                            && !app.show_player_settings
-                            && app.last_player_activity.elapsed().as_secs_f32() >= app.auto_hide_delay_secs;
-                        let hide_changed = should_hide != app.controls_auto_hidden;
-                        app.controls_auto_hidden = should_hide;
-
-                        let mut sponsor_changed = false;
-                        if let Some(notice) = &app.sponsor_skip_notice {
-                            if notice.shown_at.elapsed() >= Duration::from_secs(4) {
-                                app.sponsor_skip_notice = None;
-                                sponsor_changed = true;
-                            }
-                        }
-                        if app.sponsorblock_enabled
-                            && !app.is_seeking
-                            && snap.frame.is_some()
-                            && snap.is_playing
-                            && !snap.is_loading
-                            && matches!(app.route, Route::Watch(_))
-                        {
-                            if let Some(seg) = app
-                                .sponsor_segments
-                                .iter()
-                                .find(|s| {
-                                    !app.skipped_sponsor_uuids.contains(&s.uuid)
-                                        && snap.position_secs >= s.start_secs
-                                        && snap.position_secs < (s.end_secs - 0.35).max(s.start_secs)
-                                })
-                                .cloned()
-                            {
-                                app.skipped_sponsor_uuids.insert(seg.uuid.clone());
-                                app.player.seek(seg.end_secs);
-                                app.sponsor_skip_notice = Some(SponsorSkipNotice {
-                                    category: seg.category,
-                                    start_secs: seg.start_secs,
-                                    end_secs: seg.end_secs,
-                                    shown_at: std::time::Instant::now(),
-                                });
-                                sponsor_changed = true;
-                            }
-                        }
-
-                        if app.startup_init_active
-                            && !app.feed_loading
-                            && !app.playlists_loading
-                            && !app.subscriptions_loading
-                            && !app.update_checking
-                            && !app.github_profile_loading
-                        {
-                            app.startup_init_active = false;
-                            cx.notify();
-                        }
-
-                        if changed || hide_changed || sponsor_changed {
-                            app.last_frame_seq = snap.frame_seq;
-                            app.last_pos_tenths = pos_tenths;
-                            app.last_is_buffering = snap.is_buffering;
-                            app.last_is_loading = snap.is_loading;
-                            app.last_is_playing = snap.is_playing;
-                            app.last_has_error = has_error;
-                            if pos_tenths > 0 {
-                                app.record_current_playback_progress(false);
-                            }
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-
-                if !should_continue {
-                    break;
-                }
-            }
-        });
+        let poll_task = Self::spawn_player_poll_task(window, cx);
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -1001,6 +858,8 @@ impl YouTubeApp {
             sponsor_skip_notice: None,
             startup_init_active: true,
             startup_init_dismissed: false,
+            show_startup_notifications: load_saved_bool("show_startup_notifications", true),
+            search_bar_bounds: std::cell::Cell::new((0.0, 520.0, 48.0)),
             toasts: Vec::new(),
             next_toast_id: 1,
             is_seeking: false,
@@ -1096,6 +955,190 @@ impl YouTubeApp {
         app.fetch_github_profile(cx);
         app.check_for_updates(false, cx);
         app
+    }
+
+    fn register_window_close_handler(window: &mut Window, cx: &mut Context<Self>) {
+        window.on_window_should_close(cx, |_, cx| {
+            if MINIMIZE_TO_TRAY_ENABLED.load(Ordering::Relaxed)
+                && !FORCE_QUIT_REQUESTED.load(Ordering::Relaxed)
+            {
+                cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+                #[cfg(target_os = "macos")]
+                {
+                    cx.hide();
+                    return false;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return true;
+                }
+            }
+            cx.set_quit_mode(gpui_kit::QuitMode::Default);
+            true
+        });
+    }
+
+    pub fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        Self::register_window_close_handler(window, cx);
+        self.focus_handle.focus(window, cx);
+        self._player_poll_task = Self::spawn_player_poll_task(window, cx);
+        cx.notify();
+    }
+
+    pub fn shutdown_for_quit(&mut self) {
+        self.record_current_playback_progress(true);
+        self.player.stop();
+    }
+
+    fn spawn_player_poll_task(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+
+                let should_continue = this
+                    .update_in(cx, |app, window, cx| {
+                        if !matches!(app.route, Route::Watch(_)) && !app.miniplayer_active {
+                            return;
+                        }
+                        let snap = app.player.snapshot();
+                        let pos_tenths = (snap.position_secs * 10.0) as u64;
+                        let has_error = snap.error.is_some();
+                        let changed = snap.frame_seq != app.last_frame_seq
+                            || pos_tenths != app.last_pos_tenths
+                            || snap.is_buffering != app.last_is_buffering
+                            || snap.is_loading != app.last_is_loading
+                            || snap.is_playing != app.last_is_playing
+                            || has_error != app.last_has_error;
+
+                        if snap.duration_secs > 0.0 && !app.is_seeking {
+                            let max_dur = snap.duration_secs as f32;
+                            let cur_pos = (snap.position_secs as f32).clamp(0.0, max_dur);
+                            app.seek_slider.update(cx, |s, cx| {
+                                if (s.max_value() - max_dur).abs() > 0.5 {
+                                    s.set_max(max_dur, window, cx);
+                                }
+                                s.set_value(SliderValue::Single(cur_pos), window, cx);
+                            });
+                        }
+
+                        // Auto quality adaptive step-down if genuine mid-playback buffering persists
+                        let cooldown_ok = app
+                            .last_quality_step_down
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(12));
+                        if app.default_quality_pref == "auto"
+                            && !app.manual_quality_override
+                            && matches!(app.route, Route::Watch(_))
+                            && !app.watch_loading
+                            && !app.is_seeking
+                            && !snap.is_loading
+                            && cooldown_ok
+                        {
+                            if snap.is_buffering {
+                                let since = *app.buffering_since.get_or_insert_with(std::time::Instant::now);
+                                if since.elapsed() >= Duration::from_millis(6000) {
+                                    app.buffering_since = None;
+                                    app.step_down_auto_quality(cx);
+                                }
+                            } else {
+                                app.buffering_since = None;
+                            }
+                        } else {
+                            app.buffering_since = None;
+                        }
+
+                        // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams
+                        if snap.error.is_some()
+                            && !app.stream_fallback_attempted
+                            && !app.watch_loading
+                        {
+                            if let Route::Watch(vid) = app.route.clone() {
+                                app.stream_fallback_attempted = true;
+                                app.retry_with_fallback_streams(vid, cx);
+                            }
+                        }
+
+                        let should_hide = app.auto_hide_controls
+                            && matches!(app.route, Route::Watch(_))
+                            && !app.watch_loading
+                            && snap.is_playing
+                            && !snap.is_loading
+                            && !app.is_seeking
+                            && !app.show_quality_menu
+                            && !app.show_speed_menu
+                            && !app.show_player_settings
+                            && app.last_player_activity.elapsed().as_secs_f32() >= app.auto_hide_delay_secs;
+                        let hide_changed = should_hide != app.controls_auto_hidden;
+                        app.controls_auto_hidden = should_hide;
+
+                        let mut sponsor_changed = false;
+                        if let Some(notice) = &app.sponsor_skip_notice {
+                            if notice.shown_at.elapsed() >= Duration::from_secs(4) {
+                                app.sponsor_skip_notice = None;
+                                sponsor_changed = true;
+                            }
+                        }
+                        if app.sponsorblock_enabled
+                            && !app.is_seeking
+                            && snap.frame.is_some()
+                            && snap.is_playing
+                            && !snap.is_loading
+                            && matches!(app.route, Route::Watch(_))
+                        {
+                            if let Some(seg) = app
+                                .sponsor_segments
+                                .iter()
+                                .find(|s| {
+                                    !app.skipped_sponsor_uuids.contains(&s.uuid)
+                                        && snap.position_secs >= s.start_secs
+                                        && snap.position_secs < (s.end_secs - 0.35).max(s.start_secs)
+                                })
+                                .cloned()
+                            {
+                                app.skipped_sponsor_uuids.insert(seg.uuid.clone());
+                                app.player.seek(seg.end_secs);
+                                app.sponsor_skip_notice = Some(SponsorSkipNotice {
+                                    category: seg.category,
+                                    start_secs: seg.start_secs,
+                                    end_secs: seg.end_secs,
+                                    shown_at: std::time::Instant::now(),
+                                });
+                                sponsor_changed = true;
+                            }
+                        }
+
+                        if app.startup_init_active
+                            && !app.feed_loading
+                            && !app.playlists_loading
+                            && !app.subscriptions_loading
+                            && !app.update_checking
+                            && !app.github_profile_loading
+                        {
+                            app.startup_init_active = false;
+                            cx.notify();
+                        }
+
+                        if changed || hide_changed || sponsor_changed {
+                            app.last_frame_seq = snap.frame_seq;
+                            app.last_pos_tenths = pos_tenths;
+                            app.last_is_buffering = snap.is_buffering;
+                            app.last_is_loading = snap.is_loading;
+                            app.last_is_playing = snap.is_playing;
+                            app.last_has_error = has_error;
+                            if pos_tenths > 0 {
+                                app.record_current_playback_progress(false);
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+
+                if !should_continue {
+                    break;
+                }
+            }
+        })
     }
 
     pub fn check_for_updates(&mut self, user_initiated: bool, cx: &mut Context<Self>) {
@@ -1819,7 +1862,7 @@ impl YouTubeApp {
 
     fn render_toasts(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut init_tasks: Vec<&'static str> = Vec::new();
-        if self.startup_init_active && !self.startup_init_dismissed {
+        if self.show_startup_notifications && self.startup_init_active && !self.startup_init_dismissed {
             if self.feed_loading {
                 init_tasks.push("Home feed");
             }
@@ -4103,6 +4146,7 @@ impl YouTubeApp {
                     .gap_2p5()
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -4114,6 +4158,24 @@ impl YouTubeApp {
                             .border_color(cx.theme().border)
                             .bg(cx.theme().secondary.opacity(0.35))
                             .overflow_hidden()
+                            .child(
+                                gpui_kit::canvas(
+                                    |bounds, _, _| bounds,
+                                    {
+                                        let ptr = &self.search_bar_bounds as *const std::cell::Cell<(f32, f32, f32)> as usize;
+                                        move |bounds, _, _, _| {
+                                            // SAFETY: `YouTubeApp` lives for the duration of paint; Cell updates on UI thread.
+                                            let cell = unsafe { &*(ptr as *const std::cell::Cell<(f32, f32, f32)>) };
+                                            let x: f32 = bounds.origin.x.into();
+                                            let w: f32 = bounds.size.width.into();
+                                            let b: f32 = (bounds.origin.y + bounds.size.height).into();
+                                            cell.set((x, w, b));
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -8821,6 +8883,11 @@ impl YouTubeApp {
                                             move |val, cx| {
                                                 save_bool_setting("minimize_to_tray", val);
                                                 MINIMIZE_TO_TRAY_ENABLED.store(val, Ordering::Relaxed);
+                                                cx.set_quit_mode(if val {
+                                                    gpui_kit::QuitMode::Explicit
+                                                } else {
+                                                    gpui_kit::QuitMode::Default
+                                                });
                                                 w.update(cx, |this, cx| {
                                                     this.minimize_to_tray = val;
                                                     cx.notify();
@@ -8831,6 +8898,29 @@ impl YouTubeApp {
                                     .default_value(false),
                                 )
                                 .description("Keep RustyTube running in the background and minimize instead of exiting when closing the window."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Startup Progress Notification",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).show_startup_notifications
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("show_startup_notifications", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.show_startup_notifications = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show a live initializing notification while background tasks sync on startup."),
                             )
                             .item(
                                 SettingItem::new(
@@ -10155,70 +10245,72 @@ impl Render for YouTubeApp {
                     && !self.search_suggestions.is_empty(),
                 |this| {
                     let suggestions = self.search_suggestions.clone();
+                    let (bar_x, bar_w, bar_bottom) = self.search_bar_bounds.get();
+                    let has_bounds = bar_w > 40.0 && bar_x > 0.0;
                     this.child(
                         div()
                             .id("search-suggestions-overlay")
                             .absolute()
-                            .top(px(52.))
-                            .left_0()
-                            .right_0()
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("search-suggestions-card")
-                                    .w(px(520.))
-                                    .max_w(px(620.))
-                                    .py_2()
-                                    .rounded(px(16.))
-                                    .bg(cx.theme().popover)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .shadow_xl()
-                                    .flex()
-                                    .flex_col()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .children(suggestions.into_iter().enumerate().map(|(i, sug)| {
-                                        let sug_click = sug.clone();
-                                        div()
-                                            .id(SharedString::from(format!("search-sug-{i}")))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_3()
-                                            .px_4()
-                                            .py_2()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(cx.theme().secondary.opacity(0.65)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let q = sug_click.clone();
-                                                    this.search_input.update(cx, |input, cx| {
-                                                        input.set_value(q.clone(), window, cx);
-                                                    });
-                                                    this.show_search_suggestions = false;
-                                                    this.focus_handle.focus(window, cx);
-                                                    this.perform_search(q, cx);
-                                                }),
-                                            )
-                                            .child(
-                                                Icon::new(LucideIcon::Search)
-                                                    .size(px(15.))
-                                                    .text_color(cx.theme().muted_foreground),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().foreground)
-                                                    .truncate()
-                                                    .child(sug),
-                                            )
-                                    })),
-                            ),
+                            .inset_0()
+                            .when(has_bounds, |d| {
+                                d.child(
+                                    div()
+                                        .id("search-suggestions-card")
+                                        .absolute()
+                                        .left(px(bar_x))
+                                        .top(px(bar_bottom + 6.0))
+                                        .w(px(bar_w))
+                                        .py_2()
+                                        .rounded(px(16.))
+                                        .bg(cx.theme().popover)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .shadow_xl()
+                                        .flex()
+                                        .flex_col()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .children(suggestions.iter().enumerate().map(|(i, sug)| {
+                                            let sug_click = sug.clone();
+                                            div()
+                                                .id(SharedString::from(format!("search-sug-{i}")))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_3()
+                                                .px_4()
+                                                .py_2()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(cx.theme().secondary.opacity(0.65)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let q = sug_click.clone();
+                                                        this.search_input.update(cx, |input, cx| {
+                                                            input.set_value(q.clone(), window, cx);
+                                                        });
+                                                        this.show_search_suggestions = false;
+                                                        this.focus_handle.focus(window, cx);
+                                                        this.perform_search(q, cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    Icon::new(LucideIcon::Search)
+                                                        .size(px(15.))
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(cx.theme().foreground)
+                                                        .truncate()
+                                                        .child(sug.clone()),
+                                                )
+                                        })),
+                                )
+                            }),
                     )
                 },
             )

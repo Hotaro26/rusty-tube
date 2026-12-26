@@ -1,14 +1,18 @@
 mod app;
 mod auth;
 mod player;
+mod tray;
 mod youtube;
 
 use app::YouTubeApp;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext as _, AssetSource, Bounds, Result, SharedString, Size, TaskExt as _, WindowBounds,
-    WindowOptions, px,
+    AppContext as _, AssetSource, Bounds, Entity, Global, Result, SharedString, Size, TaskExt as _,
+    WindowBounds, WindowOptions, px,
 };
+
+struct HeldApp(Option<Entity<YouTubeApp>>);
+impl Global for HeldApp {}
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -127,17 +131,96 @@ fn main() {
             };
             Theme::change(mode, None, cx);
 
-            let bounds = Bounds::centered(None, Size::new(px(1360.0), px(860.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("com.hotaro26.rustytube".to_string()),
-                icon: load_window_icon(),
-                ..Default::default()
+            let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+            tray::start_tray(tray_tx);
+
+            cx.set_global(HeldApp(None));
+
+            let open_main_window = |cx: &mut gpui_kit::App| {
+                let bounds = Bounds::centered(None, Size::new(px(1360.0), px(860.0)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    app_id: Some("com.hotaro26.rustytube".to_string()),
+                    icon: load_window_icon(),
+                    ..Default::default()
+                };
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    let existing = cx.global::<HeldApp>().0.clone();
+                    if let Some(entity) = existing {
+                        entity.update(cx, |app, cx| {
+                            app.attach_window(window, cx);
+                        });
+                        entity
+                    } else {
+                        let entity = cx.new(|cx| YouTubeApp::new(window, cx));
+                        cx.set_global(HeldApp(Some(entity.clone())));
+                        entity
+                    }
+                })
+                .detach_and_log_err(cx);
             };
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| YouTubeApp::new(window, cx))
+            open_main_window(cx);
+
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    while let Ok(action) = tray_rx.try_recv() {
+                        match action {
+                            tray::TrayAction::Show => {
+                                let _ = cx.update(|cx| {
+                                    if let Some(win) = cx.windows().first().cloned() {
+                                        let _ = win.update(cx, |_, window, _| {
+                                            window.activate_window();
+                                        });
+                                    } else {
+                                        let bounds = Bounds::centered(
+                                            None,
+                                            Size::new(px(1360.0), px(860.0)),
+                                            cx,
+                                        );
+                                        let options = WindowOptions {
+                                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                                            app_id: Some("com.hotaro26.rustytube".to_string()),
+                                            icon: load_window_icon(),
+                                            ..Default::default()
+                                        };
+                                        gpui_kit::open_window(options, cx, |window, cx| {
+                                            let existing = cx.global::<HeldApp>().0.clone();
+                                            if let Some(entity) = existing {
+                                                entity.update(cx, |app, cx| {
+                                                    app.attach_window(window, cx);
+                                                });
+                                                entity
+                                            } else {
+                                                let entity =
+                                                    cx.new(|cx| YouTubeApp::new(window, cx));
+                                                cx.set_global(HeldApp(Some(entity.clone())));
+                                                entity
+                                            }
+                                        })
+                                        .detach_and_log_err(cx);
+                                    }
+                                });
+                            }
+                            tray::TrayAction::Quit => {
+                                let _ = cx.update(|cx| {
+                                    app::set_force_quit_requested(true);
+                                    if let Some(entity) = cx.global::<HeldApp>().0.clone() {
+                                        entity.update(cx, |app, _| {
+                                            app.shutdown_for_quit();
+                                        });
+                                    }
+                                    cx.quit();
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 }
