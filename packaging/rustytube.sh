@@ -406,7 +406,25 @@ do_uninstall() {
 ACTION="$(choose_action)"
 case "${ACTION}" in
   1) do_install_or_update "Install" ;;
-  2) do_install_or_update "Update" ;;
-  3) do_uninstall ;;
+  2)
+    if ! is_installed; then
+      echo ""
+      echo -e "  ${YELLOW}RustyTube is not installed yet (${INSTALL_TARGET}).${RESET}"
+      echo ""
+      if confirm_toggle "Would you like to install RustyTube instead?" "Install" "Cancel"; then
+        do_install_or_update "Install"
+      fi
+    else
+      do_install_or_update "Update"
+    fi
+    ;;
+  3)
+    if ! is_installed; then
+      echo ""
+      echo -e "  ${YELLOW}RustyTube is not installed on this system.${RESET}"
+      exit 0
+    fi
+    do_uninstall
+    ;;
   4) echo "  Cancelled."; exit 0 ;;
 esac

@@ -203,7 +203,25 @@ function Uninstall-RustyTube {
 $choice = Choose-Action
 switch ($choice) {
     1 { Install-Or-Update -Mode "Install" }
-    2 { Install-Or-Update -Mode "Update" }
-    3 { Uninstall-RustyTube }
+    2 {
+        if (-not (Test-Path $ExeTarget)) {
+            Write-Host ""
+            Write-Host "  RustyTube is not installed yet ($InstallDir)." -ForegroundColor Yellow
+            Write-Host ""
+            if (Confirm-Toggle -Title "Would you like to install RustyTube instead?" -YesLabel "Install" -NoLabel "Cancel") {
+                Install-Or-Update -Mode "Install"
+            }
+        } else {
+            Install-Or-Update -Mode "Update"
+        }
+    }
+    3 {
+        if (-not (Test-Path $ExeTarget)) {
+            Write-Host ""
+            Write-Host "  RustyTube is not installed on this system." -ForegroundColor Yellow
+        } else {
+            Uninstall-RustyTube
+        }
+    }
     4 { Write-Host "  Cancelled." }
 }
