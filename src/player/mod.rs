@@ -442,11 +442,12 @@ fn run_mpv_worker(
         set_opt(mpv, "keep-open", "yes");
         set_opt(mpv, "cache", "yes");
         set_opt(mpv, "cache-pause", "yes");
-        set_opt(mpv, "cache-pause-initial", "no");
-        set_opt(mpv, "cache-pause-wait", "0.3");
+        set_opt(mpv, "cache-pause-initial", "yes");
+        set_opt(mpv, "cache-pause-wait", "1.5");
         set_opt(mpv, "initial-audio-sync", "yes");
-        set_opt(mpv, "demuxer-max-bytes", "64M");
-        set_opt(mpv, "demuxer-readahead-secs", "5");
+        set_opt(mpv, "demuxer-max-bytes", "128M");
+        set_opt(mpv, "demuxer-max-back-bytes", "32M");
+        set_opt(mpv, "demuxer-readahead-secs", "25");
         set_opt(mpv, "demuxer-seekable-cache", "yes");
         set_opt(mpv, "hr-seek", "yes");
         set_opt(mpv, "video-sync", "audio");
