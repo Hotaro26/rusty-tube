@@ -287,7 +287,7 @@ impl YouTubeApp {
         let related_column = if !hide_up_next {
             Some(self.render_up_next(&watch, cx))
         } else if show_chapters_only {
-            Some(self.render_chapters_panel(&watch, cx))
+            Some(self.render_chapters_panel(&watch, false, cx))
         } else {
             None
         };
@@ -1783,6 +1783,11 @@ impl YouTubeApp {
                 )
             })
             .when(self.speed_boost_active, |this| {
+                let speed_bg = match ui_bg {
+                    PlayerUiBg::Solid => cx.theme().popover,
+                    PlayerUiBg::Glass => Hsla::from(rgb(0xffffff)).opacity(0.14),
+                    PlayerUiBg::None => Hsla::from(rgb(0x111111)).opacity(0.55),
+                };
                 this.child(
                     div()
                         .absolute()
@@ -1793,32 +1798,55 @@ impl YouTubeApp {
                         .justify_center()
                         .child(
                             div()
-                                .px_3()
+                                .px_3p5()
                                 .py_1p5()
                                 .rounded_full()
-                                .bg(rgb(0x111111).opacity(0.84))
+                                .bg(speed_bg)
+                                .when(ui_bg == PlayerUiBg::Glass, |s| {
+                                    s.backdrop_blur(px(22.)).backdrop_saturate(1.35)
+                                })
+                                .when(ui_bg == PlayerUiBg::Solid, |s| {
+                                    s.border_1().border_color(cx.theme().border)
+                                })
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(rgb(0xffffff))
+                                .text_color(ctrl_fg)
                                 .child("2x Speed »"),
                         ),
                 )
             })
-            .when(is_fullscreen && self.chapters_sidebar_open, |this| {
-                this.child(
-                    div()
-                        .id("fullscreen-chapters-drawer")
-                        .absolute()
-                        .top_4()
-                        .left_4()
-                        .w(px(330.))
-                        .bg(rgb(0x141414).opacity(0.92))
-                        .rounded(px(14.))
-                        .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(self.render_chapters_panel(watch, cx)),
-                )
+            .when(is_fullscreen, |this| {
+                let target_w = if self.chapters_sidebar_open {
+                    340.0_f32
+                } else {
+                    0.0_f32
+                };
+                let anim_w = gpui_kit::base::spring(
+                    "fullscreen-chapters-sidebar-width",
+                    target_w,
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                );
+                this.when(anim_w >= 2.0, |this| {
+                    this.child(
+                        div()
+                            .id("fullscreen-chapters-sidebar")
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(anim_w))
+                            .overflow_hidden()
+                            .bg(cx.theme().sidebar)
+                            .border_l_1()
+                            .border_color(cx.theme().border.opacity(0.45))
+                            .shadow_xl()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(self.render_chapters_panel(watch, true, cx)),
+                    )
+                })
             })
             .into_any_element()
     }
@@ -2956,6 +2984,7 @@ impl YouTubeApp {
     fn render_chapters_panel(
         &self,
         watch: &crate::youtube::WatchData,
+        full_height: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let fallback_thumb = self.watch_thumbnail_url.clone().or_else(|| {
@@ -2985,7 +3014,11 @@ impl YouTubeApp {
             .iter()
             .rposition(|(s, _, _)| cur_pos >= *s)
             .unwrap_or(0);
-        let card_bg = cx.theme().secondary.opacity(0.5);
+        let card_bg = if full_height {
+            cx.theme().sidebar
+        } else {
+            cx.theme().secondary.opacity(0.5)
+        };
         let border_col = cx.theme().border.opacity(0.5);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
@@ -2995,18 +3028,22 @@ impl YouTubeApp {
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(px(12.))
-            .bg(card_bg)
-            .border_1()
-            .border_color(border_col)
+            .when(full_height, |d| d.size_full().bg(card_bg))
+            .when(!full_height, |d| {
+                d.gap_2()
+                    .p_3()
+                    .rounded(px(12.))
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border_col)
+            })
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .when(full_height, |h| h.px_4().h(px(48.)))
                     .child(
                         div()
                             .text_sm()
@@ -3017,8 +3054,11 @@ impl YouTubeApp {
                     .child(
                         div()
                             .id("chapters-panel-close")
-                            .px_2()
-                            .py_0p5()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.))
+                            .h(px(28.))
                             .rounded_full()
                             .cursor_pointer()
                             .text_xs()
@@ -3029,7 +3069,11 @@ impl YouTubeApp {
                                 this.chapters_sidebar_open = false;
                                 cx.notify();
                             }))
-                            .child("✕"),
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(px(15.))
+                                    .text_color(muted),
+                            ),
                     ),
             )
             .child(
@@ -3038,7 +3082,8 @@ impl YouTubeApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .max_h(px(340.))
+                    .when(full_height, |l| l.flex_1().px_2().pb_3())
+                    .when(!full_height, |l| l.max_h(px(340.)))
                     .overflow_y_scroll()
                     .track_scroll(&self.chapters_scroll_handle)
                     .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -3133,7 +3178,7 @@ impl YouTubeApp {
     ) -> AnyElement {
         let chapters_panel = (self.chapters_sidebar_open
             && !parse_video_chapters(&watch.detail.description).is_empty())
-        .then(|| self.render_chapters_panel(watch, cx));
+        .then(|| self.render_chapters_panel(watch, false, cx));
         let cur_author = watch.detail.author.trim().to_string();
         let cur_channel_id = watch.detail.channel_id.clone();
         let from_label = if cur_author.is_empty() {
