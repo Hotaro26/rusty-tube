@@ -2080,6 +2080,7 @@ fn run_ytdlp_download_job(
         g.muxing = false;
     }
 
+    let cookies = crate::youtube::write_temp_ytdlp_cookies();
     let mut cmd = std::process::Command::new(&ytdlp_bin);
     cmd.args([
         "--newline",
@@ -2093,6 +2094,9 @@ fn run_ytdlp_download_job(
         "-o",
     ])
     .arg(&out_path);
+    if let Some(cpath) = cookies.path() {
+        cmd.arg("--cookies").arg(cpath);
+    }
     if let Some(cap) = caption {
         cmd.args(["--write-subs", "--sub-langs", &cap.language_code, "--embed-subs"]);
     }

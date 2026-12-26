@@ -3270,15 +3270,70 @@ pub fn ytdlp_status_string() -> String {
     }
 }
 
+pub struct TempYtdlpCookies(Option<std::path::PathBuf>);
+
+impl TempYtdlpCookies {
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.0.as_deref()
+    }
+}
+
+impl Drop for TempYtdlpCookies {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+pub fn write_temp_ytdlp_cookies() -> TempYtdlpCookies {
+    let Some(raw) = crate::auth::load_saved_cookie() else {
+        return TempYtdlpCookies(None);
+    };
+    let mut lines = vec!["# Netscape HTTP Cookie File".to_string()];
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        let Some((name, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let n = name.trim();
+        let v = val.trim();
+        if n.is_empty() {
+            continue;
+        }
+        lines.push(format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{n}\t{v}"));
+    }
+    if lines.len() <= 1 {
+        return TempYtdlpCookies(None);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "rustytube_ytdlp_cookies_{}_{stamp}.txt",
+        std::process::id()
+    ));
+    if std::fs::write(&path, lines.join("\n")).is_ok() {
+        TempYtdlpCookies(Some(path))
+    } else {
+        TempYtdlpCookies(None)
+    }
+}
+
 async fn resolve_via_ytdlp(video_id: &str) -> Option<(Vec<StreamOption>, Option<String>)> {
     let ytdlp_bin = find_ytdlp_binary()?;
     let vid = video_id.to_string();
     tokio::task::spawn_blocking(move || {
         let watch_url = format!("https://www.youtube.com/watch?v={vid}");
-        if let Ok(out) = std::process::Command::new(&ytdlp_bin)
-            .args(["--no-playlist", "--no-warnings", "-J", &watch_url])
-            .output()
-        {
+        let cookies = write_temp_ytdlp_cookies();
+        let mut cmd_j = std::process::Command::new(&ytdlp_bin);
+        cmd_j.args(["--no-playlist", "--no-warnings", "-J"]);
+        if let Some(cpath) = cookies.path() {
+            cmd_j.arg("--cookies").arg(cpath);
+        }
+        cmd_j.arg(&watch_url);
+        if let Ok(out) = cmd_j.output() {
             if out.status.success() {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                     if let Some(formats) = json.get("formats").and_then(|f| f.as_array()) {
@@ -3355,17 +3410,18 @@ async fn resolve_via_ytdlp(video_id: &str) -> Option<(Vec<StreamOption>, Option<
             }
         }
 
-        let out = std::process::Command::new(&ytdlp_bin)
-            .args([
-                "--no-playlist",
-                "--no-warnings",
-                "-f",
-                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
-                "-g",
-                &watch_url,
-            ])
-            .output()
-            .ok()?;
+        let mut cmd_g = std::process::Command::new(&ytdlp_bin);
+        cmd_g.args([
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+            "-g",
+        ]);
+        if let Some(cpath) = cookies.path() {
+            cmd_g.arg("--cookies").arg(cpath);
+        }
+        let out = cmd_g.arg(&watch_url).output().ok()?;
         if !out.status.success() {
             return None;
         }
