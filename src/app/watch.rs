@@ -3241,8 +3241,9 @@ pub(crate) fn parse_video_chapters(description: &str) -> Vec<(f64, String)> {
             }
             let prefix = &trimmed[..idx];
             let start = prefix
-                .rfind(|c: char| !c.is_ascii_digit())
-                .map(|p| p + 1)
+                .char_indices()
+                .rfind(|(_, c)| !c.is_ascii_digit())
+                .map(|(p, c)| p + c.len_utf8())
                 .unwrap_or(0);
             let candidate_prefix = &trimmed[start..];
             let end = candidate_prefix
@@ -3268,9 +3269,13 @@ pub(crate) fn parse_video_chapters(description: &str) -> Vec<(f64, String)> {
                 }
                 (nums[0] * 3600 + nums[1] * 60 + nums[2]) as f64
             };
-            let before = trimmed[..start].trim_matches(|c: char| matches!(c, '[' | '(' | '-' | '•' | ' '));
-            let after = trimmed[start + end..]
-                .trim_matches(|c: char| matches!(c, ']' | ')' | '-' | ':' | '•' | ' '));
+            let before = trimmed[..start].trim_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '[' | '(' | '-' | '•' | '–' | '—' | '\u{200b}')
+            });
+            let after = trimmed[start + end..].trim_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ']' | ')' | '-' | ':' | '•' | '–' | '—' | '\u{200b}')
+            });
             let title = if !after.is_empty() {
                 after.to_string()
             } else if !before.is_empty() {
@@ -3347,7 +3352,7 @@ pub(crate) fn format_compact_views(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_compact_views;
+    use super::{format_compact_views, parse_video_chapters};
 
     #[test]
     fn formats_compact_view_counts() {
@@ -3358,5 +3363,19 @@ mod tests {
         assert_eq!(format_compact_views("15400000"), "15M");
         assert_eq!(format_compact_views("2500000000"), "2.5B");
         assert_eq!(format_compact_views("1.4M"), "1.4M");
+    }
+
+    #[test]
+    fn parses_chapters_with_multibyte_prefixes() {
+        let desc = "\u{200b}0:00 Intro\n• [02:10] Middle\n1:23:45 — Finale\n";
+        let chapters = parse_video_chapters(desc);
+        assert_eq!(
+            chapters,
+            vec![
+                (0.0, "Intro".to_string()),
+                (130.0, "Middle".to_string()),
+                (5025.0, "Finale".to_string()),
+            ]
+        );
     }
 }
