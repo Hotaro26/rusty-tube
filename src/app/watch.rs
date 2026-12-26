@@ -280,8 +280,16 @@ impl YouTubeApp {
             self.render_player_viewport(&snapshot, &watch, player_w, Some(player_height), false, window, cx);
         let metadata_and_comments = self.render_watch_metadata(&watch, window, cx);
         let hide_up_next = self.is_zen_up_next_hidden();
-        let zen_centered = hide_up_next && !self.theater_mode;
-        let related_column = (!hide_up_next).then(|| self.render_up_next(&watch, cx));
+        let chapters_for_col = parse_video_chapters(&watch.detail.description);
+        let show_chapters_only = hide_up_next && self.chapters_sidebar_open && !chapters_for_col.is_empty();
+        let zen_centered = hide_up_next && !show_chapters_only && !self.theater_mode;
+        let related_column = if !hide_up_next {
+            Some(self.render_up_next(&watch, cx))
+        } else if show_chapters_only {
+            Some(self.render_chapters_panel(&watch, cx))
+        } else {
+            None
+        };
 
         if stacked || zen_centered {
             let watch_inner = div()
@@ -1154,6 +1162,11 @@ impl YouTubeApp {
                                         )
                                     })
                                     .when(!is_live, |d| {
+                                        let active_chap = chapters
+                                            .iter()
+                                            .rfind(|(s, _)| display_pos_secs >= *s)
+                                            .or_else(|| chapters.first())
+                                            .map(|(_, t)| t.clone());
                                         d.child(
                                             div()
                                                 .pl_1()
@@ -1163,6 +1176,55 @@ impl YouTubeApp {
                                                 .text_color(ctrl_fg)
                                                 .child(format!("{pos_str} / {dur_str}")),
                                         )
+                                        .when_some(active_chap, |d, chap_title| {
+                                            d.child(
+                                                div()
+                                                    .id("player-chapter-pill")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .max_w(px(210.))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(if self.chapters_sidebar_open {
+                                                        ctrl_hover
+                                                    } else {
+                                                        ctrl_hover.opacity(0.45)
+                                                    })
+                                                    .hover(move |s| s.bg(ctrl_hover))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.chapters_sidebar_open =
+                                                            !this.chapters_sidebar_open;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(ctrl_fg.opacity(0.7))
+                                                            .child("•"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(ctrl_fg)
+                                                            .truncate()
+                                                            .child(chap_title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(ctrl_fg.opacity(0.75))
+                                                            .child("›"),
+                                                    ),
+                                            )
+                                        })
                                     }),
                             )
                             .child(
@@ -2809,11 +2871,133 @@ impl YouTubeApp {
             .into_any_element()
     }
 
+    fn render_chapters_panel(
+        &self,
+        watch: &crate::youtube::WatchData,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chapters = parse_video_chapters(&watch.detail.description);
+        let cur_pos = self.player.snapshot().position_secs;
+        let active_idx = chapters
+            .iter()
+            .rposition(|(s, _)| cur_pos >= *s)
+            .unwrap_or(0);
+        let card_bg = cx.theme().secondary.opacity(0.5);
+        let border_col = cx.theme().border.opacity(0.5);
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let hover_bg = cx.theme().secondary;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(12.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(border_col)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(fg)
+                            .child(format!("Chapters ({})", chapters.len())),
+                    )
+                    .child(
+                        div()
+                            .id("chapters-panel-close")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(muted)
+                            .hover(move |s| s.bg(hover_bg).text_color(fg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chapters_sidebar_open = false;
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("chapters-panel-list")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .max_h(px(340.))
+                    .overflow_y_scroll()
+                    .children(chapters.into_iter().enumerate().map(|(ci, (start_s, title))| {
+                        let is_active = ci == active_idx;
+                        let ts = format_duration(start_s);
+                        div()
+                            .id(SharedString::from(format!("sidebar-chapter-{ci}")))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .when(is_active, |s| s.bg(rgb(0xff0033).opacity(0.14)))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.player.seek(start_s);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(if is_active {
+                                        rgb(0xff0033).opacity(0.22)
+                                    } else {
+                                        rgb(0x3ea6ff).opacity(0.14)
+                                    })
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(if is_active {
+                                        rgb(0xff4e6d)
+                                    } else {
+                                        rgb(0x3ea6ff)
+                                    })
+                                    .child(ts),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .truncate()
+                                    .child(title),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn render_up_next(
         &self,
         watch: &crate::youtube::WatchData,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let chapters_panel = (self.chapters_sidebar_open
+            && !parse_video_chapters(&watch.detail.description).is_empty())
+        .then(|| self.render_chapters_panel(watch, cx));
         let cur_author = watch.detail.author.trim().to_string();
         let cur_channel_id = watch.detail.channel_id.clone();
         let from_label = if cur_author.is_empty() {
@@ -2897,6 +3081,7 @@ impl YouTubeApp {
             .flex()
             .flex_col()
             .gap_2()
+            .when_some(chapters_panel, |d, panel| d.child(panel))
             .child(
                 div()
                     .text_sm()

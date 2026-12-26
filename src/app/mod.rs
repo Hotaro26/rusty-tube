@@ -382,6 +382,7 @@ pub struct YouTubeApp {
     is_seeking: bool,
     pub seek_preview_frac: Option<f32>,
     pub seek_hover_frac: Option<f32>,
+    pub chapters_sidebar_open: bool,
     pub seek_bar_bounds: Option<(f32, f32)>,
     pub seek_dur_secs: f64,
     last_frame_seq: u64,
@@ -868,6 +869,7 @@ impl YouTubeApp {
             is_seeking: false,
             seek_preview_frac: None,
             seek_hover_frac: None,
+            chapters_sidebar_open: false,
             seek_bar_bounds: None,
             seek_dur_secs: 0.0,
             last_frame_seq: 0,
@@ -3083,6 +3085,7 @@ impl YouTubeApp {
         self.is_seeking = false;
         self.seek_preview_frac = None;
         self.seek_hover_frac = None;
+        self.chapters_sidebar_open = false;
 
         if summary.thumbnail_url.is_none() && !video_id.is_empty() {
             summary.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
