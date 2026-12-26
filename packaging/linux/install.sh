@@ -2,6 +2,35 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Check runtime dependencies (libmpv + vulkan/gtk) and install if missing
+has_libmpv() {
+  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libmpv\.so'; then
+    return 0
+  fi
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists mpv 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+if ! has_libmpv; then
+  echo "libmpv not found. Attempting to install runtime dependencies..."
+  if command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get update
+    sudo apt-get install -y libmpv2 libvulkan1 libgtk-3-0 libwebkit2gtk-4.1-0 || \
+      sudo apt-get install -y mpv libmpv1 libvulkan1 libgtk-3-0
+  elif command -v dnf >/dev/null 2>&1; then
+    sudo dnf install -y mpv-libs vulkan-loader gtk3
+  elif command -v pacman >/dev/null 2>&1; then
+    sudo pacman -S --needed --noconfirm mpv vulkan-icd-loader gtk3
+  elif command -v zypper >/dev/null 2>&1; then
+    sudo zypper install -y libmpv2 libvulkan1 gtk3
+  else
+    echo "Warning: Please install libmpv (mpv) and Vulkan/GTK3 via your package manager." >&2
+  fi
+fi
+
 BIN_SRC="${SCRIPT_DIR}/youtube-gpui"
 ICON_PNG_SRC="${SCRIPT_DIR}/rustytube-512.png"
 ICON_SVG_SRC="${SCRIPT_DIR}/rustytube-app-icon.svg"

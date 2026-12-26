@@ -951,6 +951,7 @@ impl YouTubeApp {
             total_comments_text: None,
             caption_tracks: Vec::new(),
             captions: Vec::new(),
+            chapters: Vec::new(),
         });
         self.selected_quality = item.quality_label.clone();
         self.set_route(Route::Watch(item.video_id.clone()));

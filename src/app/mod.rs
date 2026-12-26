@@ -200,6 +200,7 @@ pub struct YouTubeApp {
     downloads_scroll_handle: ScrollHandle,
     pub watch_left_scroll_handle: ScrollHandle,
     pub watch_right_scroll_handle: ScrollHandle,
+    pub chapters_scroll_handle: ScrollHandle,
 
     pub search_videos: Vec<VideoSummary>,
     pub search_loading: bool,
@@ -383,6 +384,10 @@ pub struct YouTubeApp {
     pub seek_preview_frac: Option<f32>,
     pub seek_hover_frac: Option<f32>,
     pub chapters_sidebar_open: bool,
+    pub speed_boost_active: bool,
+    pub speed_before_boost: f64,
+    pub speed_hold_seq: u64,
+    pub suppress_next_player_click: bool,
     pub seek_bar_bounds: Option<(f32, f32)>,
     pub seek_dur_secs: f64,
     last_frame_seq: u64,
@@ -479,6 +484,8 @@ impl YouTubeApp {
                     let query = state.read(cx).value().trim().to_string();
                     this.show_search_suggestions = false;
                     this.search_suggestions_task = None;
+                    this.search_suggestions_seq = this.search_suggestions_seq.wrapping_add(1);
+                    this.search_suggestions.clear();
                     if !query.is_empty() {
                         this.perform_search(query, cx);
                     } else {
@@ -567,6 +574,9 @@ impl YouTubeApp {
                     _ => {}
                 }
             });
+
+        let search_blink_sub = cx.observe(&search_input, |_, _, cx| cx.notify());
+        let quick_search_blink_sub = cx.observe(&quick_search_input, |_, _, cx| cx.notify());
 
         let seek_sub = cx.subscribe_in(&seek_slider, window, |this, _, event, _, cx| match event {
             SliderEvent::Change(_) => {
@@ -676,6 +686,7 @@ impl YouTubeApp {
             downloads_scroll_handle: ScrollHandle::new(),
             watch_left_scroll_handle: ScrollHandle::new(),
             watch_right_scroll_handle: ScrollHandle::new(),
+            chapters_scroll_handle: ScrollHandle::new(),
             search_videos: Vec::new(),
             search_loading: false,
             search_loading_more: false,
@@ -870,6 +881,10 @@ impl YouTubeApp {
             seek_preview_frac: None,
             seek_hover_frac: None,
             chapters_sidebar_open: false,
+            speed_boost_active: false,
+            speed_before_boost: 1.0,
+            speed_hold_seq: 0,
+            suppress_next_player_click: false,
             seek_bar_bounds: None,
             seek_dur_secs: 0.0,
             last_frame_seq: 0,
@@ -883,6 +898,8 @@ impl YouTubeApp {
             _subscriptions: vec![
                 search_sub,
                 quick_search_sub,
+                search_blink_sub,
+                quick_search_blink_sub,
                 seek_sub,
                 vol_sub,
                 auto_hide_sub,
@@ -2961,6 +2978,9 @@ impl YouTubeApp {
     pub fn perform_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.stop_player_if_away();
         self.show_search_suggestions = false;
+        self.search_suggestions_task = None;
+        self.search_suggestions_seq = self.search_suggestions_seq.wrapping_add(1);
+        self.search_suggestions.clear();
         self.search_filter_key = "all";
         self.set_route(Route::Search(query.clone()));
         self.load_search_only(query, cx);
@@ -3086,6 +3106,10 @@ impl YouTubeApp {
         self.seek_preview_frac = None;
         self.seek_hover_frac = None;
         self.chapters_sidebar_open = false;
+        self.speed_boost_active = false;
+        self.speed_before_boost = 1.0;
+        self.speed_hold_seq = self.speed_hold_seq.wrapping_add(1);
+        self.suppress_next_player_click = false;
 
         if summary.thumbnail_url.is_none() && !video_id.is_empty() {
             summary.thumbnail_url = Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
@@ -3348,6 +3372,19 @@ impl YouTubeApp {
                                 }
                             }
                         }
+                    }
+                    let chapter_thumbs: Vec<String> = status
+                        .chapters
+                        .iter()
+                        .filter_map(|c| c.thumbnail_url.clone())
+                        .collect();
+                    if let Some(watch) = &mut app.watch_data {
+                        if watch.detail.video_id == expected_vid && !status.chapters.is_empty() {
+                            watch.chapters = status.chapters;
+                        }
+                    }
+                    for thumb in chapter_thumbs {
+                        app.enqueue_image(thumb, cx);
                     }
                     let set: HashSet<String> = status.saved_playlist_ids.into_iter().collect();
                     app.saved_video_playlists.insert(expected_vid, set);

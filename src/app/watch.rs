@@ -100,6 +100,7 @@ impl YouTubeApp {
                 total_comments_text: None,
                 caption_tracks: Vec::new(),
                 captions: Vec::new(),
+                chapters: Vec::new(),
             };
 
             if is_fullscreen {
@@ -576,7 +577,48 @@ impl YouTubeApp {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        this.speed_hold_seq = this.speed_hold_seq.wrapping_add(1);
+                        if ev.click_count >= 2 {
+                            if !this.speed_boost_active {
+                                this.speed_before_boost = this.player.snapshot().speed;
+                                this.speed_boost_active = true;
+                                this.player.set_speed(2.0);
+                            }
+                            this.suppress_next_player_click = true;
+                            cx.notify();
+                            return;
+                        }
+                        let seq = this.speed_hold_seq;
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(300))
+                                .await;
+                            let _ = this.update(cx, |app, cx| {
+                                if app.speed_hold_seq == seq && !app.speed_boost_active {
+                                    app.speed_before_boost = app.player.snapshot().speed;
+                                    app.speed_boost_active = true;
+                                    app.player.set_speed(2.0);
+                                    app.suppress_next_player_click = true;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.speed_hold_seq = this.speed_hold_seq.wrapping_add(1);
+                        if this.speed_boost_active {
+                            this.speed_boost_active = false;
+                            this.player.set_speed(this.speed_before_boost);
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.suppress_next_player_click {
+                            this.suppress_next_player_click = false;
+                            return;
+                        }
                         this.show_quality_menu = false;
                         this.show_speed_menu = false;
                         this.show_player_settings = false;
@@ -1738,6 +1780,44 @@ impl YouTubeApp {
                         }),
                 )
             })
+            .when(self.speed_boost_active, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_full()
+                                .bg(rgb(0x111111).opacity(0.84))
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(rgb(0xffffff))
+                                .child("2x Speed »"),
+                        ),
+                )
+            })
+            .when(is_fullscreen && self.chapters_sidebar_open, |this| {
+                this.child(
+                    div()
+                        .id("fullscreen-chapters-drawer")
+                        .absolute()
+                        .top_4()
+                        .left_4()
+                        .w(px(330.))
+                        .bg(rgb(0x141414).opacity(0.92))
+                        .rounded(px(14.))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(self.render_chapters_panel(watch, cx)),
+                )
+            })
             .into_any_element()
     }
 
@@ -2876,17 +2956,39 @@ impl YouTubeApp {
         watch: &crate::youtube::WatchData,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chapters = parse_video_chapters(&watch.detail.description);
+        let fallback_thumb = self.watch_thumbnail_url.clone().or_else(|| {
+            (!watch.detail.video_id.is_empty())
+                .then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", watch.detail.video_id))
+        });
+        let chapter_items: Vec<(f64, String, Option<String>)> = if !watch.chapters.is_empty() {
+            watch
+                .chapters
+                .iter()
+                .map(|c| {
+                    (
+                        c.start_secs,
+                        c.title.clone(),
+                        c.thumbnail_url.clone().or_else(|| fallback_thumb.clone()),
+                    )
+                })
+                .collect()
+        } else {
+            parse_video_chapters(&watch.detail.description)
+                .into_iter()
+                .map(|(s, t)| (s, t, fallback_thumb.clone()))
+                .collect()
+        };
         let cur_pos = self.player.snapshot().position_secs;
-        let active_idx = chapters
+        let active_idx = chapter_items
             .iter()
-            .rposition(|(s, _)| cur_pos >= *s)
+            .rposition(|(s, _, _)| cur_pos >= *s)
             .unwrap_or(0);
         let card_bg = cx.theme().secondary.opacity(0.5);
         let border_col = cx.theme().border.opacity(0.5);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let hover_bg = cx.theme().secondary;
+        let thumb_placeholder_bg = cx.theme().muted.opacity(0.5);
 
         div()
             .flex()
@@ -2908,7 +3010,7 @@ impl YouTubeApp {
                             .text_sm()
                             .font_semibold()
                             .text_color(fg)
-                            .child(format!("Chapters ({})", chapters.len())),
+                            .child(format!("Chapters ({})", chapter_items.len())),
                     )
                     .child(
                         div()
@@ -2936,56 +3038,88 @@ impl YouTubeApp {
                     .gap_1()
                     .max_h(px(340.))
                     .overflow_y_scroll()
-                    .children(chapters.into_iter().enumerate().map(|(ci, (start_s, title))| {
-                        let is_active = ci == active_idx;
-                        let ts = format_duration(start_s);
-                        div()
-                            .id(SharedString::from(format!("sidebar-chapter-{ci}")))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2p5()
-                            .px_2p5()
-                            .py_2()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .when(is_active, |s| s.bg(rgb(0xff0033).opacity(0.14)))
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.player.seek(start_s);
-                                cx.notify();
-                            }))
-                            .child(
+                    .track_scroll(&self.chapters_scroll_handle)
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .children(
+                        chapter_items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ci, (start_s, title, thumb_url))| {
+                                let is_active = ci == active_idx;
+                                let ts = format_duration(start_s);
+                                let thumb_img = thumb_url
+                                    .as_deref()
+                                    .and_then(|u| self.thumbnails.get(u).cloned());
                                 div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .bg(if is_active {
-                                        rgb(0xff0033).opacity(0.22)
-                                    } else {
-                                        rgb(0x3ea6ff).opacity(0.14)
-                                    })
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(if is_active {
-                                        rgb(0xff4e6d)
-                                    } else {
-                                        rgb(0x3ea6ff)
-                                    })
-                                    .child(ts),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(fg)
-                                    .truncate()
-                                    .child(title),
-                            )
-                    })),
+                                    .id(SharedString::from(format!("sidebar-chapter-{ci}")))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .when(is_active, |s| s.bg(rgb(0xff0033).opacity(0.14)))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.player.seek(start_s);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(64.))
+                                            .h(px(36.))
+                                            .rounded(px(6.))
+                                            .overflow_hidden()
+                                            .bg(thumb_placeholder_bg)
+                                            .when_some(thumb_img, |box_el, render_img| {
+                                                box_el.child(
+                                                    img(render_img)
+                                                        .size_full()
+                                                        .object_fit(gpui_kit::ObjectFit::Cover),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .self_start()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(4.))
+                                                    .bg(if is_active {
+                                                        rgb(0xff0033).opacity(0.22)
+                                                    } else {
+                                                        rgb(0x3ea6ff).opacity(0.14)
+                                                    })
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(if is_active {
+                                                        rgb(0xff4e6d)
+                                                    } else {
+                                                        rgb(0x3ea6ff)
+                                                    })
+                                                    .child(ts),
+                                            ),
+                                    )
+                            }),
+                    ),
             )
             .into_any_element()
     }

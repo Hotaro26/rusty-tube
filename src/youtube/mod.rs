@@ -119,6 +119,13 @@ pub struct ChannelPageData {
 }
 
 #[derive(Debug, Clone)]
+pub struct ChapterItem {
+    pub start_secs: f64,
+    pub title: String,
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct WatchData {
     pub detail: VideoDetail,
     pub stream_options: Vec<StreamOption>,
@@ -131,6 +138,7 @@ pub struct WatchData {
     pub total_comments_text: Option<String>,
     pub caption_tracks: Vec<CaptionTrackOption>,
     pub captions: Vec<CaptionCue>,
+    pub chapters: Vec<ChapterItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +152,7 @@ pub struct WatchAccountStatus {
     pub is_subscribed: bool,
     pub is_liked: bool,
     pub saved_playlist_ids: Vec<String>,
+    pub chapters: Vec<ChapterItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1794,6 +1803,7 @@ impl YouTubeService {
                 total_comments_text,
                 caption_tracks,
                 captions,
+                chapters: Vec::new(),
             })
         })
     }
@@ -2491,6 +2501,14 @@ impl YouTubeService {
                     match resp.json::<serde_json::Value>().await {
                         Ok(val) => {
                             extract_watch_account_flags(&val, &mut status);
+                            status.chapters.sort_by(|a, b| {
+                                a.start_secs
+                                    .partial_cmp(&b.start_secs)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            status.chapters.dedup_by(|a, b| {
+                                (a.start_secs - b.start_secs).abs() < 0.5 && a.title == b.title
+                            });
                             tracing::info!(
                                 video_id = %video_id,
                                 http_status = %http_status,
@@ -2621,6 +2639,42 @@ fn extract_watch_account_flags(v: &serde_json::Value, out: &mut WatchAccountStat
                     == Some(true)
                 {
                     out.is_liked = true;
+                }
+            }
+            if let Some(cr) = map.get("chapterRenderer") {
+                let title = cr
+                    .get("title")
+                    .and_then(|t| {
+                        t.get("simpleText").or_else(|| {
+                            t.get("runs")
+                                .and_then(|r| r.get(0))
+                                .and_then(|r| r.get("text"))
+                        })
+                    })
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let start_secs = cr
+                    .get("timeRangeStartMillis")
+                    .and_then(|m| {
+                        m.as_u64()
+                            .or_else(|| m.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    })
+                    .map(|ms| ms as f64 / 1000.0);
+                let thumbnail_url = cr
+                    .get("thumbnail")
+                    .and_then(|t| t.get("thumbnails"))
+                    .and_then(|arr| arr.as_array())
+                    .and_then(|arr| arr.last().or_else(|| arr.first()))
+                    .and_then(|t| t.get("url"))
+                    .and_then(|u| u.as_str())
+                    .map(normalize_url);
+                if let (Some(title), Some(start_secs)) = (title, start_secs) {
+                    out.chapters.push(ChapterItem {
+                        start_secs,
+                        title: title.to_string(),
+                        thumbnail_url,
+                    });
                 }
             }
             for child in map.values() {
