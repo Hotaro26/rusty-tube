@@ -130,6 +130,29 @@ function Add-ToUserPath {
     }
 }
 
+function Show-InfoBox {
+    param([string[]]$Rows)
+    $innerW = 54
+    foreach ($r in $Rows) {
+        $plainLen = ($r -replace '\|', '').Length
+        if ($plainLen -gt $innerW) { $innerW = $plainLen }
+    }
+    $border = "-" * ($innerW + 2)
+    Write-Host "  +$border+" -ForegroundColor DarkGray
+    foreach ($r in $Rows) {
+        $parts = $r.Split('|', 2)
+        $lbl = $parts[0]
+        $val = $parts[1]
+        $pad = " " * [Math]::Max(0, $innerW - ($lbl.Length + $val.Length))
+        $valColor = if ($lbl.StartsWith("Version:")) { "Green" } else { "Gray" }
+        Write-Host -NoNewline "  | " -ForegroundColor DarkGray
+        Write-Host -NoNewline $lbl -ForegroundColor White
+        Write-Host -NoNewline "$val$pad" -ForegroundColor $valColor
+        Write-Host " |" -ForegroundColor DarkGray
+    }
+    Write-Host "  +$border+" -ForegroundColor DarkGray
+}
+
 function Install-Or-Update {
     param([string]$Mode)
     Write-Host ""
@@ -142,11 +165,11 @@ function Install-Or-Update {
     }
 
     Write-Host ""
-    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
-    Write-Host "  | Action:  $Mode RustyTube" -ForegroundColor White
-    Write-Host "  | Version: $version" -ForegroundColor Green
-    Write-Host "  | Target:  $InstallDir" -ForegroundColor Gray
-    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
+    Show-InfoBox @(
+        "Action:  |$Mode RustyTube",
+        "Version: |$version",
+        "Target:  |$InstallDir"
+    )
     Write-Host ""
     if (-not (Confirm-Toggle -Title "Proceed with $($Mode.ToLower())?" -YesLabel "Confirm" -NoLabel "Cancel")) {
         Write-Host "  Cancelled." -ForegroundColor DarkGray
@@ -184,10 +207,10 @@ function Install-Or-Update {
 
 function Uninstall-RustyTube {
     Write-Host ""
-    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
-    Write-Host "  | Action: Uninstall RustyTube" -ForegroundColor White
-    Write-Host "  | Target: $InstallDir" -ForegroundColor Gray
-    Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkGray
+    Show-InfoBox @(
+        "Action: |Uninstall RustyTube",
+        "Target: |$InstallDir"
+    )
     Write-Host ""
     if (-not (Confirm-Toggle -Title "Remove RustyTube from this system?" -YesLabel "Uninstall" -NoLabel "Cancel")) {
         Write-Host "  Cancelled." -ForegroundColor DarkGray

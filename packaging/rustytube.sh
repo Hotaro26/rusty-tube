@@ -305,6 +305,40 @@ ensure_local_bin_on_path() {
   fi
 }
 
+draw_info_box() {
+  local inner_w=54
+  local arg max_len=0
+  for arg in "$@"; do
+    local plain="${arg#*|}"
+    (( ${#plain} > max_len )) && max_len=${#plain}
+  done
+  (( max_len > inner_w )) && inner_w=$max_len
+
+  local border=""
+  local k
+  for ((k = 0; k < inner_w + 2; k++)); do border+="─"; done
+
+  printf '  %b╭%s╮%b\n' "${DIM}" "${border}" "${RESET}"
+  for arg in "$@"; do
+    local label="${arg%%|*}"
+    local val="${arg#*|}"
+    local plain_len=$(( ${#label} + ${#val} ))
+    local pad=$(( inner_w - plain_len ))
+    (( pad < 0 )) && pad=0
+    local val_color="${RESET}"
+    if [[ "$label" == "Version: "* ]]; then
+      val_color="${BGREEN}"
+    fi
+    printf '  %b│%b %b%s%b%b%s%b%*s %b│%b\n' \
+      "${DIM}" "${RESET}" \
+      "${WHITE}" "${label}" "${RESET}" \
+      "${val_color}" "${val}" "${RESET}" \
+      "${pad}" "" \
+      "${DIM}" "${RESET}"
+  done
+  printf '  %b╰%s╯%b\n' "${DIM}" "${border}" "${RESET}"
+}
+
 do_install_or_update() {
   local mode="$1"
   local tmp_dir
@@ -330,11 +364,10 @@ do_install_or_update() {
   fi
 
   echo ""
-  echo -e "  ${DIM}╭────────────────────────────────────────────────────╮${RESET}"
-  echo -e "  ${DIM}│${RESET} ${WHITE}Action:${RESET}  ${mode} RustyTube"
-  echo -e "  ${DIM}│${RESET} ${WHITE}Version:${RESET} ${BGREEN}${version:-latest}${RESET}"
-  echo -e "  ${DIM}│${RESET} ${WHITE}Target:${RESET}  ${INSTALL_TARGET}"
-  echo -e "  ${DIM}╰────────────────────────────────────────────────────╯${RESET}"
+  draw_info_box \
+    "Action:  |${mode} RustyTube" \
+    "Version: |${version:-latest}" \
+    "Target:  |${INSTALL_TARGET}"
   echo ""
 
   if ! confirm_toggle "Proceed with ${mode,,}?" "Confirm" "Cancel"; then
@@ -396,10 +429,9 @@ do_install_or_update() {
 
 do_uninstall() {
   echo ""
-  echo -e "  ${DIM}╭────────────────────────────────────────────────────╮${RESET}"
-  echo -e "  ${DIM}│${RESET} ${WHITE}Action:${RESET} Uninstall RustyTube"
-  echo -e "  ${DIM}│${RESET} ${WHITE}Target:${RESET} ${INSTALL_TARGET}"
-  echo -e "  ${DIM}╰────────────────────────────────────────────────────╯${RESET}"
+  draw_info_box \
+    "Action: |Uninstall RustyTube" \
+    "Target: |${INSTALL_TARGET}"
   echo ""
 
   if ! confirm_toggle "Remove RustyTube from this system?" "Uninstall" "Cancel"; then
