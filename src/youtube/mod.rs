@@ -1811,37 +1811,74 @@ impl YouTubeService {
 
             let cookie_str = cookie_lock.read().await.clone();
             let mut captions = if let Some(track) = preferred_track {
-                fetch_json3_captions(&self.http, &track.base_url, cookie_str.as_deref())
-                    .await
-                    .unwrap_or_default()
+                match fetch_json3_captions(&self.http, &track.base_url, cookie_str.as_deref()).await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(
+                            video_id = %video_id,
+                            lang = %track.language_code,
+                            name = %track.name,
+                            "fetch_json3_captions failed: {e}"
+                        );
+                        Vec::new()
+                    }
+                }
             } else {
                 Vec::new()
             };
             if captions.is_empty() {
-                if let Ok(tr) = yt.get_transcript(&video_id, Some(&app_lang)).await {
-                    captions = tr
-                        .segments
-                        .into_iter()
-                        .map(|s| CaptionCue {
-                            start_ms: s.start_ms,
-                            end_ms: s.end_ms.max(s.start_ms + 1500),
-                            text: s.text,
-                        })
-                        .collect();
+                if let Some(track) = preferred_track {
+                    let mut url = track.base_url.clone();
+                    if url.starts_with('/') {
+                        url = format!("https://www.youtube.com{url}");
+                    }
+                    if !url.contains("fmt=") {
+                        url = if url.contains('?') {
+                            format!("{url}&fmt=json3")
+                        } else {
+                            format!("{url}?fmt=json3")
+                        };
+                    }
+                    if let Ok(resp) = yt.session.http_client.get(&url).send().await {
+                        if let Ok(body) = resp.text().await {
+                            if let Ok(tr) =
+                                innertube_rs::endpoints::transcript::parse_transcript_response(
+                                    &video_id,
+                                    &track.language_code,
+                                    &body,
+                                )
+                            {
+                                captions = tr
+                                    .segments
+                                    .into_iter()
+                                    .map(|s| CaptionCue {
+                                        start_ms: s.start_ms,
+                                        end_ms: s.end_ms.max(s.start_ms + 1500),
+                                        text: s.text,
+                                    })
+                                    .collect();
+                            }
+                        }
+                    }
                 }
             }
-            if captions.is_empty() {
+            if captions.is_empty() && !caption_tracks.is_empty() {
                 if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
-                    if let Ok(tr) = anon_yt.get_transcript(&video_id, Some(&app_lang)).await {
-                        captions = tr
-                            .segments
+                    if let Ok(anon_tracks) = anon_yt.get_transcript_tracks(&video_id).await {
+                        let mapped: Vec<CaptionTrackOption> = anon_tracks
                             .into_iter()
-                            .map(|s| CaptionCue {
-                                start_ms: s.start_ms,
-                                end_ms: s.end_ms.max(s.start_ms + 1500),
-                                text: s.text,
+                            .map(|t| CaptionTrackOption {
+                                language_code: t.language_code,
+                                name: t.name,
+                                base_url: t.base_url,
                             })
                             .collect();
+                        if let Some(best) = pick_preferred_caption_track(&mapped, &app_lang) {
+                            captions = fetch_json3_captions(&self.http, &best.base_url, None)
+                                .await
+                                .unwrap_or_default();
+                        }
                     }
                 }
             }
@@ -2269,12 +2306,96 @@ impl YouTubeService {
         })
     }
 
-    pub fn fetch_captions_track_blocking(&self, base_url: String) -> Result<Vec<CaptionCue>> {
+    pub fn fetch_captions_track_blocking(
+        &self,
+        video_id: String,
+        language_code: String,
+        base_url: String,
+    ) -> Result<Vec<CaptionCue>> {
         let http = self.http.clone();
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
             let cookie = cookie_lock.read().await.clone();
-            fetch_json3_captions(&http, &base_url, cookie.as_deref()).await
+            if let Ok(cues) = fetch_json3_captions(&http, &base_url, cookie.as_deref()).await {
+                if !cues.is_empty() {
+                    return Ok(cues);
+                }
+            }
+            if let Ok(yt) = Self::innertube(&client_lock, &cookie_lock).await {
+                let mut url = base_url.clone();
+                if url.starts_with('/') {
+                    url = format!("https://www.youtube.com{url}");
+                }
+                if !url.contains("fmt=") {
+                    url = if url.contains('?') {
+                        format!("{url}&fmt=json3")
+                    } else {
+                        format!("{url}?fmt=json3")
+                    };
+                }
+                if let Ok(resp) = yt.session.http_client.get(&url).send().await {
+                    if let Ok(body) = resp.text().await {
+                        if let Ok(tr) =
+                            innertube_rs::endpoints::transcript::parse_transcript_response(
+                                &video_id,
+                                &language_code,
+                                &body,
+                            )
+                        {
+                            let cues: Vec<CaptionCue> = tr
+                                .segments
+                                .into_iter()
+                                .map(|s| CaptionCue {
+                                    start_ms: s.start_ms,
+                                    end_ms: s.end_ms.max(s.start_ms + 1500),
+                                    text: s.text,
+                                })
+                                .collect();
+                            if !cues.is_empty() {
+                                return Ok(cues);
+                            }
+                        }
+                    }
+                }
+                if !video_id.is_empty() {
+                    if let Ok(tracks) = yt.get_transcript_tracks(&video_id).await {
+                        if let Some(matched) = tracks
+                            .iter()
+                            .find(|t| t.language_code.eq_ignore_ascii_case(&language_code))
+                        {
+                            if let Ok(cues) =
+                                fetch_json3_captions(&http, &matched.base_url, cookie.as_deref())
+                                    .await
+                            {
+                                if !cues.is_empty() {
+                                    return Ok(cues);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !video_id.is_empty() {
+                if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
+                    if let Ok(tracks) = anon_yt.get_transcript_tracks(&video_id).await {
+                        if let Some(matched) = tracks
+                            .iter()
+                            .find(|t| t.language_code.eq_ignore_ascii_case(&language_code))
+                        {
+                            if let Ok(cues) =
+                                fetch_json3_captions(&http, &matched.base_url, None).await
+                            {
+                                if !cues.is_empty() {
+                                    return Ok(cues);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Vec::new())
         })
     }
 
@@ -3107,12 +3228,17 @@ async fn fetch_json3_captions(
     base_url: &str,
     cookie: Option<&str>,
 ) -> Result<Vec<CaptionCue>> {
-    let url = if base_url.contains("fmt=") {
-        base_url.to_string()
-    } else if base_url.contains('?') {
-        format!("{base_url}&fmt=json3")
+    let normalized = if base_url.starts_with('/') {
+        format!("https://www.youtube.com{base_url}")
     } else {
-        format!("{base_url}?fmt=json3")
+        base_url.to_string()
+    };
+    let url = if normalized.contains("fmt=") {
+        normalized
+    } else if normalized.contains('?') {
+        format!("{normalized}&fmt=json3")
+    } else {
+        format!("{normalized}?fmt=json3")
     };
 
     let mut req = http

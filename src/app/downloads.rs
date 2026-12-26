@@ -1999,7 +1999,11 @@ fn run_download_job(
 
     let mut has_subs = false;
     if let Some(cap) = caption {
-        if let Ok(cues) = yt.fetch_captions_track_blocking(cap.base_url.clone()) {
+        if let Ok(cues) = yt.fetch_captions_track_blocking(
+            String::new(),
+            cap.language_code.clone(),
+            cap.base_url.clone(),
+        ) {
             let srt = YouTubeService::captions_to_srt(&cues);
             if !srt.is_empty() && std::fs::write(&tmp_srt, srt).is_ok() {
                 has_subs = true;

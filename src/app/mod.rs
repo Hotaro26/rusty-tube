@@ -2329,16 +2329,20 @@ impl YouTubeApp {
         self.show_player_settings = false;
         self.player_settings_tab = PlayerSettingsTab::Root;
         let base_url = t.base_url.clone();
+        let lang_code = t.language_code.clone();
         let expected_vid = self
             .watch_data
             .as_ref()
             .map(|w| w.detail.video_id.clone());
+        let vid_for_fetch = expected_vid.clone().unwrap_or_default();
         let yt = self.yt.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { yt.fetch_captions_track_blocking(base_url) })
+                .background_spawn(async move {
+                    yt.fetch_captions_track_blocking(vid_for_fetch, lang_code, base_url)
+                })
                 .await;
             this.update(cx, |app, cx| {
                 match res {
