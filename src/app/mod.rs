@@ -4505,10 +4505,12 @@ impl YouTubeApp {
     fn grid_layout(&self, window: &Window) -> (usize, f32) {
         let viewport_w: f32 = window.viewport_size().width.into();
         let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
-        let avail_w = (viewport_w - sidebar_w - 48.0).max(340.0);
-        let cols = ((avail_w / 340.0).floor() as usize).max(1);
+        let avail_w = (viewport_w - sidebar_w - 48.0).max(200.0);
+        let cols = ((avail_w / 320.0).floor() as usize).max(1);
         let gap_total = (cols.saturating_sub(1) as f32) * 16.0;
-        let card_w = ((avail_w - gap_total) / (cols as f32)).max(260.0);
+        let card_w = ((avail_w - gap_total) / (cols as f32))
+            .max(200.0)
+            .min(avail_w);
         (cols, card_w)
     }
 
@@ -4825,6 +4827,14 @@ impl YouTubeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (_cols, card_w) = self.grid_layout(window);
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let sidebar_w: f32 = if self.sidebar_collapsed { 52.0 } else { 216.0 };
+        let avail_w = (viewport_w - sidebar_w - 48.0).max(200.0);
+        let ch_cols = ((avail_w / 280.0).floor() as usize).max(1);
+        let ch_gap_total = (ch_cols.saturating_sub(1) as f32) * 12.0;
+        let ch_card_w = ((avail_w - ch_gap_total) / (ch_cols as f32))
+            .max(180.0)
+            .min(avail_w);
         let is_signed_in = self.account.is_some();
 
         if is_signed_in
@@ -4890,6 +4900,8 @@ impl YouTubeApp {
                             .id("subscriptions-channels-strip")
                             .track_scroll(&self.subscriptions_channels_scroll_handle)
                             .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_start()
@@ -5000,8 +5012,11 @@ impl YouTubeApp {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_3()
+                        .w_full()
                         .child(
                             div()
                                 .text_xl()
@@ -5019,32 +5034,66 @@ impl YouTubeApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    Button::new("toggle-all-subscriptions")
-                                        .outline()
-                                        .xsmall()
+                                .child({
+                                    let active = self.subscriptions_show_all_channels;
+                                    div()
+                                        .id("toggle-all-subscriptions")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .px_4()
+                                        .h(px(36.))
                                         .rounded_full()
-                                        .label(if self.subscriptions_show_all_channels {
-                                            "Latest videos"
-                                        } else {
-                                            "All subscriptions"
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .when(active, |s| {
+                                            s.bg(cx.theme().foreground)
+                                                .text_color(cx.theme().background)
+                                                .hover(|h| h.bg(cx.theme().foreground.opacity(0.85)))
+                                        })
+                                        .when(!active, |s| {
+                                            s.bg(cx.theme().secondary)
+                                                .text_color(cx.theme().foreground)
+                                                .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.subscriptions_show_all_channels =
                                                 !this.subscriptions_show_all_channels;
                                             cx.notify();
-                                        })),
-                                )
+                                        }))
+                                        .child(if active {
+                                            "Latest videos"
+                                        } else {
+                                            "All subscriptions"
+                                        })
+                                })
                                 .child(
-                                    Button::new("refresh-subscriptions")
-                                        .outline()
-                                        .xsmall()
+                                    div()
+                                        .id("refresh-subscriptions")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .px_4()
+                                        .h(px(36.))
                                         .rounded_full()
-                                        .loading(self.subscriptions_loading)
-                                        .label("Refresh")
+                                        .cursor_pointer()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .bg(cx.theme().secondary)
+                                        .text_color(cx.theme().foreground)
+                                        .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.refresh_subscriptions(cx);
-                                        })),
+                                        }))
+                                        .when(self.subscriptions_loading, |d| {
+                                            d.child(
+                                                gpui_kit::component::spinner::Spinner::new(),
+                                            )
+                                        })
+                                        .child("Refresh"),
                                 ),
                         ),
                 )
@@ -5104,7 +5153,7 @@ impl YouTubeApp {
                                     .flex_row()
                                     .items_center()
                                     .gap_3()
-                                    .w(px(280.))
+                                    .w(px(ch_card_w))
                                     .p_3()
                                     .rounded(px(14.))
                                     .bg(cx.theme().secondary.opacity(0.35))
