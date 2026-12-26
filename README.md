@@ -38,7 +38,7 @@
 ## Preview
 
 <p align="center">
-  <img src="assets/preview.png" alt="RustyTube Home Feed Preview" width="100%" />
+  <img src="assets/preview.gif" alt="RustyTube App Preview" width="100%" />
 </p>
 
 ---
