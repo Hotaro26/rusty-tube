@@ -64,17 +64,17 @@ draw_header() {
   local animate="${1:-1}"
   clear 2>/dev/null || true
   local banner=(
-    "  ____            _       _____      _          "
-    " |  _ \\ _   _ ___| |_ _  |_   _|   _| |__   ___ "
-    " | |_) | | | / __| __| | | | || | | | '_ \\ / _ \\"
-    " |  _ <| |_| \\__ \\ |_| |_| | || |_| | |_) |  __/"
-    " |_| \\_\\\\__,_|___/\\__|\\__, |_| \\__,_|_.__/ \\___|"
-    "                      |___/                     "
+    '  ____            _       _____      _          '
+    ' |  _ \ _   _ ___| |_ _  |_   _|   _| |__   ___ '
+    ' | |_) | | | / __| __| | | | || | | | '\''_ \ / _ \'
+    ' |  _ <| |_| \__ \ |_| |_| | || |_| | |_) |  __/'
+    ' |_| \_\\__,_|___/\__|\__, |_| \__,_|_.__/ \___|'
+    '                      |___/                     '
   )
-  echo ""
+  printf '\n'
   for line in "${banner[@]}"; do
-    echo -e "${BRED}${line}${RESET}"
-    [[ "$animate" -eq 1 ]] && sleep 0.025 2>/dev/null || true
+    printf '%b%s%b\n' "${BRED}" "${line}" "${RESET}"
+    [[ "$animate" -eq 1 ]] && sleep 0.06 2>/dev/null || true
   done
 
   local status_badge
@@ -92,19 +92,21 @@ draw_header() {
 draw_options() {
   local selected="$1"
   local options=("Install RustyTube" "Update RustyTube" "Uninstall RustyTube" "Exit")
-  local hints=("Download & install latest release" "Upgrade existing installation" "Remove app & desktop shortcuts" "Quit installer")
-  echo -e "  ${DIM}╭────────────────────────────────────────────────────╮${RESET}\033[K"
+  local hints=("Download & install latest" "Upgrade existing app" "Remove app & shortcuts" "Quit installer")
+  printf '  %b╭──────────────────────────────────────────────────────╮%b\033[K\n' "${DIM}" "${RESET}"
   for i in "${!options[@]}"; do
     local num=$((i + 1))
-    printf '\033[K'
+    local row
     if [[ "$i" -eq "$selected" ]]; then
-      echo -e "  ${DIM}│${RESET} ${BRED}❯ ${num}) ${options[$i]}${RESET}  ${DIM}— ${hints[$i]}${RESET}"
+      row="❯ ${num}) ${options[$i]}  — ${hints[$i]}"
+      printf '  %b│%b %b%-52s%b %b│%b\033[K\n' "${DIM}" "${RESET}" "${BRED}" "${row}" "${RESET}" "${DIM}" "${RESET}"
     else
-      echo -e "  ${DIM}│${RESET}   ${DIM}${num}) ${options[$i]}${RESET}"
+      row="  ${num}) ${options[$i]}"
+      printf '  %b│%b %b%-52s%b %b│%b\033[K\n' "${DIM}" "${RESET}" "${DIM}" "${row}" "${RESET}" "${DIM}" "${RESET}"
     fi
   done
-  echo -e "  ${DIM}╰────────────────────────────────────────────────────╯${RESET}\033[K"
-  echo -e "  ${DIM}↑/↓ or 1-4 to select • Enter to confirm • q to quit${RESET}\033[K"
+  printf '  %b╰──────────────────────────────────────────────────────╯%b\033[K\n' "${DIM}" "${RESET}"
+  printf '  %b↑/↓ or 1-4 to select • Enter to confirm • q to quit%b\033[K\n' "${DIM}" "${RESET}"
 }
 
 choose_action() {
