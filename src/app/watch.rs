@@ -1940,7 +1940,14 @@ impl YouTubeApp {
         let avatar = detail
             .author_avatar
             .as_ref()
-            .and_then(|u| self.thumbnails.get(u));
+            .and_then(|u| self.thumbnails.get(u))
+            .or_else(|| self.channel_avatars.get(&detail.channel_id))
+            .or_else(|| {
+                self.miniplayer_video
+                    .as_ref()
+                    .and_then(|v| v.avatar_url.as_ref())
+                    .and_then(|u| self.thumbnails.get(u))
+            });
         let initial = detail
             .author
             .chars()

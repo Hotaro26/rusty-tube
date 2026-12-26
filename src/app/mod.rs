@@ -3417,7 +3417,7 @@ impl YouTubeApp {
                 }
                 app.watch_loading = false;
                 match res {
-                    Ok(watch) => {
+                    Ok(mut watch) => {
                         if !app.is_zen_up_next_hidden() {
                             app.enqueue_video_images(&watch.related_videos, cx);
                             if let Some(next_vid) = app
@@ -3429,8 +3429,16 @@ impl YouTubeApp {
                                 app.yt.prefetch_fast_streams(next_vid);
                             }
                         }
+                        if watch.detail.author_avatar.is_none() {
+                            watch.detail.author_avatar = app
+                                .miniplayer_video
+                                .as_ref()
+                                .and_then(|v| v.avatar_url.clone());
+                        }
                         if let Some(avatar) = &watch.detail.author_avatar {
                             app.enqueue_image(avatar.clone(), cx);
+                        } else if !watch.detail.channel_id.is_empty() {
+                            app.enqueue_channel_avatar(watch.detail.channel_id.clone(), cx);
                         }
                         if !app.is_zen_comments_hidden() {
                             for c in &watch.comments {
