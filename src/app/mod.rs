@@ -429,7 +429,7 @@ impl YouTubeApp {
         let saved_show_skeletons = load_saved_bool("show_skeletons", true);
         let saved_animated_icons = load_saved_bool("animated_icons", true);
         set_animated_icons_enabled(saved_animated_icons);
-        let saved_minimize_to_tray = load_saved_bool("minimize_to_tray", false);
+        let saved_minimize_to_tray = load_saved_bool("minimize_to_tray", true);
         MINIMIZE_TO_TRAY_ENABLED.store(saved_minimize_to_tray, Ordering::Relaxed);
         cx.set_quit_mode(if saved_minimize_to_tray {
             gpui_kit::QuitMode::Explicit
