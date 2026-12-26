@@ -62,7 +62,7 @@ Paste into your terminal to interactively install, update, or uninstall RustyTub
 Or download the latest prebuilt binary manually for **Linux**, **Windows**, or **macOS** from [GitHub Releases](https://github.com/Hotaro26/rusty-tube/releases/latest).
 
 <details open>
-<summary><b>Linux (Ubuntu / Debian `.deb` & Portable `.tar.gz`)</b></summary>
+<summary><b>Linux (Ubuntu / Debian <code>.deb</code> &amp; Portable <code>.tar.gz</code>)</b></summary>
 <br />
 
 * **Debian / Ubuntu (`.deb`)**:
@@ -84,7 +84,7 @@ Or download the latest prebuilt binary manually for **Linux**, **Windows**, or *
 </details>
 
 <details>
-<summary><b>Windows (`x86_64` `.zip`)</b></summary>
+<summary><b>Windows (<code>x86_64</code> <code>.zip</code>)</b></summary>
 <br />
 
 1. Download `rustytube-windows-x86_64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest).
@@ -95,7 +95,7 @@ Or download the latest prebuilt binary manually for **Linux**, **Windows**, or *
 </details>
 
 <details>
-<summary><b>macOS (`arm64` Apple Silicon `.zip`)</b></summary>
+<summary><b>macOS (<code>arm64</code> Apple Silicon <code>.zip</code>)</b></summary>
 <br />
 
 1. Download `rustytube-macos-arm64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest) and unzip it.
