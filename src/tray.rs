@@ -1,4 +1,6 @@
 use std::sync::{OnceLock, RwLock};
+#[cfg(target_os = "linux")]
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayAction {
@@ -26,15 +28,36 @@ pub struct MprisState {
 }
 
 static MPRIS_STATE: OnceLock<RwLock<MprisState>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static MPRIS_NOTIFY: OnceLock<Notify> = OnceLock::new();
 
 fn mpris_state_lock() -> &'static RwLock<MprisState> {
     MPRIS_STATE.get_or_init(|| RwLock::new(MprisState::default()))
 }
 
+#[cfg(target_os = "linux")]
+fn mpris_notify() -> &'static Notify {
+    MPRIS_NOTIFY.get_or_init(Notify::new)
+}
+
 pub fn update_mpris_state(state: MprisState) {
+    let mut changed = false;
     if let Ok(mut guard) = mpris_state_lock().write() {
+        changed = guard.title != state.title
+            || guard.artist != state.artist
+            || guard.art_url != state.art_url
+            || guard.video_id != state.video_id
+            || guard.is_playing != state.is_playing
+            || guard.has_track != state.has_track
+            || (guard.duration_secs - state.duration_secs).abs() > 0.5;
         *guard = state;
     }
+    #[cfg(target_os = "linux")]
+    if changed {
+        mpris_notify().notify_one();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = changed;
 }
 
 #[cfg(target_os = "linux")]
@@ -442,19 +465,69 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
                     Err(_) => None,
                 };
 
-                let mpris_name = format!("org.mpris.MediaPlayer2.rustytube.instance{}", std::process::id());
-                let mpris_root = MprisRoot { tx: tx.clone() };
-                let mpris_player = MprisPlayer { tx };
-                let _mpris_handle = match zbus::connection::Builder::session()
-                    .and_then(|b| b.name(mpris_name.as_str()))
-                    .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", mpris_root))
-                    .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", mpris_player))
+                let base_mpris = "org.mpris.MediaPlayer2.rustytube".to_string();
+                let inst_mpris = format!("org.mpris.MediaPlayer2.rustytube.instance{}", std::process::id());
+                let mpris_conn = match zbus::connection::Builder::session()
+                    .and_then(|b| b.name(base_mpris.as_str()))
+                    .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisRoot { tx: tx.clone() }))
+                    .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisPlayer { tx: tx.clone() }))
                 {
-                    Ok(b) => b.build().await.ok(),
-                    Err(_) => None,
+                    Ok(b) => match b.build().await {
+                        Ok(c) => {
+                            tracing::info!(bus_name = %base_mpris, "Registered MPRIS2 D-Bus service");
+                            Some(c)
+                        }
+                        Err(_) => {
+                            match zbus::connection::Builder::session()
+                                .and_then(|b| b.name(inst_mpris.as_str()))
+                                .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisRoot { tx: tx.clone() }))
+                                .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisPlayer { tx }))
+                            {
+                                Ok(b2) => match b2.build().await {
+                                    Ok(c) => {
+                                        tracing::info!(bus_name = %inst_mpris, "Registered MPRIS2 D-Bus service");
+                                        Some(c)
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Failed to build MPRIS2 D-Bus connection: {e}");
+                                        None
+                                    }
+                                },
+                                Err(e) => {
+                                    tracing::warn!("Failed to configure MPRIS2 D-Bus connection: {e}");
+                                    None
+                                }
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!("Failed to open session D-Bus for MPRIS2: {e}");
+                        None
+                    }
                 };
 
-                std::future::pending::<()>().await;
+                if let Some(conn) = mpris_conn {
+                    let notify = mpris_notify();
+                    loop {
+                        notify.notified().await;
+                        if let Ok(iface_ref) = conn
+                            .object_server()
+                            .interface::<_, MprisPlayer>("/org/mpris/MediaPlayer2")
+                            .await
+                        {
+                            let iface = iface_ref.get().await;
+                            let ctxt = iface_ref.signal_emitter();
+                            let _ = iface.playback_status_changed(ctxt).await;
+                            let _ = iface.metadata_changed(ctxt).await;
+                            let _ = iface.can_play_changed(ctxt).await;
+                            let _ = iface.can_pause_changed(ctxt).await;
+                            let _ = iface.can_seek_changed(ctxt).await;
+                            let _ = iface.can_go_next_changed(ctxt).await;
+                        }
+                    }
+                } else {
+                    std::future::pending::<()>().await;
+                }
             });
         });
 }
