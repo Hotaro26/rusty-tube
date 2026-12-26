@@ -103,7 +103,21 @@ src/
 
 ## Get Started
 
-Download the latest prebuilt binary for **Linux**, **Windows**, or **macOS** from [GitHub Releases](https://github.com/Hotaro26/rusty-tube/releases/latest).
+### Quick Interactive Installer (Install / Update / Uninstall)
+
+Paste into your terminal to interactively install, update, or uninstall RustyTube:
+
+* **Linux & macOS (`bash` / `zsh`)**:
+  ```bash
+  bash -c "$(curl -sSL https://raw.githubusercontent.com/Hotaro26/rusty-tube/main/packaging/rustytube.sh)"
+  ```
+
+* **Windows (`PowerShell`)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/Hotaro26/rusty-tube/main/packaging/rustytube.ps1 | iex
+  ```
+
+Or download the latest prebuilt binary manually for **Linux**, **Windows**, or **macOS** from [GitHub Releases](https://github.com/Hotaro26/rusty-tube/releases/latest).
 
 <details open>
 <summary><b>Linux (Ubuntu / Debian `.deb` & Portable `.tar.gz`)</b></summary>
