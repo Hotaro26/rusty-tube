@@ -2410,45 +2410,21 @@ impl YouTubeApp {
         cx.notify();
     }
 
-    pub fn expand_true_miniplayer(&mut self, mini_window: &mut Window, cx: &mut Context<Self>) {
+    pub fn prepare_return_from_true_miniplayer(&mut self, pause: bool, cx: &mut Context<Self>) {
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         self.true_miniplayer_window = None;
         self.miniplayer_active = false;
         self.miniplayer_drag_offset = None;
+        if pause {
+            self.record_current_playback_progress(true);
+            self.player.set_paused(true);
+        }
         if let Some(v) = &self.miniplayer_video {
             let vid = v.video_id.clone();
             if !matches!(self.route, Route::Watch(ref cur) if cur == &vid) {
                 self.set_route(Route::Watch(vid));
             }
         }
-        let mini_handle = mini_window.window_handle();
-        crate::open_or_activate_main_window_then(cx, move |cx| {
-            let _ = mini_handle.update(cx, |_, w, _| {
-                w.remove_window();
-            });
-        });
-        cx.notify();
-    }
-
-    pub fn close_true_miniplayer(&mut self, mini_window: &mut Window, cx: &mut Context<Self>) {
-        cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
-        self.true_miniplayer_window = None;
-        self.miniplayer_active = false;
-        self.miniplayer_drag_offset = None;
-        self.record_current_playback_progress(true);
-        self.player.set_paused(true);
-        if let Some(v) = &self.miniplayer_video {
-            let vid = v.video_id.clone();
-            if !matches!(self.route, Route::Watch(ref cur) if cur == &vid) {
-                self.set_route(Route::Watch(vid));
-            }
-        }
-        let mini_handle = mini_window.window_handle();
-        crate::open_or_activate_main_window_then(cx, move |cx| {
-            let _ = mini_handle.update(cx, |_, w, _| {
-                w.remove_window();
-            });
-        });
         cx.notify();
     }
 

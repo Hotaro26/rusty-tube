@@ -34,19 +34,9 @@ impl TrueMiniplayerView {
         let app_for_close = app.clone();
         window.on_window_should_close(cx, move |mini_win, cx| {
             let should_reopen = app_for_close.update(cx, |app, cx| {
-                let was_open = app.true_miniplayer_window.take().is_some();
+                let was_open = app.true_miniplayer_window.is_some();
                 if was_open {
-                    cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
-                    app.record_current_playback_progress(true);
-                    app.player.set_paused(true);
-                    app.miniplayer_active = false;
-                    if let Some(v) = &app.miniplayer_video {
-                        let vid = v.video_id.clone();
-                        if !matches!(app.route, Route::Watch(ref cur) if cur == &vid) {
-                            app.set_route(Route::Watch(vid));
-                        }
-                    }
-                    cx.notify();
+                    app.prepare_return_from_true_miniplayer(true, cx);
                 }
                 was_open
             });
@@ -103,6 +93,18 @@ impl TrueMiniplayerView {
             last_is_loading: false,
             _poll_task: poll_task,
         }
+    }
+
+    fn exit_to_main_window(&self, pause: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| {
+            app.prepare_return_from_true_miniplayer(pause, cx);
+        });
+        let mini_handle = window.window_handle();
+        crate::open_or_activate_main_window_then(cx, move |cx| {
+            let _ = mini_handle.update(cx, |_, w, _| {
+                w.remove_window();
+            });
+        });
     }
 }
 
@@ -183,9 +185,7 @@ impl Render for TrueMiniplayerView {
                         });
                     }
                     "escape" | "i" => {
-                        this.app.update(cx, |app, cx| {
-                            app.expand_true_miniplayer(window, cx);
-                        });
+                        this.exit_to_main_window(false, window, cx);
                     }
                     _ => {}
                 }
@@ -280,9 +280,7 @@ impl Render for TrueMiniplayerView {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.app.update(cx, |app, cx| {
-                                            app.expand_true_miniplayer(window, cx);
-                                        });
+                                        this.exit_to_main_window(false, window, cx);
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::Maximize2)
@@ -319,9 +317,7 @@ impl Render for TrueMiniplayerView {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.app.update(cx, |app, cx| {
-                                            app.close_true_miniplayer(window, cx);
-                                        });
+                                        this.exit_to_main_window(true, window, cx);
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::X)
@@ -522,9 +518,7 @@ impl Render for TrueMiniplayerView {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.app.update(cx, |app, cx| {
-                                    app.expand_true_miniplayer(window, cx);
-                                });
+                                this.exit_to_main_window(false, window, cx);
                             }))
                             .child(
                                 Icon::new(LucideIcon::Maximize2)

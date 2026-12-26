@@ -7,7 +7,7 @@ mod youtube;
 use app::YouTubeApp;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext as _, AssetSource, Bounds, Entity, Global, Result, SharedString, Size, TaskExt as _,
+    AppContext as _, AssetSource, Bounds, Entity, Global, Result, SharedString, Size,
     WindowBounds, WindowOptions, px,
 };
 
