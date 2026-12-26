@@ -1180,6 +1180,13 @@ impl YouTubeApp {
                                 app.skipped_sponsor_uuids.insert(seg.uuid.clone());
                                 let is_manual = mode == "manual";
                                 if !is_manual {
+                                    tracing::info!(
+                                        category = %seg.category,
+                                        start = seg.start_secs,
+                                        end = seg.end_secs,
+                                        pos = snap.position_secs,
+                                        "SponsorBlock auto-skipping segment"
+                                    );
                                     app.player.seek(seg.end_secs);
                                 }
                                 app.sponsor_skip_notice = Some(SponsorSkipNotice {
@@ -3115,6 +3122,8 @@ impl YouTubeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record_current_playback_progress(true);
+        self.player.stop();
         self.set_route(Route::Watch(summary.video_id.clone()));
         self.open_video_without_history_push(summary, window, cx);
     }
