@@ -17,8 +17,14 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "${OS}" in
-  Linux)  PLATFORM_NAME="Linux (${ARCH})" ;;
-  Darwin) PLATFORM_NAME="macOS (${ARCH})" ;;
+  Linux)
+    PLATFORM_NAME="Linux (${ARCH})"
+    INSTALL_TARGET="${HOME}/.local/bin/youtube-gpui"
+    ;;
+  Darwin)
+    PLATFORM_NAME="macOS (${ARCH})"
+    INSTALL_TARGET="/Applications/RustyTube.app"
+    ;;
   *)
     echo -e "${RED}Unsupported OS: ${OS}. On Windows, run rustytube.ps1 in PowerShell.${RESET}" >&2
     exit 1
@@ -30,9 +36,15 @@ if ! command -v curl >/dev/null 2>&1; then
   exit 1
 fi
 
-draw_menu() {
-  local selected="$1"
-  local options=("Install RustyTube" "Update RustyTube" "Uninstall RustyTube" "Exit")
+show_cursor() {
+  printf '\033[?25h' >/dev/tty 2>/dev/null || true
+}
+
+hide_cursor() {
+  printf '\033[?25l' >/dev/tty 2>/dev/null || true
+}
+
+draw_header() {
   clear 2>/dev/null || true
   echo -e "${RED}${BOLD}"
   echo "  ____            _       _____      _          "
@@ -41,19 +53,25 @@ draw_menu() {
   echo " |  _ <| |_| \\__ \\ |_| |_| | || |_| | |_) |  __/"
   echo " |_| \\_\\\\__,_|___/\\__|\\__, |_| \\__,_|_.__/ \\___|"
   echo "                      |___/                     "
-  echo -e "${RESET}${DIM}  Desktop Installer • ${PLATFORM_NAME}${RESET}"
+  echo -e "${RESET}  ${BOLD}Developer:${RESET} Hotaro26  ${DIM}•  https://github.com/${REPO}${RESET}"
+  echo -e "  ${DIM}Desktop Installer • ${PLATFORM_NAME}${RESET}"
   echo ""
   echo -e "  ${BOLD}Use ↑/↓ (or 1-4) and press Enter:${RESET}"
   echo ""
+}
+
+draw_options() {
+  local selected="$1"
+  local options=("Install RustyTube" "Update RustyTube" "Uninstall RustyTube" "Exit")
   for i in "${!options[@]}"; do
     local num=$((i + 1))
+    printf '\033[K'
     if [[ "$i" -eq "$selected" ]]; then
       echo -e "  ${RED}${BOLD}❯ ${num}) ${options[$i]}${RESET}"
     else
       echo -e "    ${DIM}${num}) ${options[$i]}${RESET}"
     fi
   done
-  echo ""
 }
 
 choose_action() {
@@ -67,40 +85,90 @@ choose_action() {
 
   local old_tty
   old_tty="$(stty -g </dev/tty 2>/dev/null || true)"
-  trap '[[ -n "${old_tty:-}" ]] && stty "${old_tty}" </dev/tty 2>/dev/null || true' RETURN
+  cleanup_tty() {
+    show_cursor
+    [[ -n "${old_tty:-}" ]] && stty "${old_tty}" </dev/tty 2>/dev/null || true
+  }
+  trap cleanup_tty RETURN INT TERM
+
+  hide_cursor
+  draw_header >/dev/tty
+  draw_options "$selected" >/dev/tty
 
   while true; do
-    draw_menu "$selected" >/dev/tty
     IFS= read -rsn1 key </dev/tty || break
+    local redraw=0
     case "$key" in
       $'\x1b')
         IFS= read -rsn2 -t 0.1 rest </dev/tty || true
         case "$rest" in
-          "[A"|"OA") selected=$(( (selected - 1 + count) % count )) ;;
-          "[B"|"OB") selected=$(( (selected + 1) % count )) ;;
+          "[A"|"OA") selected=$(( (selected - 1 + count) % count )); redraw=1 ;;
+          "[B"|"OB") selected=$(( (selected + 1) % count )); redraw=1 ;;
         esac
         ;;
-      k|K) selected=$(( (selected - 1 + count) % count )) ;;
-      j|J) selected=$(( (selected + 1) % count )) ;;
+      k|K) selected=$(( (selected - 1 + count) % count )); redraw=1 ;;
+      j|J) selected=$(( (selected + 1) % count )); redraw=1 ;;
       1) echo "1"; return ;;
       2) echo "2"; return ;;
       3) echo "3"; return ;;
       4|q|Q) echo "4"; return ;;
       "") echo "$((selected + 1))"; return ;;
     esac
+    if [[ "$redraw" -eq 1 ]]; then
+      printf '\033[%dA' "$count" >/dev/tty
+      draw_options "$selected" >/dev/tty
+    fi
   done
   echo "$((selected + 1))"
 }
 
-fetch_asset_url() {
-  local pattern="$1"
-  local json
-  json="$(curl -fsSL -H "User-Agent: RustyTube-Installer" "${API_URL}")"
+fetch_release_json() {
+  curl -fsSL -H "User-Agent: RustyTube-Installer" "${API_URL}"
+}
+
+extract_tag_name() {
+  echo "$1" | grep -oE '"tag_name":[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"([^"]+)"$/\1/'
+}
+
+extract_asset_url() {
+  local json="$1"
+  local pattern="$2"
   echo "${json}" \
     | grep -oE '"browser_download_url":[[:space:]]*"[^"]+"' \
     | sed -E 's/.*"([^"]+)"$/\1/' \
     | grep -E "${pattern}" \
     | head -n1
+}
+
+confirm_prompt() {
+  local prompt="$1"
+  if [[ ! -r /dev/tty ]]; then
+    return 0
+  fi
+  local reply
+  printf "  %b" "$prompt" >/dev/tty
+  IFS= read -r reply </dev/tty || reply="n"
+  case "$reply" in
+    ""|y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+ensure_local_bin_on_path() {
+  local bin_dir="${HOME}/.local/bin"
+  if [[ ":${PATH}:" == *":${bin_dir}:"* ]]; then
+    return 0
+  fi
+  local rc_file=""
+  if [[ -n "${ZSH_VERSION:-}" ]] || [[ "${SHELL:-}" == */zsh ]]; then
+    rc_file="${HOME}/.zshrc"
+  else
+    rc_file="${HOME}/.bashrc"
+  fi
+  if [[ -n "${rc_file}" ]] && ! grep -qs '\.local/bin' "${rc_file}" 2>/dev/null; then
+    printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "${rc_file}"
+    echo -e "  ${DIM}Added ~/.local/bin to PATH in ${rc_file}${RESET}"
+  fi
 }
 
 do_install_or_update() {
@@ -109,21 +177,43 @@ do_install_or_update() {
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "${tmp_dir}"' RETURN
 
-  echo -e "${CYAN}Fetching latest RustyTube release...${RESET}"
+  echo ""
+  echo -e "  ${CYAN}Checking latest RustyTube release...${RESET}"
+  local rel_json version url
+  rel_json="$(fetch_release_json)"
+  version="$(extract_tag_name "${rel_json}")"
+
   if [[ "${OS}" == "Linux" ]]; then
-    local url
-    url="$(fetch_asset_url 'rustytube-linux-x86_64\.tar\.gz$')"
-    if [[ -z "${url}" ]]; then
-      echo -e "${RED}Could not find Linux release asset at ${API_URL}.${RESET}" >&2
-      exit 1
-    fi
-    echo -e "${CYAN}${mode}ing from ${url}...${RESET}"
+    url="$(extract_asset_url "${rel_json}" 'rustytube-linux-x86_64\.tar\.gz$')"
+  else
+    url="$(extract_asset_url "${rel_json}" 'rustytube-macos-arm64\.zip$')"
+  fi
+
+  if [[ -z "${url}" ]]; then
+    echo -e "  ${RED}Could not find release asset for ${PLATFORM_NAME} at ${API_URL}.${RESET}" >&2
+    exit 1
+  fi
+
+  echo ""
+  echo -e "  ${BOLD}Action:${RESET}  ${mode} RustyTube"
+  echo -e "  ${BOLD}Version:${RESET} ${GREEN}${version:-latest}${RESET}"
+  echo -e "  ${BOLD}Path:${RESET}    ${INSTALL_TARGET}"
+  echo ""
+
+  if ! confirm_prompt "${BOLD}Proceed with ${mode,,}? [Y/n]: ${RESET}"; then
+    echo "  Cancelled."
+    exit 0
+  fi
+
+  echo ""
+  echo -e "  ${CYAN}Downloading ${version:-latest}...${RESET}"
+  if [[ "${OS}" == "Linux" ]]; then
     curl -fL --progress-bar "${url}" -o "${tmp_dir}/rustytube.tar.gz"
     tar -xzf "${tmp_dir}/rustytube.tar.gz" -C "${tmp_dir}"
     local stage_dir
     stage_dir="$(find "${tmp_dir}" -maxdepth 2 -type f -name 'install.sh' -exec dirname {} \; | head -n1)"
     if [[ -z "${stage_dir}" ]]; then
-      echo -e "${RED}Extracted archive is missing install.sh.${RESET}" >&2
+      echo -e "  ${RED}Extracted archive is missing install.sh.${RESET}" >&2
       exit 1
     fi
     bash "${stage_dir}/install.sh"
@@ -131,15 +221,10 @@ do_install_or_update() {
       mkdir -p "${HOME}/.local/share/rustytube"
       install -m 755 "${stage_dir}/uninstall.sh" "${HOME}/.local/share/rustytube/uninstall.sh"
     fi
-    echo -e "${GREEN}${BOLD}✓ RustyTube ${mode,,}ed successfully!${RESET}"
-  elif [[ "${OS}" == "Darwin" ]]; then
-    local url
-    url="$(fetch_asset_url 'rustytube-macos-arm64\.zip$')"
-    if [[ -z "${url}" ]]; then
-      echo -e "${RED}Could not find macOS release asset at ${API_URL}.${RESET}" >&2
-      exit 1
-    fi
-    echo -e "${CYAN}${mode}ing from ${url}...${RESET}"
+    ensure_local_bin_on_path
+    echo ""
+    echo -e "  ${GREEN}${BOLD}✓ RustyTube ${version} installed to ${INSTALL_TARGET}${RESET}"
+  else
     curl -fL --progress-bar "${url}" -o "${tmp_dir}/rustytube.zip"
     ditto -xk "${tmp_dir}/rustytube.zip" "${tmp_dir}/extracted"
     local stage_dir
@@ -150,7 +235,7 @@ do_install_or_update() {
       local app_src
       app_src="$(find "${tmp_dir}/extracted" -maxdepth 3 -type d -name 'RustyTube.app' | head -n1)"
       if [[ -z "${app_src}" ]]; then
-        echo -e "${RED}Extracted archive is missing RustyTube.app.${RESET}" >&2
+        echo -e "  ${RED}Extracted archive is missing RustyTube.app.${RESET}" >&2
         exit 1
       fi
       xattr -dr com.apple.quarantine "${app_src}" 2>/dev/null || true
@@ -158,12 +243,23 @@ do_install_or_update() {
       cp -R "${app_src}" "/Applications/RustyTube.app"
       xattr -dr com.apple.quarantine "/Applications/RustyTube.app" 2>/dev/null || true
     fi
-    echo -e "${GREEN}${BOLD}✓ RustyTube ${mode,,}ed to /Applications/RustyTube.app!${RESET}"
+    echo ""
+    echo -e "  ${GREEN}${BOLD}✓ RustyTube ${version} installed to ${INSTALL_TARGET}${RESET}"
   fi
 }
 
 do_uninstall() {
-  echo -e "${YELLOW}Uninstalling RustyTube...${RESET}"
+  echo ""
+  echo -e "  ${BOLD}Action:${RESET} Uninstall RustyTube"
+  echo -e "  ${BOLD}Path:${RESET}   ${INSTALL_TARGET}"
+  echo ""
+
+  if ! confirm_prompt "${YELLOW}${BOLD}Proceed with uninstall? [Y/n]: ${RESET}"; then
+    echo "  Cancelled."
+    exit 0
+  fi
+
+  echo ""
   if [[ "${OS}" == "Linux" ]]; then
     if [[ -x "${HOME}/.local/share/rustytube/uninstall.sh" ]]; then
       bash "${HOME}/.local/share/rustytube/uninstall.sh"
@@ -181,22 +277,17 @@ do_uninstall() {
       if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" || true
       fi
-      echo "Uninstalled RustyTube from ${HOME}/.local"
     fi
-  elif [[ "${OS}" == "Darwin" ]]; then
-    local app_dst="/Applications/RustyTube.app"
-    if [[ -d "${app_dst}" ]]; then
+  else
+    if [[ -d "${INSTALL_TARGET}" ]]; then
       if [[ -w "/Applications" ]]; then
-        rm -rf "${app_dst}"
+        rm -rf "${INSTALL_TARGET}"
       else
-        sudo rm -rf "${app_dst}"
+        sudo rm -rf "${INSTALL_TARGET}"
       fi
-      echo "Removed ${app_dst}"
-    else
-      echo "RustyTube.app is not installed in /Applications."
     fi
   fi
-  echo -e "${GREEN}${BOLD}✓ Uninstall complete.${RESET}"
+  echo -e "  ${GREEN}${BOLD}✓ RustyTube uninstalled.${RESET}"
 }
 
 ACTION="$(choose_action)"
@@ -204,5 +295,5 @@ case "${ACTION}" in
   1) do_install_or_update "Install" ;;
   2) do_install_or_update "Update" ;;
   3) do_uninstall ;;
-  4) echo "Cancelled."; exit 0 ;;
+  4) echo "  Cancelled."; exit 0 ;;
 esac
