@@ -277,6 +277,9 @@ pub struct YouTubeApp {
     pub dragging_sidebar_item: Option<usize>,
     pub player_ui_bg: PlayerUiBg,
     pub quick_search_bg: QuickSearchBg,
+    pub quick_search_blur_enabled: bool,
+    pub quick_search_blur_intensity: f32,
+    pub quick_search_blur_slider: Entity<SliderState>,
     pub logo_refresh_trigger: LogoRefreshTrigger,
     pub last_logo_click: Option<std::time::Instant>,
     pub ui_scale: f32,
@@ -348,6 +351,7 @@ pub struct YouTubeApp {
     focus_handle: FocusHandle,
 
     pub history: Vec<VideoSummary>,
+    pub hidden_video_ids: HashSet<String>,
     pub refresh_seen_ids: HashSet<String>,
     pub subscribed_channels: HashSet<String>,
     pub liked_videos: HashSet<String>,
@@ -476,6 +480,14 @@ impl YouTubeApp {
         let live_chat_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Chat in live stream…"));
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.5));
+        let saved_qs_blur_intensity = load_saved_f32("quick_search_blur_intensity", 10.0).clamp(4.0, 48.0);
+        let quick_search_blur_slider = cx.new(|_| {
+            SliderState::new()
+                .min(4.0)
+                .max(48.0)
+                .step(2.0)
+                .default_value(saved_qs_blur_intensity)
+        });
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -642,6 +654,19 @@ impl YouTubeApp {
             save_f32_setting("subtitle_bg_opacity", op);
             cx.notify();
         });
+        let qs_blur_sub =
+            cx.subscribe_in(&quick_search_blur_slider, window, |this, _, event, _, cx| match event {
+                SliderEvent::Change(val) => {
+                    this.quick_search_blur_intensity = val.start().clamp(4.0, 48.0);
+                    cx.notify();
+                }
+                SliderEvent::Release(val) => {
+                    let v = val.start().clamp(4.0, 48.0);
+                    this.quick_search_blur_intensity = v;
+                    save_f32_setting("quick_search_blur_intensity", v);
+                    cx.notify();
+                }
+            });
         let live_chat_sub = cx.subscribe_in(&live_chat_input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_live_chat_message(window, cx);
@@ -801,6 +826,9 @@ impl YouTubeApp {
                 "translucent" => QuickSearchBg::Translucent,
                 _ => QuickSearchBg::Solid,
             },
+            quick_search_blur_enabled: load_saved_bool("quick_search_blur_enabled", true),
+            quick_search_blur_intensity: saved_qs_blur_intensity,
+            quick_search_blur_slider,
             logo_refresh_trigger: match load_saved_string("logo_refresh_trigger", "both").as_str() {
                 "double_click" => LogoRefreshTrigger::DoubleClick,
                 "right_click" => LogoRefreshTrigger::RightClick,
@@ -880,6 +908,7 @@ impl YouTubeApp {
             notifications: Vec::new(),
             focus_handle,
             history: Vec::new(),
+            hidden_video_ids: load_hidden_video_ids(),
             refresh_seen_ids: HashSet::new(),
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
@@ -960,6 +989,7 @@ impl YouTubeApp {
                 auto_hide_sub,
                 sub_size_sub,
                 sub_opacity_sub,
+                qs_blur_sub,
                 live_chat_sub,
                 swipe_sub,
             ],
@@ -1036,10 +1066,12 @@ impl YouTubeApp {
                 if !cached_home.chips.is_empty() {
                     app.home_chips = cached_home.chips;
                 }
-                if !cached_home.videos.is_empty() {
-                    app.prewarm_cached_video_images(&cached_home.videos);
-                    app.enqueue_video_images(&cached_home.videos, cx);
-                    app.feed_videos = cached_home.videos;
+                let mut videos = cached_home.videos;
+                videos.retain(|v| !app.hidden_video_ids.contains(&v.video_id));
+                if !videos.is_empty() {
+                    app.prewarm_cached_video_images(&videos);
+                    app.enqueue_video_images(&videos, cx);
+                    app.feed_videos = videos;
                     app.home_continuation = cached_home.continuation_token;
                     app.feed_loading = false;
                     app.feed_error = None;
@@ -3123,7 +3155,9 @@ impl YouTubeApp {
                                 data.continuation_token.as_deref(),
                             );
                         }
-                        app.feed_videos = data.videos;
+                        let mut videos = data.videos;
+                        videos.retain(|v| !app.hidden_video_ids.contains(&v.video_id));
+                        app.feed_videos = videos;
                         app.home_continuation = data.continuation_token;
                         app.refresh_cache_size(cx);
                     }
@@ -7618,6 +7652,8 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let hidden = (1.0 - anim_p).clamp(0.0, 1.0);
         let top_pad = px(72.0 + 18.0 * hidden);
         let qs_bg = self.quick_search_bg;
+        let qs_blur_on = self.quick_search_blur_enabled;
+        let qs_blur_px = self.quick_search_blur_intensity;
         let qs_alpha = anim_p.clamp(0.0, 1.0);
         let qs_surface = match qs_bg {
             QuickSearchBg::Blurred => gpui_kit::Hsla::from(rgb(0x16161a)).opacity(0.68 * qs_alpha),
@@ -7633,7 +7669,10 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
             .items_start()
             .justify_center()
             .pt(top_pad)
-            .bg(rgb(0x000000).opacity(0.62 * qs_alpha))
+            .when(qs_blur_on, |d| {
+                d.backdrop_blur(px(qs_blur_px * qs_alpha))
+            })
+            .bg(rgb(0x000000).opacity((if qs_blur_on { 0.45 } else { 0.62 }) * qs_alpha))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.show_quick_search = false;
@@ -7645,16 +7684,21 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                     .relative()
                     .w(px(620.))
                     .max_h(px(500.))
+                    .rounded(px(18.))
+                    .overflow_hidden()
+                    .layer_scale(1.0 - 0.04 * hidden)
+                    .opacity(qs_alpha)
+                    .shadow_xl()
                     .child(
                         div()
                             .absolute()
                             .inset_0()
                             .rounded(px(18.))
                             .when(qs_bg == QuickSearchBg::Blurred, |d| {
-                                d.backdrop_blur(px(28.0 * qs_alpha)).backdrop_saturate(1.4)
+                                d.backdrop_blur(px(qs_blur_px * qs_alpha))
+                                    .backdrop_saturate(1.4)
                             })
-                            .bg(qs_surface)
-                            .shadow_xl(),
+                            .bg(qs_surface),
                     )
                     .child(
                         div()
@@ -7666,8 +7710,6 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                             .max_h(px(500.))
                             .rounded(px(18.))
                             .overflow_hidden()
-                            .layer_scale(1.0 - 0.04 * hidden)
-                            .opacity(anim_p.clamp(0.0, 1.0))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
@@ -7679,6 +7721,8 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                             .gap_2p5()
                             .px_4()
                             .h(px(52.))
+                            .rounded_tl(px(18.))
+                            .rounded_tr(px(18.))
                             .bg(rgb(0xffffff).opacity(0.045 * anim_p))
                             .border_b_1()
                             .border_color(rgb(0xffffff).opacity(0.08 * anim_p))
@@ -7867,6 +7911,33 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         cx.notify();
     }
 
+    pub fn mark_not_interested(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if video_id.is_empty() {
+            return;
+        }
+        self.hidden_video_ids.insert(video_id.clone());
+        save_hidden_video_ids(&self.hidden_video_ids);
+        self.feed_videos.retain(|v| v.video_id != video_id);
+        self.subscriptions_videos.retain(|v| v.video_id != video_id);
+        self.search_videos.retain(|v| v.video_id != video_id);
+        self.quick_search_results.retain(|v| v.video_id != video_id);
+        if let Some(w) = &mut self.watch_data {
+            w.related_videos.retain(|v| v.video_id != video_id);
+        }
+        self.show_toast("Marked as Not interested", cx);
+        cx.notify();
+
+        if self.account.is_some() {
+            let yt = self.yt.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = cx
+                    .background_spawn(async move { yt.mark_not_interested_blocking(video_id) })
+                    .await;
+            })
+            .detach();
+        }
+    }
+
     pub fn save_to_watch_later(&mut self, video_id: String, cx: &mut Context<Self>) {
         if self.account.is_none() {
             self.show_toast("Sign in to save videos to Watch Later", cx);
@@ -7903,7 +7974,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let raw_x: f32 = menu.position.x.into();
         let raw_y: f32 = menu.position.y.into();
         let menu_w = 210.0_f32;
-        let menu_h = if menu.download_id.is_some() { 252.0_f32 } else { 212.0_f32 };
+        let menu_h = if menu.download_id.is_some() { 288.0_f32 } else { 248.0_f32 };
         let left = raw_x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
         let top = raw_y.clamp(8.0, (vp_h - menu_h - 8.0).max(8.0));
 
@@ -7912,6 +7983,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let v_save = menu.video.clone();
         let v_dl = menu.video.clone();
         let v_copy = menu.video.video_id.clone();
+        let v_not_interested = menu.video.video_id.clone();
         let dl_delete_id = menu.download_id.clone();
         let glass = self.menu_glass_effect;
         let card_bg = if glass {
@@ -8124,6 +8196,35 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .font_medium()
                                     .text_color(cx.theme().foreground)
                                     .child("Copy link"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-not-interested")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.video_context_menu = None;
+                                this.mark_not_interested(v_not_interested.clone(), cx);
+                            }))
+                            .child(
+                                Icon::new(LucideIcon::EyeOff)
+                                    .size(px(15.))
+                                    .text_color(cx.theme().foreground),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child("Not interested"),
                             ),
                     )
                     .when_some(dl_delete_id, |m, del_id| {
@@ -10625,6 +10726,60 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value("solid"),
                                 )
                                 .description("Choose blurred glass, translucent, or solid background for Ctrl+K Quick Search."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Quick Search Background Blur",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).quick_search_blur_enabled
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("quick_search_blur_enabled", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.quick_search_blur_enabled = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Blur the screen behind Ctrl+K Quick Search with a smooth spring transition."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Quick Search Blur Intensity",
+                                    SettingField::render({
+                                        let qs_blur_app = app_entity.clone();
+                                        move |_, _, cx| {
+                                            let cur_px =
+                                                qs_blur_app.read(cx).quick_search_blur_intensity;
+                                            let slider =
+                                                qs_blur_app.read(cx).quick_search_blur_slider.clone();
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{:.0}px", cur_px)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(160.))
+                                                        .child(gpui_kit::component::slider::Slider::new(&slider)),
+                                                )
+                                        }
+                                    }),
+                                )
+                                .description("Adjust the backdrop blur radius (4px to 48px) for Quick Search."),
                             ),
                     ),
                 SettingPage::new("Downloads")
@@ -12780,6 +12935,35 @@ fn save_history_cache(account_id: Option<&str>, history: &[VideoSummary]) {
         "is_live": v.is_live,
     })).collect::<Vec<_>>());
     if let Ok(text) = serde_json::to_string(&json) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn hidden_videos_path() -> Option<std::path::PathBuf> {
+    settings_file_path().and_then(|p| p.parent().map(|d| d.join("hidden_videos.json")))
+}
+
+fn load_hidden_video_ids() -> HashSet<String> {
+    let Some(path) = hidden_videos_path() else {
+        return HashSet::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_hidden_video_ids(ids: &HashSet<String>) {
+    let Some(path) = hidden_videos_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let list: Vec<&str> = ids.iter().map(String::as_str).collect();
+    if let Ok(text) = serde_json::to_string(&list) {
         let _ = std::fs::write(path, text);
     }
 }

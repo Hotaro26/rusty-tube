@@ -2239,22 +2239,33 @@ impl YouTubeService {
                 "racyCheckOk": true,
             });
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let raw: serde_json::Value = match yt.session.post_innertube("/next", payload.clone()).await {
-                Ok(resp) => resp.json().await.map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?,
-                Err(_) => {
-                    let anon = Self::innertube_anon(&anon_lock).await?;
-                    anon.session
-                        .post_innertube("/next", payload)
-                        .await?
-                        .json()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?
-                }
-            };
+            let raw = Self::post_next_json_with_fallback(&yt, &anon_lock, payload).await?;
             let replies = parse_comment_replies_json(&raw);
             tracing::info!(count = replies.len(), "Fetched comment replies");
             Ok(replies)
         })
+    }
+
+    async fn post_next_json_with_fallback(
+        yt: &innertube_rs::Innertube,
+        anon_lock: &tokio::sync::RwLock<Option<Arc<innertube_rs::Innertube>>>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        match yt.session.post_innertube("/next", payload.clone()).await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json()
+                .await
+                .map_err(|e| anyhow::anyhow!("Replies JSON error: {e}")),
+            _ => {
+                let anon = Self::innertube_anon(anon_lock).await?;
+                anon.session
+                    .post_innertube("/next", payload)
+                    .await?
+                    .json()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))
+            }
+        }
     }
 
     pub fn fetch_comment_replies_for_comment_blocking(
@@ -2276,7 +2287,7 @@ impl YouTubeService {
             )
             .await
             {
-                Ok(r) => r,
+                Ok(r) => Some(r),
                 Err(_) => {
                     let anon = Self::innertube_anon(&anon_lock).await?;
                     innertube_rs::endpoints::comments::get_comments_with_options(
@@ -2286,39 +2297,60 @@ impl YouTubeService {
                         Some(&comment_id),
                         None,
                     )
-                    .await?
+                    .await
+                    .ok()
                 }
             };
-            let thread = res
-                .comments
-                .into_iter()
-                .find(|t| t.comment.comment_id == comment_id);
-            let Some(thread) = thread else {
-                return Ok(Vec::new());
-            };
-            if !thread.replies.is_empty() {
-                return Ok(thread
-                    .replies
+            let thread = res.and_then(|r| {
+                r.comments
                     .into_iter()
-                    .map(|r| CommentItem {
-                        id: r.comment_id,
-                        author: r.author_name,
-                        avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
-                        text: r.text,
-                        published_time: r.published_time,
-                        like_count: r.like_count_text,
-                        is_pinned: r.is_pinned,
-                        reply_count: 0,
-                        reply_continuation_token: None,
-                        replies: Vec::new(),
-                    })
-                    .collect());
+                    .find(|t| t.comment.comment_id == comment_id)
+            });
+            let mut reply_token = None;
+            if let Some(t) = thread {
+                if !t.replies.is_empty() {
+                    return Ok(t
+                        .replies
+                        .into_iter()
+                        .map(|r| CommentItem {
+                            id: r.comment_id,
+                            author: r.author_name,
+                            avatar_url: r.author_thumbnail.map(|u| normalize_url(&u)),
+                            text: r.text,
+                            published_time: r.published_time,
+                            like_count: r.like_count_text,
+                            is_pinned: r.is_pinned,
+                            reply_count: 0,
+                            reply_continuation_token: None,
+                            replies: Vec::new(),
+                        })
+                        .collect());
+                }
+                reply_token = t
+                    .comment
+                    .reply_continuation_token
+                    .or(t.replies_continuation_token);
             }
-            let Some(tok) = thread
-                .comment
-                .reply_continuation_token
-                .or(thread.replies_continuation_token)
-            else {
+            if reply_token.is_none() {
+                if let Ok(sec_tok) = innertube_rs::utils::proto::encode_comments_section_params(
+                    &video_id,
+                    Default::default(),
+                    Some(&comment_id),
+                ) {
+                    let sec_payload = serde_json::json!({
+                        "continuation": sec_tok,
+                        "contentCheckOk": true,
+                        "racyCheckOk": true,
+                    });
+                    if let Ok(sec_raw) =
+                        Self::post_next_json_with_fallback(&yt, &anon_lock, sec_payload).await
+                    {
+                        reply_token =
+                            extract_reply_continuation_from_next_json(&sec_raw, &comment_id);
+                    }
+                }
+            }
+            let Some(tok) = reply_token else {
                 return Ok(Vec::new());
             };
             let payload = serde_json::json!({
@@ -2326,19 +2358,10 @@ impl YouTubeService {
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             });
-            let raw: serde_json::Value = match yt.session.post_innertube("/next", payload.clone()).await {
-                Ok(resp) => resp.json().await.map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?,
-                Err(_) => {
-                    let anon = Self::innertube_anon(&anon_lock).await?;
-                    anon.session
-                        .post_innertube("/next", payload)
-                        .await?
-                        .json()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Replies JSON error: {e}"))?
-                }
-            };
-            Ok(parse_comment_replies_json(&raw))
+            let raw = Self::post_next_json_with_fallback(&yt, &anon_lock, payload).await?;
+            let replies = parse_comment_replies_json(&raw);
+            tracing::info!(count = replies.len(), "Fetched comment replies");
+            Ok(replies)
         })
     }
 
@@ -2422,6 +2445,64 @@ impl YouTubeService {
                     Self::fetch_live_chat_page_async(&anon, &continuation_token).await
                 }
             }
+        })
+    }
+
+    pub fn mark_not_interested_blocking(&self, video_id: String) -> Result<bool> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let has_cookie = cookie_lock
+                .read()
+                .await
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty());
+            if !has_cookie {
+                return Ok(false);
+            }
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let mut token = None;
+            if let Ok(resp) = yt
+                .session
+                .post_innertube(
+                    "/browse",
+                    serde_json::json!({ "browseId": "FEwhat_to_watch" }),
+                )
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(raw) = resp.json::<serde_json::Value>().await {
+                        token = find_not_interested_feedback_token(&raw, &video_id);
+                    }
+                }
+            }
+            if token.is_none() {
+                if let Ok(resp) = yt
+                    .session
+                    .post_innertube("/next", serde_json::json!({ "videoId": video_id }))
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(raw) = resp.json::<serde_json::Value>().await {
+                            token = find_not_interested_feedback_token(&raw, &video_id);
+                        }
+                    }
+                }
+            }
+            let Some(tok) = token else {
+                return Ok(false);
+            };
+            let resp = yt
+                .session
+                .post_innertube(
+                    "/feedback",
+                    serde_json::json!({
+                        "feedbackTokens": [tok],
+                        "isFeedbackTokenUnencrypted": false,
+                    }),
+                )
+                .await?;
+            Ok(resp.status().is_success())
         })
     }
 
@@ -4228,6 +4309,98 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
     out
 }
 
+pub(crate) fn find_not_interested_feedback_token(
+    v: &serde_json::Value,
+    video_id: &str,
+) -> Option<String> {
+    fn json_contains_video_id(v: &serde_json::Value, video_id: &str) -> bool {
+        match v {
+            serde_json::Value::Object(map) => {
+                if map
+                    .get("videoId")
+                    .or_else(|| map.get("contentId"))
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| s == video_id)
+                {
+                    return true;
+                }
+                map.values().any(|c| json_contains_video_id(c, video_id))
+            }
+            serde_json::Value::Array(arr) => {
+                arr.iter().any(|c| json_contains_video_id(c, video_id))
+            }
+            _ => false,
+        }
+    }
+
+    fn extract_not_interested_in_subtree(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::Object(map) => {
+                let is_not_interested_label = map
+                    .get("title")
+                    .and_then(|t| t.get("content").or_else(|| t.get("simpleText")))
+                    .or_else(|| map.get("text").and_then(|t| t.get("simpleText").or_else(|| t.pointer("/runs/0/text"))))
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Not interested"));
+                if is_not_interested_label {
+                    if let Some(tok) = find_json_string_field(v, "feedbackToken") {
+                        return Some(tok);
+                    }
+                }
+                for child in map.values() {
+                    if let Some(tok) = extract_not_interested_in_subtree(child) {
+                        return Some(tok);
+                    }
+                }
+                None
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(tok) = extract_not_interested_in_subtree(item) {
+                        return Some(tok);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    match v {
+        serde_json::Value::Object(map) => {
+            for key in [
+                "richItemRenderer",
+                "videoRenderer",
+                "compactVideoRenderer",
+                "lockupViewModel",
+            ] {
+                if let Some(card) = map.get(key) {
+                    if json_contains_video_id(card, video_id) {
+                        if let Some(tok) = extract_not_interested_in_subtree(card) {
+                            return Some(tok);
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(tok) = find_not_interested_feedback_token(child, video_id) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                if let Some(tok) = find_not_interested_feedback_token(item, video_id) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn find_json_string_field(v: &serde_json::Value, key: &str) -> Option<String> {
     match v {
         serde_json::Value::Object(map) => {
@@ -4514,9 +4687,90 @@ pub(crate) fn parse_comment_replies_json(raw: &serde_json::Value) -> Vec<Comment
     replies
 }
 
+pub(crate) fn extract_reply_continuation_from_next_json(
+    raw: &serde_json::Value,
+    comment_id: &str,
+) -> Option<String> {
+    let endpoints = raw.get("onResponseReceivedEndpoints")?.as_array()?;
+    let mut first_token: Option<String> = None;
+    for ep in endpoints {
+        let items = ep
+            .pointer("/reloadContinuationItemsCommand/continuationItems")
+            .or_else(|| ep.pointer("/appendContinuationItemsAction/continuationItems"))
+            .and_then(|i| i.as_array());
+        let Some(arr) = items else {
+            continue;
+        };
+        for item in arr {
+            let Some(ctr) = item.get("commentThreadRenderer") else {
+                continue;
+            };
+            let tok = ctr
+                .get("replies")
+                .and_then(|r| find_json_string_field(r, "token"));
+            let matches_id = ctr
+                .pointer("/comment/commentRenderer/commentId")
+                .or_else(|| ctr.pointer("/commentViewModel/commentViewModel/commentId"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| id == comment_id);
+            if matches_id {
+                if tok.is_some() {
+                    return tok;
+                }
+            } else if first_token.is_none() {
+                first_token = tok;
+            }
+        }
+    }
+    first_token
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AudioTrackOption, YouTubeService, pick_preferred_audio_track};
+    use super::{
+        AudioTrackOption, YouTubeService, extract_reply_continuation_from_next_json,
+        pick_preferred_audio_track,
+    };
+
+    #[test]
+    fn extracts_modern_reply_continuation_token() {
+        let raw = serde_json::json!({
+            "onResponseReceivedEndpoints": [{
+                "reloadContinuationItemsCommand": {
+                    "continuationItems": [{
+                        "commentThreadRenderer": {
+                            "commentViewModel": {
+                                "commentViewModel": {
+                                    "commentId": "Ugx123"
+                                }
+                            },
+                            "replies": {
+                                "commentRepliesRenderer": {
+                                    "contents": [{
+                                        "continuationItemRenderer": {
+                                            "button": {
+                                                "buttonRenderer": {
+                                                    "command": {
+                                                        "continuationCommand": {
+                                                            "token": "REPLY_TOK_ABC"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_reply_continuation_from_next_json(&raw, "Ugx123").as_deref(),
+            Some("REPLY_TOK_ABC")
+        );
+    }
 
     #[test]
     fn prefers_default_then_app_language_audio() {
