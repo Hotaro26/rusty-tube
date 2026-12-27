@@ -160,6 +160,22 @@ jobs:
           Copy-Item "packaging/windows/uninstall.bat" "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
 
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          if (-not $ver -or $ver -eq "main") {
+            $ver = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          }
+          $env:RUSTYTUBE_VERSION = $ver
+          $env:RUSTYTUBE_STAGE = (Resolve-Path $stage).Path
+          $env:RUSTYTUBE_DIST = (Get-Location).Path
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "packaging\windows\rustytube.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package macOS artifact
         if: runner.os == 'macOS'
         run: |
@@ -218,6 +234,7 @@ jobs:
             rustytube-*.tar.gz
             rustytube-*.zip
             rustytube-*.dmg
+            rustytube-*-setup.exe
             rustytube_*.deb
           generate_release_notes: true
 
@@ -230,4 +247,5 @@ jobs:
             rustytube-*.tar.gz
             rustytube-*.zip
             rustytube-*.dmg
+            rustytube-*-setup.exe
             rustytube_*.deb
