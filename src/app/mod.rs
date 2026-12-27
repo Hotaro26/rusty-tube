@@ -4393,12 +4393,55 @@ impl YouTubeApp {
         .detach();
     }
 
+    fn apply_stream_recovery_result(
+        &mut self,
+        expected_id: &str,
+        stage: &str,
+        res: anyhow::Result<(Vec<crate::youtube::StreamOption>, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(&self.route, Route::Watch(cur) if cur == expected_id) {
+            return;
+        }
+        match res {
+            Ok((options, audio_url)) => {
+                if let Some(opt) = pick_stream_for_pref(&options, &self.default_quality_pref).cloned()
+                {
+                    self.selected_quality = opt.label.clone();
+                    let audio = if opt.is_muxed { None } else { audio_url.clone() };
+                    let resume = if opt.label.starts_with("Live") {
+                        None
+                    } else {
+                        self.saved_resume_position(expected_id)
+                    };
+                    self.player.load(opt.url, audio, resume);
+                } else {
+                    tracing::warn!(video_id = %expected_id, stage, "Stream recovery returned no matching formats");
+                    self.player
+                        .set_error("Playback failed: no playable video formats found".to_string());
+                }
+                if let Some(watch) = &mut self.watch_data {
+                    watch.stream_options = options;
+                    if audio_url.is_some() {
+                        watch.audio_url = audio_url;
+                    }
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                tracing::warn!(video_id = %expected_id, stage, error = %err, "Stream recovery failed");
+                self.player
+                    .set_error("Playback failed: stream unavailable or timed out".to_string());
+                cx.notify();
+            }
+        }
+    }
+
     fn retry_with_fallback_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
         self.player.clear_error_for_retry();
         self.yt.invalidate_stream_cache(&video_id);
         let yt = self.yt.clone();
         let expected_id = video_id.clone();
-        let pref = self.default_quality_pref.clone();
         tracing::info!(video_id = %video_id, "Retrying playback with fallback InnerTube client");
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -4408,28 +4451,7 @@ impl YouTubeApp {
                 })
                 .await;
             this.update(cx, |app, cx| {
-                if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
-                    return;
-                }
-                if let Ok((options, audio_url)) = res {
-                    if let Some(opt) = pick_stream_for_pref(&options, &pref).cloned() {
-                        app.selected_quality = opt.label.clone();
-                        let audio = if opt.is_muxed { None } else { audio_url.clone() };
-                        let resume = if opt.label.starts_with("Live") {
-                            None
-                        } else {
-                            app.saved_resume_position(&expected_id)
-                        };
-                        app.player.load(opt.url, audio, resume);
-                    }
-                    if let Some(watch) = &mut app.watch_data {
-                        watch.stream_options = options;
-                        if audio_url.is_some() {
-                            watch.audio_url = audio_url;
-                        }
-                    }
-                    cx.notify();
-                }
+                app.apply_stream_recovery_result(&expected_id, "innertube_fallback", res, cx);
             })
             .ok();
         })
@@ -4441,35 +4463,13 @@ impl YouTubeApp {
         self.yt.invalidate_stream_cache(&video_id);
         let yt = self.yt.clone();
         let expected_id = video_id.clone();
-        let pref = self.default_quality_pref.clone();
         tracing::info!(video_id = %video_id, "Retrying playback with yt-dlp fallback");
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move { yt.fetch_ytdlp_streams_blocking(video_id) })
                 .await;
             this.update(cx, |app, cx| {
-                if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
-                    return;
-                }
-                if let Ok((options, audio_url)) = res {
-                    if let Some(opt) = pick_stream_for_pref(&options, &pref).cloned() {
-                        app.selected_quality = opt.label.clone();
-                        let audio = if opt.is_muxed { None } else { audio_url.clone() };
-                        let resume = if opt.label.starts_with("Live") {
-                            None
-                        } else {
-                            app.saved_resume_position(&expected_id)
-                        };
-                        app.player.load(opt.url, audio, resume);
-                    }
-                    if let Some(watch) = &mut app.watch_data {
-                        watch.stream_options = options;
-                        if audio_url.is_some() {
-                            watch.audio_url = audio_url;
-                        }
-                    }
-                    cx.notify();
-                }
+                app.apply_stream_recovery_result(&expected_id, "ytdlp_fallback", res, cx);
             })
             .ok();
         })

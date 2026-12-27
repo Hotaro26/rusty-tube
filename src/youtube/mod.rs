@@ -1359,7 +1359,7 @@ impl YouTubeService {
             };
             if let Some(cname) = preferred_client {
                 if let Ok(Some((_, opts, audio))) = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(4),
                     resolve_single_client_streams(yt.clone(), http.clone(), video_id.clone(), cname),
                 )
                 .await
@@ -1379,6 +1379,7 @@ impl YouTubeService {
                 Self::put_cached_streams(&stream_cache, video_id, &fb_opts, &fb_audio);
                 return Ok((fb_opts, fb_audio));
             }
+            let fallback_already_ran = true;
             let mut player_res = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 yt.get_video_info(&video_id),
@@ -1574,16 +1575,18 @@ impl YouTubeService {
             // if 403, race fallback InnerTube clients / yt-dlp right here instead of failing fast.
             let probe_ok = verify_playable_streams(&http, &stream_options, &audio_url).await;
             if !probe_ok {
-                if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
-                    &anon_lock,
-                    &http,
-                    &video_id,
-                    Some(&last_client_lock),
-                )
-                .await
-                {
-                    Self::put_cached_streams(&stream_cache, video_id, &fb_opts, &fb_audio);
-                    return Ok((fb_opts, fb_audio));
+                if !fallback_already_ran {
+                    if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
+                        &anon_lock,
+                        &http,
+                        &video_id,
+                        Some(&last_client_lock),
+                    )
+                    .await
+                    {
+                        Self::put_cached_streams(&stream_cache, video_id, &fb_opts, &fb_audio);
+                        return Ok((fb_opts, fb_audio));
+                    }
                 }
                 anyhow::bail!("Fast stream URL returned 403/unreachable, falling back");
             }
@@ -2014,15 +2017,48 @@ impl YouTubeService {
                         audio_url = Some(preferred.url.clone());
                     }
                 }
+            } else if let Some((cached_opts, cached_audio)) =
+                Self::get_cached_streams(&stream_cache, &video_id)
+            {
+                stream_options = cached_opts;
+                if cached_audio.is_some() {
+                    audio_url = cached_audio.clone();
+                    if audio_tracks.is_empty() {
+                        if let Some(au) = cached_audio {
+                            audio_tracks.push(AudioTrackOption {
+                                label: "Original".to_string(),
+                                url: au,
+                                is_default: true,
+                            });
+                        }
+                    } else if let Some(preferred) =
+                        pick_preferred_audio_track(&audio_tracks, &app_lang)
+                    {
+                        audio_url = Some(preferred.url.clone());
+                    }
+                }
             } else {
                 if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
                     audio_url = Some(preferred.url.clone());
                 }
                 stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
                 // Verify the target playable video & audio streams (both HD and 360p) are reachable (200/206);
-                // if 403, refresh via fallback clients / yt-dlp before returning.
-                let top_ok = verify_playable_streams(&self.http, &stream_options, &audio_url).await;
-                if !top_ok {
+                // if 403 or unreachable, try any alternate audio track URL or refresh via fallback clients / yt-dlp.
+                let mut verified = verify_playable_streams(&self.http, &stream_options, &audio_url).await;
+                if !verified && audio_tracks.len() > 1 {
+                    for alt in &audio_tracks {
+                        if Some(&alt.url) == audio_url.as_ref() {
+                            continue;
+                        }
+                        let candidate_audio = Some(alt.url.clone());
+                        if verify_playable_streams(&self.http, &stream_options, &candidate_audio).await {
+                            audio_url = candidate_audio;
+                            verified = true;
+                            break;
+                        }
+                    }
+                }
+                if !verified {
                     if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
                         &anon_lock,
                         &self.http,
@@ -2041,9 +2077,12 @@ impl YouTubeService {
                                 is_default: true,
                             });
                         }
+                        verified = true;
                     }
                 }
-                Self::put_cached_streams(&stream_cache, video_id.clone(), &stream_options, &audio_url);
+                if verified {
+                    Self::put_cached_streams(&stream_cache, video_id.clone(), &stream_options, &audio_url);
+                }
             }
             tracing::info!(
                 video_id = %video_id,
@@ -3643,6 +3682,7 @@ async fn resolve_single_client_streams(
 ) -> Option<(&'static str, Vec<StreamOption>, Option<String>)> {
     let mut stream_options = Vec::new();
     let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
+    let mut fallback_audio_urls: Vec<String> = Vec::new();
     let mut audio_url = None;
     let opts = GetVideoInfoOptions {
         client: Some(client_name.to_string()),
@@ -3714,6 +3754,9 @@ async fn resolve_single_client_streams(
                         is_default,
                     });
                 }
+                if fallback_audio_urls.len() < 4 && !fallback_audio_urls.contains(&url) {
+                    fallback_audio_urls.push(url.clone());
+                }
                 if audio_url.is_none() || is_default {
                     audio_url = Some(url);
                 }
@@ -3753,6 +3796,15 @@ async fn resolve_single_client_streams(
     stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
     if verify_playable_streams(&http, &stream_options, &audio_url).await {
         return Some((client_name, stream_options, audio_url));
+    }
+    for alt_audio in &fallback_audio_urls {
+        if Some(alt_audio) == audio_url.as_ref() {
+            continue;
+        }
+        let alt_opt = Some(alt_audio.clone());
+        if verify_playable_streams(&http, &stream_options, &alt_opt).await {
+            return Some((client_name, stream_options, alt_opt));
+        }
     }
     if let Some(muxed) = stream_options.iter().find(|o| o.is_muxed) {
         if verify_stream_url(&http, &muxed.url).await {
@@ -3847,7 +3899,7 @@ async fn resolve_fallback_streams_async(
     last_working_client: Option<&std::sync::Mutex<Option<&'static str>>>,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
     match tokio::time::timeout(
-        std::time::Duration::from_secs(18),
+        std::time::Duration::from_secs(15),
         resolve_fallback_streams_inner(anon_lock, http, video_id, last_working_client),
     )
     .await
@@ -3950,7 +4002,7 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
         .get(url)
         .header("User-Agent", ua)
         .header("Range", "bytes=524288-532479")
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(4))
         .send()
         .await
     else {
@@ -3965,7 +4017,7 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
             .get(url)
             .header("User-Agent", ua)
             .header("Range", "bytes=0-65535")
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(4))
             .send()
             .await
             .is_ok_and(|r| {
@@ -4258,6 +4310,35 @@ fn run_command_with_timeout(
     }
 }
 
+/// Selects diverse audio candidates so multiple codecs/tracks (e.g. m4a and opus/webm)
+/// are probed concurrently rather than filling all slots with duplicate dubbed m4a tracks.
+fn select_diverse_audio_candidates(sorted_cands: &[(f64, String, String)]) -> Vec<String> {
+    let mut picked: Vec<String> = Vec::new();
+    let mut m4a_count = 0usize;
+    let mut other_count = 0usize;
+    for (_, ext, url) in sorted_cands {
+        if picked.contains(url) {
+            continue;
+        }
+        if ext == "m4a" {
+            if m4a_count >= 3 {
+                continue;
+            }
+            m4a_count += 1;
+        } else {
+            if other_count >= 3 {
+                continue;
+            }
+            other_count += 1;
+        }
+        picked.push(url.clone());
+        if picked.len() >= 6 {
+            break;
+        }
+    }
+    picked
+}
+
 async fn resolve_via_ytdlp(
     http: &reqwest::Client,
     video_id: &str,
@@ -4281,7 +4362,7 @@ async fn resolve_via_ytdlp(
                 cmd_j.arg("--cookies").arg(cpath);
             }
             cmd_j.arg(&watch_url);
-            if let Ok(out) = run_command_with_timeout(cmd_j, std::time::Duration::from_secs(12))
+            if let Ok(out) = run_command_with_timeout(cmd_j, std::time::Duration::from_secs(10))
                 .ok_or(())
             {
                 if out.status.success() {
@@ -4289,7 +4370,7 @@ async fn resolve_via_ytdlp(
                         if let Some(formats) = json.get("formats").and_then(|f| f.as_array()) {
                             let mut video_opts: Vec<StreamOption> = Vec::new();
                             let mut muxed_opts: Vec<StreamOption> = Vec::new();
-                            let mut audio_cands: Vec<(f64, String)> = Vec::new();
+                            let mut audio_cands: Vec<(f64, String, String)> = Vec::new();
 
                             for fmt in formats {
                                 let Some(url) = fmt.get("url").and_then(|u| u.as_str()) else {
@@ -4336,10 +4417,21 @@ async fn resolve_via_ytdlp(
                                 } else if !has_v && has_a {
                                     let abr =
                                         fmt.get("abr").and_then(|a| a.as_f64()).unwrap_or(0.0);
-                                    let ext =
-                                        fmt.get("ext").and_then(|e| e.as_str()).unwrap_or("");
-                                    let score = abr + if ext == "m4a" { 50.0 } else { 0.0 };
-                                    audio_cands.push((score, url.to_string()));
+                                    let ext = fmt
+                                        .get("ext")
+                                        .and_then(|e| e.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let is_dubbed = fmt
+                                        .get("format_note")
+                                        .and_then(|n| n.as_str())
+                                        .is_some_and(|n| n.to_lowercase().contains("dubbed"))
+                                        || url.contains("acont%3Ddubbed")
+                                        || url.contains("acont=dubbed");
+                                    let score = abr
+                                        + if ext == "m4a" { 50.0 } else { 0.0 }
+                                        - if is_dubbed { 200.0 } else { 0.0 };
+                                    audio_cands.push((score, ext, url.to_string()));
                                 } else if has_v && has_a {
                                     let height = fmt
                                         .get("height")
@@ -4382,7 +4474,7 @@ async fn resolve_via_ytdlp(
             "-g",
             &watch_url,
         ]);
-        let out = run_command_with_timeout(cmd_g, std::time::Duration::from_secs(12))?;
+        let out = run_command_with_timeout(cmd_g, std::time::Duration::from_secs(10))?;
         if !out.status.success() {
             return None;
         }
@@ -4399,7 +4491,7 @@ async fn resolve_via_ytdlp(
                     height: 720,
                     is_muxed: false,
                 }],
-                vec![(100.0, audio.clone())],
+                vec![(100.0, "m4a".to_string(), audio.clone())],
                 Vec::new(),
             )),
             [muxed] => Some((
@@ -4420,14 +4512,18 @@ async fn resolve_via_ytdlp(
     .flatten()?;
 
     let (video_opts, audio_cands, muxed_opts) = parsed_cands;
-    let top_audio: Vec<String> = audio_cands.into_iter().take(4).map(|(_, u)| u).collect();
-    let top_videos: Vec<(usize, StreamOption)> = video_opts
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.height <= 1080)
-        .take(4)
-        .map(|(i, v)| (i, v.clone()))
-        .collect();
+    let top_audio = select_diverse_audio_candidates(&audio_cands);
+    let mut seen_heights: Vec<u32> = Vec::new();
+    let mut top_videos: Vec<(usize, StreamOption)> = Vec::new();
+    for (i, v) in video_opts.iter().enumerate() {
+        if v.height <= 1080 && !seen_heights.contains(&v.height) {
+            seen_heights.push(v.height);
+            top_videos.push((i, v.clone()));
+            if top_videos.len() >= 6 {
+                break;
+            }
+        }
+    }
 
     let mut audio_set = tokio::task::JoinSet::new();
     for (idx, aurl) in top_audio.iter().cloned().enumerate() {
@@ -4474,12 +4570,6 @@ async fn resolve_via_ytdlp(
         if verify_stream_url(http, &m.url).await {
             return Some((vec![m.clone()], None));
         }
-    }
-    if !video_opts.is_empty() && verified_audio.is_some() {
-        return Some((video_opts, verified_audio));
-    }
-    if !muxed_opts.is_empty() {
-        return Some((muxed_opts, None));
     }
     None
 }
@@ -5272,7 +5362,7 @@ pub(crate) fn extract_reply_continuation_from_next_json(
 mod tests {
     use super::{
         AudioTrackOption, YouTubeService, extract_reply_continuation_from_next_json,
-        is_ytdlp_newer, pick_preferred_audio_track,
+        is_ytdlp_newer, pick_preferred_audio_track, select_diverse_audio_candidates,
     };
 
     #[test]
@@ -5403,6 +5493,20 @@ mod tests {
         assert!(is_ytdlp_newer("2026.12.12.1", "2026.12.12"));
         assert!(!is_ytdlp_newer("2026.12.12", "2026.12.12"));
         assert!(!is_ytdlp_newer("2026.11.30", "2026.12.12"));
+    }
+
+    #[test]
+    fn diverse_audio_candidates_include_opus_alongside_m4a() {
+        let sorted = vec![
+            (178.0, "m4a".to_string(), "m4a-1".to_string()),
+            (178.0, "m4a".to_string(), "m4a-2".to_string()),
+            (178.0, "m4a".to_string(), "m4a-3".to_string()),
+            (178.0, "m4a".to_string(), "m4a-4".to_string()),
+            (128.0, "webm".to_string(), "opus-1".to_string()),
+            (96.0, "webm".to_string(), "opus-2".to_string()),
+        ];
+        let picked = select_diverse_audio_candidates(&sorted);
+        assert_eq!(picked, vec!["m4a-1", "m4a-2", "m4a-3", "opus-1", "opus-2"]);
     }
 
     #[test]

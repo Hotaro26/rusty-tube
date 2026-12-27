@@ -129,11 +129,12 @@ impl StreamProxy {
                 .ok()?,
         );
         let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(std::time::Duration::from_secs(20))
+            .pool_max_idle_per_host(6)
+            .pool_idle_timeout(std::time::Duration::from_secs(10))
+            .tcp_keepalive(Some(std::time::Duration::from_secs(10)))
             .tcp_nodelay(true)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .read_timeout(std::time::Duration::from_secs(6))
+            .connect_timeout(std::time::Duration::from_secs(4))
+            .read_timeout(std::time::Duration::from_secs(8))
             .build()
             .ok()?;
 
@@ -279,24 +280,36 @@ async fn send_upstream_with_retry(
     ua: &str,
     range: Option<&str>,
 ) -> Option<reqwest::Response> {
-    for attempt in 0..2 {
+    let mut last_err: Option<String> = None;
+    for attempt in 0..3 {
         let mut req = http
             .get(url)
             .header("User-Agent", ua)
-            .timeout(Duration::from_secs(7));
+            .timeout(Duration::from_secs(8));
         if let Some(r) = range {
             req = req.header("Range", r);
         }
+        // Force a fresh socket on retries in case a pooled TLS socket to googlevideo stalled.
+        if attempt > 0 {
+            req = req.header("Connection", "close");
+        }
         match req.send().await {
-            Ok(resp) if resp.status().is_server_error() && attempt == 0 => {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(resp) if resp.status().is_server_error() && attempt < 2 => {
+                last_err = Some(format!("HTTP {}", resp.status().as_u16()));
+                tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))).await;
             }
             Ok(resp) => return Some(resp),
-            Err(_) if attempt == 0 => {
-                tokio::time::sleep(Duration::from_millis(80)).await;
+            Err(e) if attempt < 2 => {
+                last_err = Some(e.to_string());
+                tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))).await;
             }
-            Err(_) => return None,
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
         }
+    }
+    if let Some(err) = last_err {
+        tracing::warn!(error = %err, "StreamProxy upstream request failed after retries");
     }
     None
 }
@@ -404,7 +417,7 @@ async fn handle_proxy_conn(
     };
     if let Some(mut rx) = pending_rx {
         if !is_head && matches!(parsed_range.or(Some((0, None))), Some((0, _))) {
-            let _ = tokio::time::timeout(Duration::from_millis(400), rx.wait_for(|&done| done))
+            let _ = tokio::time::timeout(Duration::from_millis(900), rx.wait_for(|&done| done))
                 .await;
         }
     }
@@ -648,6 +661,15 @@ impl MpvPlayer {
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.error = None;
             guard.is_loading = true;
+        }
+    }
+
+    pub fn set_error(&self, msg: String) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.error = Some(msg);
+            guard.is_loading = false;
+            guard.is_buffering = false;
+            guard.is_playing = false;
         }
     }
 

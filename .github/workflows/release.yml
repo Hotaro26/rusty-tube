@@ -69,17 +69,31 @@ jobs:
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install dylibbundler
-            MP_URL="$(curl -fsSL https://api.github.com/repos/macports/macports-base/releases/latest \
-              | python3 -c "import sys,json; data=json.load(sys.stdin); print(next(a['browser_download_url'] for a in data['assets'] if '15-Sequoia.pkg' in a['name']))")"
+            MP_URL=""
+            if [ -n "${GH_TOKEN:-}" ]; then
+              MP_URL="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/macports/macports-base/releases/latest \
+                | python3 -c "import sys,json; data=json.load(sys.stdin); print(next(a['browser_download_url'] for a in data['assets'] if a['name'].endswith('15-Sequoia.pkg')))" || true)"
+            fi
+            if [ -z "$MP_URL" ]; then
+              MP_TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/macports/macports-base/releases/latest | awk -F/ '{print $NF}')"
+              MP_VER="${MP_TAG#v}"
+              MP_URL="https://github.com/macports/macports-base/releases/download/${MP_TAG}/MacPorts-${MP_VER}-15-Sequoia.pkg"
+            fi
             curl -fsSL "$MP_URL" -o /tmp/macports.pkg
             sudo installer -pkg /tmp/macports.pkg -target /
             export PATH="/opt/local/bin:$PATH"
             sudo /opt/local/bin/port -N install mpv
+            if ! command -v dylibbundler >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install dylibbundler \
+                || sudo /opt/local/bin/port -N install dylibbundler
+            fi
             MPV_PREFIX="/opt/local"
             HB_PREFIX="/opt/local"
+            echo "/opt/local/bin" >> "$GITHUB_PATH"
           else
             HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv dylibbundler
             MPV_PREFIX="$(brew --prefix mpv)"
@@ -94,8 +108,12 @@ jobs:
       - name: Install Windows dependencies (libmpv)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $rel = Invoke-RestMethod -Headers @{ "User-Agent" = "RustyTube-CI" } "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          $headers = @{ "User-Agent" = "RustyTube-CI" }
+          if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+          $rel = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
           $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
           if (-not $asset) { $asset = $rel.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-.*\.7z$" } | Select-Object -First 1 }
           $mpvDir = "$env:RUNNER_TEMP\libmpv"
