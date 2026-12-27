@@ -292,6 +292,9 @@ pub struct YouTubeApp {
     pub resizing_downloads_split: bool,
     pub use_ytdlp_downloads: bool,
     pub ytdlp_status: String,
+    pub ytdlp_installed: bool,
+    pub ytdlp_update_available: bool,
+    pub ytdlp_checking: bool,
     pub ytdlp_installing: bool,
     pub home_feed_cache_enabled: bool,
     pub selectable_player_text: bool,
@@ -852,6 +855,9 @@ impl YouTubeApp {
             resizing_downloads_split: false,
             use_ytdlp_downloads: load_saved_bool("use_ytdlp_downloads", false),
             ytdlp_status: "Checking...".to_string(),
+            ytdlp_installed: false,
+            ytdlp_update_available: false,
+            ytdlp_checking: false,
             ytdlp_installing: false,
             home_feed_cache_enabled: load_saved_bool("home_feed_cache_enabled", true),
             selectable_player_text: load_saved_bool("selectable_player_text", false),
@@ -2694,6 +2700,18 @@ impl YouTubeApp {
         let Some(vid) = active_vid else {
             return;
         };
+        // Never attribute the previous video's player snapshot to a newly selected route.
+        if !self
+            .miniplayer_video
+            .as_ref()
+            .is_some_and(|v| v.video_id == vid)
+            || self
+                .watch_data
+                .as_ref()
+                .is_some_and(|w| w.detail.video_id != vid)
+        {
+            return;
+        }
         if self.watch_data.as_ref().is_some_and(|w| w.detail.is_live) {
             return;
         }
@@ -3428,6 +3446,7 @@ impl YouTubeApp {
         cx: &mut Context<Self>,
     ) {
         self.record_current_playback_progress(true);
+        self.player.stop();
         self.set_route(Route::Watch(summary.video_id.clone()));
         self.open_video_without_history_push(summary, window, cx);
     }
@@ -3683,12 +3702,21 @@ impl YouTubeApp {
     }
 
     pub fn refresh_ytdlp_status(&mut self, cx: &mut Context<Self>) {
+        if self.ytdlp_checking {
+            return;
+        }
+        self.ytdlp_checking = true;
+        cx.notify();
+        let yt = self.yt.clone();
         cx.spawn(async move |this, cx| {
-            let status = cx
-                .background_spawn(async move { crate::youtube::ytdlp_status_string() })
+            let info = cx
+                .background_spawn(async move { yt.check_ytdlp_status_blocking() })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                app.ytdlp_status = status;
+                app.ytdlp_checking = false;
+                app.ytdlp_status = info.status_text;
+                app.ytdlp_installed = info.installed;
+                app.ytdlp_update_available = info.update_available;
                 cx.notify();
             });
         })
@@ -3709,8 +3737,10 @@ impl YouTubeApp {
             let _ = this.update(cx, |app, cx| {
                 app.ytdlp_installing = false;
                 match res {
-                    Ok(status) => {
-                        app.ytdlp_status = status;
+                    Ok(info) => {
+                        app.ytdlp_status = info.status_text;
+                        app.ytdlp_installed = info.installed;
+                        app.ytdlp_update_available = info.update_available;
                         app.show_toast("yt-dlp installed / updated", cx);
                     }
                     Err(e) => {
@@ -11344,8 +11374,23 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                 let ytdlp_app = app_entity.clone();
                                 move |_, _, cx| {
                                     let refresh_app = ytdlp_app.clone();
-                                    let status = ytdlp_app.read(cx).ytdlp_status.clone();
-                                    let installed = status.starts_with("Installed");
+                                    let install_app = ytdlp_app.clone();
+                                    let app_state = ytdlp_app.read(cx);
+                                    let status = app_state.ytdlp_status.clone();
+                                    let installed = app_state.ytdlp_installed || status.starts_with("Installed");
+                                    let update_available = app_state.ytdlp_update_available;
+                                    let checking = app_state.ytdlp_checking;
+                                    let installing = app_state.ytdlp_installing;
+                                    let show_action = (!checking && !installed && status != "Checking...")
+                                        || update_available
+                                        || installing;
+                                    let action_label = if installing {
+                                        "Working..."
+                                    } else if installed {
+                                        "Update"
+                                    } else {
+                                        "Install"
+                                    };
                                     div()
                                         .flex()
                                         .flex_row()
@@ -11376,49 +11421,43 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                         .child(status),
                                                 ),
                                         )
-                                        .child({
-                                            let install_app = ytdlp_app.clone();
-                                            let installing = ytdlp_app.read(cx).ytdlp_installing;
-                                            let action_label = if installing {
-                                                "Working..."
-                                            } else if installed {
-                                                "Update"
-                                            } else {
-                                                "Install"
-                                            };
+                                        .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
                                                 .gap_2()
-                                                .child(
-                                                    Button::new("install-ytdlp-btn")
-                                                        .rounded_full()
-                                                        .small()
-                                                        .primary()
-                                                        .disabled(installing)
-                                                        .icon(LucideIcon::Download)
-                                                        .label(action_label)
-                                                        .on_click(move |_, _, cx| {
-                                                            install_app.update(cx, |this, cx| {
-                                                                this.install_or_update_ytdlp(cx);
-                                                            });
-                                                        }),
-                                                )
+                                                .when(show_action, |row| {
+                                                    row.child(
+                                                        Button::new("install-ytdlp-btn")
+                                                            .rounded_full()
+                                                            .small()
+                                                            .primary()
+                                                            .disabled(installing)
+                                                            .icon(LucideIcon::Download)
+                                                            .label(action_label)
+                                                            .on_click(move |_, _, cx| {
+                                                                install_app.update(cx, |this, cx| {
+                                                                    this.install_or_update_ytdlp(cx);
+                                                                });
+                                                            }),
+                                                    )
+                                                })
                                                 .child(
                                                     Button::new("refresh-ytdlp-status-btn")
                                                         .rounded_full()
                                                         .small()
                                                         .outline()
+                                                        .disabled(checking || installing)
                                                         .icon(LucideIcon::RefreshCw)
-                                                        .label("Recheck")
+                                                        .label(if checking { "Checking..." } else { "Recheck" })
                                                         .on_click(move |_, _, cx| {
                                                             refresh_app.update(cx, |this, cx| {
                                                                 this.refresh_ytdlp_status(cx);
                                                             });
                                                         }),
-                                                )
-                                        })
+                                                ),
+                                        )
                                 }
                             }))
                             .item(SettingItem::render({

@@ -266,6 +266,13 @@ fn decode_render_image_with_color(
     Ok((render_img, accent))
 }
 
+#[derive(Clone, Debug)]
+pub struct YtdlpStatusInfo {
+    pub status_text: String,
+    pub installed: bool,
+    pub update_available: bool,
+}
+
 impl YouTubeService {
     pub fn new(initial_cookie: Option<String>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -359,7 +366,68 @@ impl YouTubeService {
         }
     }
 
-    pub fn install_or_update_ytdlp_blocking(&self) -> Result<String> {
+    pub fn check_ytdlp_status_blocking(&self) -> YtdlpStatusInfo {
+        let local = ytdlp_local_info();
+        let Some(bin) = local.bin else {
+            return YtdlpStatusInfo {
+                status_text: local.status_text,
+                installed: false,
+                update_available: false,
+            };
+        };
+        let Some(cur_ver) = local.version else {
+            return YtdlpStatusInfo {
+                status_text: local.status_text,
+                installed: true,
+                update_available: false,
+            };
+        };
+        let http = self.http.clone();
+        let latest = self.runtime.block_on(async move {
+            let resp = http
+                .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
+                .header("User-Agent", "RustyTube")
+                .header("Accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+            json.get("tag_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        match latest {
+            Some(ref latest_ver) if is_ytdlp_newer(latest_ver, &cur_ver) => {
+                let clean_latest = latest_ver.trim_start_matches(['v', 'V']);
+                YtdlpStatusInfo {
+                    status_text: format!(
+                        "Installed (v{cur_ver} · v{clean_latest} available, {})",
+                        bin.display()
+                    ),
+                    installed: true,
+                    update_available: true,
+                }
+            }
+            Some(_) => YtdlpStatusInfo {
+                status_text: format!("Installed (v{cur_ver} · Up to date, {})", bin.display()),
+                installed: true,
+                update_available: false,
+            },
+            None => YtdlpStatusInfo {
+                status_text: local.status_text,
+                installed: true,
+                update_available: false,
+            },
+        }
+    }
+
+    pub fn install_or_update_ytdlp_blocking(&self) -> Result<YtdlpStatusInfo> {
         let http = self.http.clone();
         self.runtime.block_on(async move {
             let asset_name = if cfg!(target_os = "windows") {
@@ -398,8 +466,9 @@ impl YouTubeService {
                 perms.set_mode(0o755);
                 std::fs::set_permissions(&target_path, perms)?;
             }
-            Ok(ytdlp_status_string())
-        })
+            Ok::<(), anyhow::Error>(())
+        })?;
+        Ok(self.check_ytdlp_status_blocking())
     }
 
     fn get_cached_streams(
@@ -2267,7 +2336,7 @@ impl YouTubeService {
                     resp.status()
                 ));
             }
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
     }
 
@@ -2656,7 +2725,7 @@ impl YouTubeService {
                     resp.status()
                 ));
             }
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
     }
 
@@ -3265,7 +3334,7 @@ impl YouTubeService {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("Sign in required to save to playlist"))?;
             client.add_to_playlist(&playlist_id, &[&video_id]).await?;
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
     }
 
@@ -3386,7 +3455,7 @@ impl YouTubeService {
             } else {
                 client.unsubscribe(&[&channel_id]).await?;
             }
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
     }
 
@@ -3409,7 +3478,7 @@ impl YouTubeService {
                     )
                     .await?;
             }
-            Ok(())
+            Ok::<(), anyhow::Error>(())
         })
     }
 }
@@ -3972,6 +4041,11 @@ fn default_user_ytdlp_path() -> Result<std::path::PathBuf> {
 }
 
 pub fn find_ytdlp_binary() -> Option<std::path::PathBuf> {
+    if let Ok(user_bin) = default_user_ytdlp_path() {
+        if user_bin.is_file() {
+            return Some(user_bin);
+        }
+    }
     let bin_name = if cfg!(target_os = "windows") {
         "yt-dlp.exe"
     } else {
@@ -4013,21 +4087,66 @@ pub fn find_ytdlp_binary() -> Option<std::path::PathBuf> {
     None
 }
 
-pub fn ytdlp_status_string() -> String {
+struct LocalYtdlpInfo {
+    bin: Option<std::path::PathBuf>,
+    version: Option<String>,
+    status_text: String,
+}
+
+fn parse_ytdlp_version_parts(v: &str) -> Option<Vec<u64>> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() {
+        return None;
+    }
+    let core = clean.split('-').next()?;
+    let parts: Option<Vec<u64>> = core.split('.').map(|p| p.parse::<u64>().ok()).collect();
+    parts.filter(|p| !p.is_empty())
+}
+
+fn is_ytdlp_newer(latest: &str, current: &str) -> bool {
+    let (Some(mut l), Some(mut c)) = (
+        parse_ytdlp_version_parts(latest),
+        parse_ytdlp_version_parts(current),
+    ) else {
+        return false;
+    };
+    let len = l.len().max(c.len());
+    l.resize(len, 0);
+    c.resize(len, 0);
+    l > c
+}
+
+fn ytdlp_local_info() -> LocalYtdlpInfo {
     let Some(bin) = find_ytdlp_binary() else {
-        return "Not installed".to_string();
+        return LocalYtdlpInfo {
+            bin: None,
+            version: None,
+            status_text: "Not installed".to_string(),
+        };
     };
     let out = std::process::Command::new(&bin).arg("--version").output();
     match out {
         Ok(o) if o.status.success() => {
             let ver = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if ver.is_empty() {
-                format!("Installed ({})", bin.display())
+                LocalYtdlpInfo {
+                    status_text: format!("Installed ({})", bin.display()),
+                    bin: Some(bin),
+                    version: None,
+                }
             } else {
-                format!("Installed (v{ver}, {})", bin.display())
+                LocalYtdlpInfo {
+                    status_text: format!("Installed (v{ver}, {})", bin.display()),
+                    bin: Some(bin),
+                    version: Some(ver),
+                }
             }
         }
-        _ => format!("Installed ({})", bin.display()),
+        _ => LocalYtdlpInfo {
+            status_text: format!("Installed ({})", bin.display()),
+            bin: Some(bin),
+            version: None,
+        },
     }
 }
 
@@ -5153,7 +5272,7 @@ pub(crate) fn extract_reply_continuation_from_next_json(
 mod tests {
     use super::{
         AudioTrackOption, YouTubeService, extract_reply_continuation_from_next_json,
-        pick_preferred_audio_track,
+        is_ytdlp_newer, pick_preferred_audio_track,
     };
 
     #[test]
@@ -5276,6 +5395,14 @@ mod tests {
         assert_eq!(replies[0].author, "Alice");
         assert_eq!(replies[0].text, "Nice video!");
         assert_eq!(replies[0].like_count.as_deref(), Some("14"));
+    }
+
+    #[test]
+    fn compares_ytdlp_calver_versions() {
+        assert!(is_ytdlp_newer("2026.12.26", "2026.12.12"));
+        assert!(is_ytdlp_newer("2026.12.12.1", "2026.12.12"));
+        assert!(!is_ytdlp_newer("2026.12.12", "2026.12.12"));
+        assert!(!is_ytdlp_newer("2026.11.30", "2026.12.12"));
     }
 
     #[test]

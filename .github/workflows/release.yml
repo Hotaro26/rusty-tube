@@ -194,9 +194,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           APP="RustyTube.app"
+          APP_VER="$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
           cp "target/${{ matrix.target }}/release/youtube-gpui" "$APP/Contents/MacOS/youtube-gpui"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VER}" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VER}" "$APP/Contents/Info.plist"
 
           MPV_PREFIX="${MPV_PREFIX:-$(brew --prefix mpv)}"
           HB_PREFIX="${HB_PREFIX:-$(brew --prefix)}"
@@ -206,7 +209,45 @@ jobs:
             -p "@rpath/" \
             -s "${MPV_PREFIX}/lib" \
             -s "${HB_PREFIX}/lib"
-          install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/youtube-gpui" || true
+
+          # Strip all existing/duplicate LC_RPATH entries (including '@rpath/' added by dylibbundler)
+          # and set clean single runtime search paths so dyld never aborts with duplicate LC_RPATH.
+          python3 - "$APP" <<'PYEOF'
+import glob, os, re, subprocess, sys
+
+app = sys.argv[1]
+exe = os.path.join(app, "Contents", "MacOS", "youtube-gpui")
+dylibs = sorted(glob.glob(os.path.join(app, "Contents", "Frameworks", "*.dylib")))
+
+def get_rpaths(path):
+    out = subprocess.check_output(["otool", "-l", path], text=True)
+    rpaths = []
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
+        if "cmd LC_RPATH" in line:
+            for j in range(i + 1, min(i + 6, len(lines))):
+                m = re.match(r"\s*path\s+(.+?)\s+\(offset\s+\d+\)", lines[j])
+                if m:
+                    rpaths.append(m.group(1))
+                    break
+    return rpaths
+
+for target, wanted in [(exe, "@executable_path/../Frameworks")] + [(d, "@loader_path") for d in dylibs]:
+    for rp in get_rpaths(target):
+        subprocess.run(["install_name_tool", "-delete_rpath", rp, target], check=False)
+    subprocess.run(["install_name_tool", "-add_rpath", wanted, target], check=(target == exe))
+
+# Verify no duplicate LC_RPATH or invalid '@rpath/' remains anywhere in the bundle
+for path in [exe] + dylibs:
+    rpaths = get_rpaths(path)
+    assert len(rpaths) == len(set(rpaths)), f"Duplicate LC_RPATH in {path}: {rpaths}"
+    assert "@rpath/" not in rpaths and "@rpath" not in rpaths, f"Invalid LC_RPATH in {path}: {rpaths}"
+    deps = subprocess.check_output(["otool", "-L", path], text=True)
+    for line in deps.splitlines()[1:]:
+        dep = line.strip().split(" (", 1)[0]
+        assert not dep.startswith("/opt/homebrew/") and not dep.startswith("/opt/local/"), f"Unbundled dep in {path}: {dep}"
+print(f"Verified clean rpaths and deps for {len(dylibs) + 1} Mach-O files.")
+PYEOF
 
           mkdir -p rustytube.iconset
           for sz in 16 32 128 256 512; do
@@ -218,7 +259,6 @@ jobs:
           # Sign inside-out on Apple Silicon / macOS so every bundled dylib has a valid ad-hoc signature
           for dylib in "$APP/Contents/Frameworks/"*.dylib; do
             if [ -f "$dylib" ]; then
-              install_name_tool -add_rpath "@loader_path" "$dylib" || true
               codesign --force --sign - "$dylib"
             fi
           done
