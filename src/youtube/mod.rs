@@ -3725,7 +3725,7 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
     };
     http.get(url)
         .header("User-Agent", ua)
-        .header("Range", "bytes=0-65535")
+        .header("Range", "bytes=0-8191")
         .send()
         .await
         .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
@@ -4067,20 +4067,52 @@ async fn resolve_via_ytdlp(
     .flatten()?;
 
     let (video_opts, audio_cands, muxed_opts) = parsed_cands;
-    let mut verified_audio: Option<String> = None;
-    for (_, aurl) in audio_cands.into_iter().take(4) {
-        if verify_stream_url(http, &aurl).await {
-            verified_audio = Some(aurl);
-            break;
+    let top_audio: Vec<String> = audio_cands.into_iter().take(4).map(|(_, u)| u).collect();
+    let top_videos: Vec<(usize, StreamOption)> = video_opts
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.height <= 1080)
+        .take(4)
+        .map(|(i, v)| (i, v.clone()))
+        .collect();
+
+    let mut audio_set = tokio::task::JoinSet::new();
+    for (idx, aurl) in top_audio.iter().cloned().enumerate() {
+        let http_c = http.clone();
+        audio_set.spawn(async move { (idx, verify_stream_url(&http_c, &aurl).await) });
+    }
+    let mut video_set = tokio::task::JoinSet::new();
+    for (idx, v) in &top_videos {
+        let http_c = http.clone();
+        let vurl = v.url.clone();
+        let i = *idx;
+        video_set.spawn(async move { (i, verify_stream_url(&http_c, &vurl).await) });
+    }
+
+    let mut audio_ok_indices = Vec::new();
+    while let Some(res) = audio_set.join_next().await {
+        if let Ok((idx, true)) = res {
+            audio_ok_indices.push(idx);
         }
     }
-    if !video_opts.is_empty() && verified_audio.is_some() {
-        let mut ok_videos = Vec::new();
-        for v in &video_opts {
-            if v.height <= 1080 && ok_videos.len() < 4 && verify_stream_url(http, &v.url).await {
-                ok_videos.push(v.clone());
-            }
+    audio_ok_indices.sort_unstable();
+    let verified_audio = audio_ok_indices
+        .first()
+        .and_then(|&idx| top_audio.get(idx).cloned());
+
+    let mut video_ok_indices = Vec::new();
+    while let Some(res) = video_set.join_next().await {
+        if let Ok((idx, true)) = res {
+            video_ok_indices.push(idx);
         }
+    }
+    video_ok_indices.sort_unstable();
+
+    if verified_audio.is_some() && !video_ok_indices.is_empty() {
+        let ok_videos: Vec<StreamOption> = video_ok_indices
+            .into_iter()
+            .filter_map(|idx| video_opts.get(idx).cloned())
+            .collect();
         if !ok_videos.is_empty() {
             return Some((ok_videos, verified_audio));
         }
