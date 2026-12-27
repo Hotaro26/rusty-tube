@@ -175,7 +175,7 @@ pub struct AccountsStore {
     pub accounts: Vec<SavedAccount>,
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     cookie_file_path()
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))

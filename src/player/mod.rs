@@ -6,7 +6,9 @@ use libmpv_sys::{
     mpv_error_string, mpv_event_end_file, mpv_event_id_MPV_EVENT_END_FILE,
     mpv_event_id_MPV_EVENT_FILE_LOADED, mpv_event_id_MPV_EVENT_LOG_MESSAGE,
     mpv_event_id_MPV_EVENT_NONE, mpv_event_log_message, mpv_format_MPV_FORMAT_DOUBLE,
-    mpv_format_MPV_FORMAT_FLAG, mpv_get_property, mpv_handle, mpv_initialize, mpv_render_context,
+    mpv_format_MPV_FORMAT_FLAG, mpv_format_MPV_FORMAT_NODE, mpv_format_MPV_FORMAT_NODE_ARRAY,
+    mpv_format_MPV_FORMAT_STRING, mpv_get_property, mpv_handle, mpv_initialize, mpv_node,
+    mpv_node__bindgen_ty_1, mpv_node_list, mpv_render_context,
     mpv_render_context_create, mpv_render_context_free, mpv_render_context_render,
     mpv_render_context_set_update_callback, mpv_render_context_update, mpv_render_param,
     mpv_render_param_type, mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
@@ -19,7 +21,7 @@ const MPV_RENDER_PARAM_SW_FORMAT: mpv_render_param_type = 18;
 const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
 const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::TcpListener;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
@@ -96,10 +98,13 @@ enum HeadEntry {
     Ready(PrefetchedHead),
 }
 
+const STREAM_HEAD_BYTES: u64 = 524_288;
+const STREAM_CHUNK_BYTES: u64 = 1_572_864;
+
 struct StreamProxy {
     port: u16,
     urls: Arc<RwLock<HashMap<u64, String>>>,
-    heads: Arc<RwLock<HashMap<u64, HeadEntry>>>,
+    heads: Arc<RwLock<HashMap<String, HeadEntry>>>,
     rt: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
     next_id: AtomicU64,
@@ -111,7 +116,7 @@ impl StreamProxy {
         let port = listener.local_addr().ok()?.port();
         listener.set_nonblocking(true).ok()?;
         let urls: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
-        let heads: Arc<RwLock<HashMap<u64, HeadEntry>>> = Arc::new(RwLock::new(HashMap::new()));
+        let heads: Arc<RwLock<HashMap<String, HeadEntry>>> = Arc::new(RwLock::new(HashMap::new()));
         let urls_bg = urls.clone();
         let heads_bg = heads.clone();
 
@@ -158,6 +163,83 @@ impl StreamProxy {
         })
     }
 
+    fn prewarm(&self, url: &str) {
+        if (!url.starts_with("http://") && !url.starts_with("https://")) || url.contains(".m3u8") {
+            return;
+        }
+        let notify = {
+            let Ok(mut hmap) = self.heads.write() else {
+                return;
+            };
+            if hmap.contains_key(url) {
+                return;
+            }
+            if hmap.len() >= 48 {
+                let evict: Vec<String> = hmap.keys().take(16).cloned().collect();
+                for k in evict {
+                    hmap.remove(&k);
+                }
+            }
+            let notify = Arc::new(tokio::sync::Notify::new());
+            hmap.insert(url.to_string(), HeadEntry::Pending(notify.clone()));
+            notify
+        };
+
+        let url_owned = url.to_string();
+        let heads_c = self.heads.clone();
+        let http_c = self.http.clone();
+        self.rt.spawn(async move {
+            let ua = user_agent_for_stream_url(&url_owned);
+            let mut inserted = false;
+            if let Ok(resp) = http_c
+                .get(&url_owned)
+                .header("User-Agent", ua)
+                .header("Range", format!("bytes=0-{}", STREAM_HEAD_BYTES - 1))
+                .send()
+                .await
+            {
+                if resp.status().is_success()
+                    || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                {
+                    let content_type = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_string());
+                    let total_len = resp
+                        .headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.rsplit('/').next())
+                        .and_then(|s| s.parse::<u64>().ok());
+                    if let Ok(bytes) = resp.bytes().await {
+                        if !bytes.is_empty() {
+                            if let Ok(mut hmap) = heads_c.write() {
+                                hmap.insert(
+                                    url_owned.clone(),
+                                    HeadEntry::Ready(PrefetchedHead {
+                                        bytes: Arc::new(bytes.to_vec()),
+                                        content_type,
+                                        total_len,
+                                    }),
+                                );
+                                inserted = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !inserted {
+                if let Ok(mut hmap) = heads_c.write() {
+                    if matches!(hmap.get(&url_owned), Some(HeadEntry::Pending(_))) {
+                        hmap.remove(&url_owned);
+                    }
+                }
+            }
+            notify.notify_waiters();
+        });
+    }
+
     fn register(&self, url: String) -> String {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return url;
@@ -170,71 +252,7 @@ impl StreamProxy {
             }
             map.insert(id, url.clone());
         }
-        if let Ok(mut hmap) = self.heads.write() {
-            if hmap.len() > 32 {
-                let cutoff = id.saturating_sub(24);
-                hmap.retain(|k, _| *k >= cutoff);
-            }
-        }
-        // Prefetch first 512 KB in background so mpv gets moov atom + initial frames immediately.
-        if !url.contains(".m3u8") {
-            let notify = Arc::new(tokio::sync::Notify::new());
-            if let Ok(mut hmap) = self.heads.write() {
-                hmap.insert(id, HeadEntry::Pending(notify.clone()));
-            }
-            let heads_c = self.heads.clone();
-            let http_c = self.http.clone();
-            self.rt.spawn(async move {
-                let ua = user_agent_for_stream_url(&url);
-                let mut inserted = false;
-                if let Ok(resp) = http_c
-                    .get(&url)
-                    .header("User-Agent", ua)
-                    .header("Range", "bytes=0-524287")
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success()
-                        || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                    {
-                        let content_type = resp
-                            .headers()
-                            .get("content-type")
-                            .and_then(|v| v.to_str().ok())
-                            .map(|s| s.to_string());
-                        let total_len = resp
-                            .headers()
-                            .get("content-range")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.rsplit('/').next())
-                            .and_then(|s| s.parse::<u64>().ok());
-                        if let Ok(bytes) = resp.bytes().await {
-                            if !bytes.is_empty() {
-                                if let Ok(mut hmap) = heads_c.write() {
-                                    hmap.insert(
-                                        id,
-                                        HeadEntry::Ready(PrefetchedHead {
-                                            bytes: Arc::new(bytes.to_vec()),
-                                            content_type,
-                                            total_len,
-                                        }),
-                                    );
-                                    inserted = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if !inserted {
-                    if let Ok(mut hmap) = heads_c.write() {
-                        if matches!(hmap.get(&id), Some(HeadEntry::Pending(_))) {
-                            hmap.remove(&id);
-                        }
-                    }
-                }
-                notify.notify_waiters();
-            });
-        }
+        self.prewarm(&url);
         format!("http://127.0.0.1:{}/{}", self.port, id)
     }
 }
@@ -276,10 +294,61 @@ async fn send_upstream_with_retry(
     None
 }
 
+async fn stream_pipelined_chunks(
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    http: &reqwest::Client,
+    real_url: &str,
+    ua: &str,
+    first_resp: reqwest::Response,
+    first_end_inclusive: u64,
+    total_len: u64,
+) {
+    let mut current_resp = first_resp;
+    let mut next_offset = first_end_inclusive.saturating_add(1);
+
+    loop {
+        let mut next_task = if next_offset < total_len {
+            let chunk_end = (next_offset + STREAM_CHUNK_BYTES - 1).min(total_len - 1);
+            let next_range = format!("bytes={next_offset}-{chunk_end}");
+            let http_c = http.clone();
+            let url_c = real_url.to_string();
+            let ua_c = ua.to_string();
+            next_offset = chunk_end + 1;
+            Some(tokio::spawn(async move {
+                send_upstream_with_retry(&http_c, &url_c, &ua_c, Some(&next_range)).await
+            }))
+        } else {
+            None
+        };
+
+        while let Ok(Some(chunk)) = current_resp.chunk().await {
+            if write_half.write_all(&chunk).await.is_err() {
+                if let Some(t) = next_task.take() {
+                    t.abort();
+                }
+                return;
+            }
+        }
+
+        let Some(task) = next_task else {
+            break;
+        };
+        let Ok(Some(next_resp)) = task.await else {
+            break;
+        };
+        if !(next_resp.status().is_success()
+            || next_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT)
+        {
+            break;
+        }
+        current_resp = next_resp;
+    }
+}
+
 async fn handle_proxy_conn(
     stream: tokio::net::TcpStream,
     urls: Arc<RwLock<HashMap<u64, String>>>,
-    heads: Arc<RwLock<HashMap<u64, HeadEntry>>>,
+    heads: Arc<RwLock<HashMap<String, HeadEntry>>>,
     http: reqwest::Client,
 ) {
     let _ = stream.set_nodelay(true);
@@ -321,25 +390,25 @@ async fn handle_proxy_conn(
         return;
     };
 
-    // Fast path: serve from prefetched 512 KB head cache when request starts at byte 0,
-    // coalescing with an in-flight prefetch if one is already running.
-    if !is_head
-        && matches!(
-            parse_byte_range(range_hdr.as_deref()).or(Some((0, None))),
-            Some((0, _))
-        )
-    {
-        let pending_notify = match heads.read().ok().and_then(|m| m.get(&id_val).cloned()) {
-            Some(HeadEntry::Pending(n)) => Some(n),
-            _ => None,
-        };
-        if let Some(notify) = pending_notify {
+    let parsed_range = parse_byte_range(range_hdr.as_deref());
+    let pending_notify = match heads.read().ok().and_then(|m| m.get(&real_url).cloned()) {
+        Some(HeadEntry::Pending(n)) => Some(n),
+        _ => None,
+    };
+    if let Some(notify) = pending_notify {
+        if !is_head && matches!(parsed_range.or(Some((0, None))), Some((0, _))) {
             let _ = tokio::time::timeout(Duration::from_millis(400), notify.notified()).await;
         }
-        if let Some(HeadEntry::Ready(head)) = heads.read().ok().and_then(|m| m.get(&id_val).cloned())
-        {
-            if let Some((0, maybe_end)) = parse_byte_range(range_hdr.as_deref()).or(Some((0, None)))
-            {
+    }
+    let cached_head = match heads.read().ok().and_then(|m| m.get(&real_url).cloned()) {
+        Some(HeadEntry::Ready(head)) => Some(head),
+        _ => None,
+    };
+
+    // Fast path: serve from prefetched 512 KB head cache + pipelined 1.5 MB read-ahead chunks.
+    if !is_head {
+        if let Some(head) = cached_head.as_ref() {
+            if let Some((0, maybe_end)) = parsed_range.or(Some((0, None))) {
                 let head_len = head.bytes.len() as u64;
                 if let Some(req_end) = maybe_end {
                     if req_end < head_len {
@@ -363,8 +432,9 @@ async fn handle_proxy_conn(
                 } else if let Some(total) = head.total_len {
                     if total > head_len {
                         let ua = user_agent_for_stream_url(&real_url);
-                        let tail_range = format!("bytes={head_len}-");
-                        if let Some(mut resp) =
+                        let first_end = (head_len + STREAM_CHUNK_BYTES - 1).min(total - 1);
+                        let tail_range = format!("bytes={head_len}-{first_end}");
+                        if let Some(resp) =
                             send_upstream_with_retry(&http, &real_url, ua, Some(&tail_range)).await
                         {
                             if resp.status().is_success()
@@ -390,11 +460,16 @@ async fn handle_proxy_conn(
                                 if write_half.write_all(&head.bytes).await.is_err() {
                                     return;
                                 }
-                                while let Ok(Some(chunk)) = resp.chunk().await {
-                                    if write_half.write_all(&chunk).await.is_err() {
-                                        break;
-                                    }
-                                }
+                                stream_pipelined_chunks(
+                                    &mut write_half,
+                                    &http,
+                                    &real_url,
+                                    ua,
+                                    resp,
+                                    first_end,
+                                    total,
+                                )
+                                .await;
                                 return;
                             } else {
                                 let status = resp.status();
@@ -412,6 +487,56 @@ async fn handle_proxy_conn(
                             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                             .await;
                         return;
+                    }
+                }
+            } else if let Some((start, None)) = parsed_range {
+                if let Some(total) = head.total_len {
+                    if start < total && (total - start) > STREAM_CHUNK_BYTES {
+                        let ua = user_agent_for_stream_url(&real_url);
+                        let first_end = (start + STREAM_CHUNK_BYTES - 1).min(total - 1);
+                        let chunk_range = format!("bytes={start}-{first_end}");
+                        if let Some(resp) =
+                            send_upstream_with_retry(&http, &real_url, ua, Some(&chunk_range))
+                                .await
+                        {
+                            if resp.status().is_success()
+                                || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                            {
+                                let content_len = total - start;
+                                let mut hdrs = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {content_len}\r\nConnection: close\r\n",
+                                    total - 1
+                                );
+                                if let Some(ct) = &head.content_type {
+                                    hdrs.push_str(&format!("content-type: {ct}\r\n"));
+                                }
+                                hdrs.push_str("\r\n");
+                                if write_half.write_all(hdrs.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                stream_pipelined_chunks(
+                                    &mut write_half,
+                                    &http,
+                                    &real_url,
+                                    ua,
+                                    resp,
+                                    first_end,
+                                    total,
+                                )
+                                .await;
+                                return;
+                            } else {
+                                let status = resp.status();
+                                let reason = status.canonical_reason().unwrap_or("Forbidden");
+                                let err_hdr = format!(
+                                    "HTTP/1.1 {} {}\r\nConnection: close\r\n\r\n",
+                                    status.as_u16(),
+                                    reason
+                                );
+                                let _ = write_half.write_all(err_hdr.as_bytes()).await;
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -515,6 +640,12 @@ impl MpvPlayer {
         if let Ok(mut guard) = self.snapshot.lock() {
             guard.error = None;
             guard.is_loading = true;
+        }
+    }
+
+    pub fn prewarm_stream(&self, url: &str) {
+        if let Some(proxy) = &self.proxy {
+            proxy.prewarm(url);
         }
     }
 
@@ -706,11 +837,11 @@ fn run_mpv_worker(
         set_opt(mpv, "cache", "yes");
         set_opt(mpv, "cache-pause", "yes");
         set_opt(mpv, "cache-pause-initial", "yes");
-        set_opt(mpv, "cache-pause-wait", "1.5");
+        set_opt(mpv, "cache-pause-wait", "0.35");
         set_opt(mpv, "initial-audio-sync", "yes");
         set_opt(mpv, "demuxer-max-bytes", "128M");
         set_opt(mpv, "demuxer-max-back-bytes", "32M");
-        set_opt(mpv, "demuxer-readahead-secs", "25");
+        set_opt(mpv, "demuxer-readahead-secs", "15");
         set_opt(mpv, "demuxer-seekable-cache", "yes");
         set_opt(mpv, "hr-seek", "yes");
         set_opt(mpv, "video-sync", "audio");
@@ -802,12 +933,17 @@ fn run_mpv_worker(
                         temp_muted_for_frame = true;
                         frames_rendered_since_load = 0;
                         frames_since_unbuffer = 0;
-                        pending_audio_url = audio_url;
+                        pending_audio_url = None;
                         pending_seek_secs = seek_secs;
                         active_seek_target = None;
                         let ua = user_agent_for_stream_url(&video_url);
                         set_opt(mpv, "user-agent", ua);
                         set_prop_str(mpv, "user-agent", ua);
+                        if let Some(ref au) = audio_url {
+                            set_prop_string_list(mpv, "audio-files", &[au.as_str()]);
+                        } else {
+                            set_prop_string_list(mpv, "audio-files", &[]);
+                        }
                         set_prop_flag(mpv, "mute", true);
                         set_prop_flag(mpv, "pause", true);
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
@@ -1031,14 +1167,14 @@ fn run_mpv_worker(
             } else if temp_muted_for_frame
                 && file_loaded
                 && active_epoch == playback_epoch.load(Ordering::Acquire)
-                && ((frames_rendered_since_load >= if is_live_stream { 4 } else { 8 }
-                    && frames_since_unbuffer >= if is_live_stream { 2 } else { 4 }
+                && ((frames_rendered_since_load >= if is_live_stream { 2 } else { 3 }
+                    && frames_since_unbuffer >= 2
                     && !paused_for_cache
                     && !seeking
                     && !paused
-                    && (is_live_stream || pos > 0.1)
-                    && (is_live_stream || buffer_ahead >= 0.4 || (dur > 0.0 && pos + 0.6 >= dur)))
-                    || (loaded_elapsed >= Duration::from_secs(3)
+                    && (is_live_stream || pos > 0.03)
+                    && (is_live_stream || buffer_ahead >= 0.15 || (dur > 0.0 && pos + 0.6 >= dur)))
+                    || (loaded_elapsed >= Duration::from_secs(2)
                         && frames_rendered_since_load >= 1
                         && !paused_for_cache
                         && !seeking
@@ -1116,6 +1252,43 @@ unsafe fn set_prop_str(mpv: *mut mpv_handle, key: &str, val: &str) {
         unsafe {
             mpv_set_property_string(mpv, k.as_ptr(), v.as_ptr());
         }
+    }
+}
+
+unsafe fn set_prop_string_list(mpv: *mut mpv_handle, key: &str, items: &[&str]) -> c_int {
+    let Ok(k) = CString::new(key) else {
+        return -1;
+    };
+    let c_items: Vec<CString> = items.iter().filter_map(|s| CString::new(*s).ok()).collect();
+    let mut nodes: Vec<mpv_node> = c_items
+        .iter()
+        .map(|cs| mpv_node {
+            u: mpv_node__bindgen_ty_1 {
+                string: cs.as_ptr() as *mut c_char,
+            },
+            format: mpv_format_MPV_FORMAT_STRING,
+        })
+        .collect();
+    let mut list = mpv_node_list {
+        num: nodes.len() as c_int,
+        values: if nodes.is_empty() {
+            ptr::null_mut()
+        } else {
+            nodes.as_mut_ptr()
+        },
+        keys: ptr::null_mut(),
+    };
+    let mut root = mpv_node {
+        u: mpv_node__bindgen_ty_1 { list: &mut list },
+        format: mpv_format_MPV_FORMAT_NODE_ARRAY,
+    };
+    unsafe {
+        mpv_set_property(
+            mpv,
+            k.as_ptr(),
+            mpv_format_MPV_FORMAT_NODE,
+            (&mut root as *mut mpv_node) as *mut c_void,
+        )
     }
 }
 
@@ -1201,7 +1374,7 @@ fn user_agent_for_stream_url(url: &str) -> &'static str {
     } else if url.contains("c=ANDROID") {
         clients::ANDROID_USER_AGENT
     } else {
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 }
 
@@ -1222,12 +1395,65 @@ fn _cstr_unused(_c: &CStr) {}
 
 #[cfg(test)]
 mod tests {
-    use super::format_duration;
+    use super::*;
+    use libmpv_sys::mpv_free_node_contents;
 
     #[test]
     fn formats_seconds_and_hours() {
         assert_eq!(format_duration(0.0), "0:00");
         assert_eq!(format_duration(65.0), "1:05");
         assert_eq!(format_duration(3661.0), "1:01:01");
+    }
+
+    #[test]
+    fn audio_files_preserves_http_url_without_colon_splitting() {
+        unsafe {
+            let mpv = mpv_create();
+            assert!(!mpv.is_null());
+            assert!(mpv_initialize(mpv) >= 0);
+
+            let url = "http://127.0.0.1:45939/4";
+            let rc = set_prop_string_list(mpv, "audio-files", &[url]);
+            assert!(rc >= 0, "set_prop_string_list failed with {rc}");
+
+            let mut node = mpv_node {
+                u: mpv_node__bindgen_ty_1 { int64: 0 },
+                format: 0,
+            };
+            let rc_get = mpv_get_property(
+                mpv,
+                c"audio-files".as_ptr(),
+                mpv_format_MPV_FORMAT_NODE,
+                (&mut node as *mut mpv_node) as *mut c_void,
+            );
+            assert!(rc_get >= 0);
+            assert_eq!(node.format, mpv_format_MPV_FORMAT_NODE_ARRAY);
+            let list = &*node.u.list;
+            assert_eq!(list.num, 1);
+            let first = &*list.values;
+            assert_eq!(first.format, mpv_format_MPV_FORMAT_STRING);
+            assert_eq!(CStr::from_ptr(first.u.string).to_str().unwrap(), url);
+
+            mpv_free_node_contents(&mut node);
+
+            let rc_clr = set_prop_string_list(mpv, "audio-files", &[]);
+            assert!(rc_clr >= 0);
+            let mut node2 = mpv_node {
+                u: mpv_node__bindgen_ty_1 { int64: 0 },
+                format: 0,
+            };
+            assert!(
+                mpv_get_property(
+                    mpv,
+                    c"audio-files".as_ptr(),
+                    mpv_format_MPV_FORMAT_NODE,
+                    (&mut node2 as *mut mpv_node) as *mut c_void,
+                ) >= 0
+            );
+            assert_eq!((*node2.u.list).num, 0);
+            mpv_free_node_contents(&mut node2);
+
+            mpv_destroy(mpv);
+        }
     }
 }

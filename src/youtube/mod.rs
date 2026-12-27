@@ -293,7 +293,7 @@ impl YouTubeService {
             skip_up_next_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             watch_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            last_working_client: Arc::new(std::sync::Mutex::new(None)),
+            last_working_client: Arc::new(std::sync::Mutex::new(load_saved_working_client())),
         })
     }
 
@@ -414,18 +414,6 @@ impl YouTubeService {
                 (std::time::Instant::now(), opts.to_vec(), audio.clone()),
             );
         }
-    }
-
-    pub fn prefetch_fast_streams(self: &Arc<Self>, video_id: String) {
-        if video_id.is_empty()
-            || Self::get_cached_streams(&self.stream_cache, &video_id).is_some()
-        {
-            return;
-        }
-        let svc = Arc::clone(self);
-        self.runtime.spawn_blocking(move || {
-            let _ = svc.load_fast_streams_blocking(video_id);
-        });
     }
 
     pub fn set_sync_watch_history(&self, enabled: bool) {
@@ -1270,11 +1258,8 @@ impl YouTubeService {
         let cookie_lock = self.cookie.clone();
         let stream_cache = self.stream_cache.clone();
         let http = self.http.clone();
-        let preferred_client = self
-            .last_working_client
-            .lock()
-            .ok()
-            .and_then(|g| *g);
+        let last_client_lock = self.last_working_client.clone();
+        let preferred_client = last_client_lock.lock().ok().and_then(|g| *g);
         self.runtime.block_on(async move {
             // Prefer anonymous InnerTube for stream URLs so googlevideo.com URLs aren't bound
             // to browser cookies (which causes HTTP 403 in mpv); fall back to signed-in client
@@ -1473,17 +1458,21 @@ impl YouTubeService {
                 audio_url = Some(preferred.url.clone());
             }
             stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
-            // Verify top candidate stream is actually reachable (not HTTP 403) before returning
-            let probe_ok = if let Some(cand) = stream_options
-                .iter()
-                .find(|o| o.height <= 720)
-                .or_else(|| stream_options.first())
-            {
-                verify_stream_url(&self.http, &cand.url).await
-            } else {
-                false
-            };
+            // Verify top HD, 360p, and audio streams are reachable (not HTTP 403) before returning;
+            // if 403, race fallback InnerTube clients / yt-dlp right here instead of failing fast.
+            let probe_ok = verify_playable_streams(&http, &stream_options, &audio_url).await;
             if !probe_ok {
+                if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
+                    &anon_lock,
+                    &http,
+                    &video_id,
+                    Some(&last_client_lock),
+                )
+                .await
+                {
+                    Self::put_cached_streams(&stream_cache, video_id, &fb_opts, &fb_audio);
+                    return Ok((fb_opts, fb_audio));
+                }
                 anyhow::bail!("Fast stream URL returned 403/unreachable, falling back");
             }
             Self::put_cached_streams(&stream_cache, video_id, &stream_options, &audio_url);
@@ -1616,6 +1605,7 @@ impl YouTubeService {
             let mut audio_tracks: Vec<AudioTrackOption> = Vec::new();
             let mut audio_url = None;
 
+            if !has_cached_streams {
             let mut hls_url_opt = if is_live {
                 player
                     .streaming_data
@@ -1836,19 +1826,48 @@ impl YouTubeService {
                     }
                 }
             }
+            } else if let Some(streaming) = &player.streaming_data {
+                for fmt in &streaming.adaptive_formats {
+                    if fmt.is_audio_only() {
+                        if let Ok(url) = innertube_rs::endpoints::player::resolve_stream_url_full(
+                            fmt,
+                            &yt.player.decipherer,
+                            yt.session.po_token.as_deref(),
+                            None,
+                        ) {
+                            let (label, is_default) = match &fmt.audio_track {
+                                Some(t) => (t.display_name.clone(), t.audio_is_default),
+                                None => ("Original".to_string(), true),
+                            };
+                            if !audio_tracks.iter().any(|a| a.label == label) {
+                                audio_tracks.push(AudioTrackOption {
+                                    label,
+                                    url,
+                                    is_default,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
 
             let app_lang = detect_app_language();
             if let Some((cached_opts, cached_audio)) = cached_streams {
                 stream_options = cached_opts;
                 if cached_audio.is_some() {
                     audio_url = cached_audio.clone();
-                    audio_tracks.clear();
-                    if let Some(au) = cached_audio {
-                        audio_tracks.push(AudioTrackOption {
-                            label: "Original".to_string(),
-                            url: au,
-                            is_default: true,
-                        });
+                    if audio_tracks.is_empty() {
+                        if let Some(au) = cached_audio {
+                            audio_tracks.push(AudioTrackOption {
+                                label: "Original".to_string(),
+                                url: au,
+                                is_default: true,
+                            });
+                        }
+                    } else if let Some(preferred) =
+                        pick_preferred_audio_track(&audio_tracks, &app_lang)
+                    {
+                        audio_url = Some(preferred.url.clone());
                     }
                 }
             } else {
@@ -1858,38 +1877,7 @@ impl YouTubeService {
                 stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
                 // Verify the target playable video & audio streams (both HD and 360p) are reachable (200/206);
                 // if 403, refresh via fallback clients / yt-dlp before returning.
-                let top_ok = if let Some(cand) = stream_options
-                    .iter()
-                    .find(|o| o.height <= 1080 && o.height >= 480)
-                    .or_else(|| stream_options.iter().find(|o| o.height <= 720))
-                    .or_else(|| stream_options.first())
-                {
-                    let sd_cand = stream_options
-                        .iter()
-                        .find(|o| o.height <= 360 && o.url != cand.url);
-                    let (v_ok, sd_ok, a_ok) = tokio::join!(
-                        verify_stream_url(&self.http, &cand.url),
-                        async {
-                            if let Some(sd) = sd_cand {
-                                verify_stream_url(&self.http, &sd.url).await
-                            } else {
-                                true
-                            }
-                        },
-                        async {
-                            if cand.is_muxed {
-                                true
-                            } else if let Some(ref au) = audio_url {
-                                verify_stream_url(&self.http, au).await
-                            } else {
-                                true
-                            }
-                        }
-                    );
-                    v_ok && sd_ok && a_ok
-                } else {
-                    false
-                };
+                let top_ok = verify_playable_streams(&self.http, &stream_options, &audio_url).await;
                 if !top_ok {
                     if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
                         &anon_lock,
@@ -3593,36 +3581,8 @@ async fn resolve_single_client_streams(
         }
     }
     stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
-    if let Some(cand) = stream_options
-        .iter()
-        .find(|o| o.height <= 720)
-        .or_else(|| stream_options.first())
-    {
-        let sd_cand = stream_options
-            .iter()
-            .find(|o| o.height <= 360 && o.url != cand.url);
-        let (video_ok, sd_ok, audio_ok) = tokio::join!(
-            verify_stream_url(&http, &cand.url),
-            async {
-                if let Some(sd) = sd_cand {
-                    verify_stream_url(&http, &sd.url).await
-                } else {
-                    true
-                }
-            },
-            async {
-                if cand.is_muxed {
-                    true
-                } else if let Some(ref au) = audio_url {
-                    verify_stream_url(&http, au).await
-                } else {
-                    true
-                }
-            }
-        );
-        if video_ok && sd_ok && audio_ok {
-            return Some((client_name, stream_options, audio_url));
-        }
+    if verify_playable_streams(&http, &stream_options, &audio_url).await {
+        return Some((client_name, stream_options, audio_url));
     }
     if let Some(muxed) = stream_options.iter().find(|o| o.is_muxed) {
         if verify_stream_url(&http, &muxed.url).await {
@@ -3632,6 +3592,82 @@ async fn resolve_single_client_streams(
         }
     }
     None
+}
+
+async fn verify_playable_streams(
+    http: &reqwest::Client,
+    stream_options: &[StreamOption],
+    audio_url: &Option<String>,
+) -> bool {
+    let Some(cand) = stream_options
+        .iter()
+        .find(|o| o.height <= 1080 && o.height >= 480)
+        .or_else(|| stream_options.iter().find(|o| o.height <= 720))
+        .or_else(|| stream_options.first())
+    else {
+        return false;
+    };
+    let sd_cand = stream_options
+        .iter()
+        .find(|o| o.height <= 360 && o.url != cand.url);
+    let (v_ok, sd_ok, a_ok) = tokio::join!(
+        verify_stream_url(http, &cand.url),
+        async {
+            if let Some(sd) = sd_cand {
+                verify_stream_url(http, &sd.url).await
+            } else {
+                true
+            }
+        },
+        async {
+            if cand.is_muxed {
+                true
+            } else if let Some(au) = audio_url.as_ref() {
+                verify_stream_url(http, au).await
+            } else {
+                true
+            }
+        }
+    );
+    v_ok && sd_ok && a_ok
+}
+
+fn client_name_to_static(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "ANDROID_VR" => Some("ANDROID_VR"),
+        "VISIONOS" => Some("VISIONOS"),
+        "IOS" => Some("IOS"),
+        "ANDROID" => Some("ANDROID"),
+        "MWEB" => Some("MWEB"),
+        "WEB" => Some("WEB"),
+        _ => None,
+    }
+}
+
+fn working_client_cache_path() -> std::path::PathBuf {
+    crate::auth::config_dir().join("working_client.txt")
+}
+
+fn load_saved_working_client() -> Option<&'static str> {
+    let raw = std::fs::read_to_string(working_client_cache_path()).ok()?;
+    client_name_to_static(&raw)
+}
+
+fn save_working_client(lock: &std::sync::Mutex<Option<&'static str>>, winner: &'static str) {
+    let changed = if let Ok(mut g) = lock.lock() {
+        let diff = *g != Some(winner);
+        *g = Some(winner);
+        diff
+    } else {
+        false
+    };
+    if changed {
+        let path = working_client_cache_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, winner);
+    }
 }
 
 async fn resolve_fallback_streams_async(
@@ -3676,9 +3712,7 @@ async fn resolve_fallback_streams_async(
             set.abort_all();
             if winner != "YTDLP" {
                 if let Some(lock) = last_working_client {
-                    if let Ok(mut g) = lock.lock() {
-                        *g = Some(winner);
-                    }
+                    save_working_client(lock, winner);
                 }
             }
             return Some((opts, audio));

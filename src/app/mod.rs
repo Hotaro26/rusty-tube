@@ -3583,7 +3583,13 @@ impl YouTubeApp {
                                 .or_else(|| watch.related_videos.first())
                                 .map(|v| v.video_id.clone())
                             {
-                                app.yt.prefetch_fast_streams(next_vid);
+                                let yt_pre = app.yt.clone();
+                                let player_pre = app.player.clone();
+                                let pref = app.default_quality_pref.clone();
+                                cx.background_spawn(async move {
+                                    prefetch_and_prewarm_video(yt_pre, player_pre, pref, next_vid);
+                                })
+                                .detach();
                             }
                         }
                         if watch.detail.author_avatar.is_none() {
@@ -4874,11 +4880,16 @@ impl YouTubeApp {
             return;
         }
         let yt = self.yt.clone();
+        let player = self.player.clone();
+        let pref = self.default_quality_pref.clone();
         self.hover_prefetch_task = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
-            yt.prefetch_fast_streams(video_id);
+            cx.background_spawn(async move {
+                prefetch_and_prewarm_video(yt, player, pref, video_id);
+            })
+            .await;
         }));
     }
 
@@ -12213,6 +12224,24 @@ fn transcribe_voice_file(
     }
 
     transcribe_with_whisper_rs(wav_path, &rt)
+}
+
+fn prefetch_and_prewarm_video(
+    yt: Arc<YouTubeService>,
+    player: Arc<MpvPlayer>,
+    pref: String,
+    video_id: String,
+) {
+    if let Ok((options, audio)) = yt.load_fast_streams_blocking(video_id) {
+        if let Some(opt) = pick_stream_for_pref(&options, &pref) {
+            player.prewarm_stream(&opt.url);
+            if !opt.is_muxed {
+                if let Some(au) = &audio {
+                    player.prewarm_stream(au);
+                }
+            }
+        }
+    }
 }
 
 fn pick_stream_for_pref<'a>(
