@@ -232,7 +232,7 @@ src/
 * **innertube-rs** &mdash; YouTube InnerTube API &amp; stream extraction
 * **libmpv &amp; FFmpeg** &mdash; Hardware video/audio decoding &amp; stream muxing
 * **whisper-rs &amp; whisper.cpp** &mdash; Offline on-device voice search transcription
-* **Raihna** &mdash; Testing RustyTube on macOS and reporting bugs
+* **Raihana** &mdash; Testing RustyTube on macOS and reporting bugs
 
 ---
 
