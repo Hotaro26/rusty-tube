@@ -372,7 +372,9 @@ do_install_or_update() {
     "Target:  |${INSTALL_TARGET}"
   echo ""
 
-  if ! confirm_toggle "Proceed with ${mode,,}?" "Confirm" "Cancel"; then
+  local mode_lower
+  mode_lower="$(printf '%s' "${mode}" | tr '[:upper:]' '[:lower:]')"
+  if ! confirm_toggle "Proceed with ${mode_lower}?" "Confirm" "Cancel"; then
     echo -e "  ${DIM}Cancelled.${RESET}"
     exit 0
   fi
