@@ -24,7 +24,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
-          - os: macos-latest
+          - os: macos-14
             target: aarch64-apple-darwin
             platform: macos-arm64
           - os: macos-15-intel
@@ -104,6 +104,9 @@ jobs:
           echo "RUSTFLAGS=-L ${MPV_PREFIX}/lib -L ${HB_PREFIX}/lib -C link-arg=-Wl,-headerpad_max_install_names" >> "$GITHUB_ENV"
           echo "MPV_PREFIX=${MPV_PREFIX}" >> "$GITHUB_ENV"
           echo "HB_PREFIX=${HB_PREFIX}" >> "$GITHUB_ENV"
+          if [ "${{ matrix.platform }}" = "macos-arm64" ]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Windows dependencies (libmpv)
         if: runner.os == 'Windows'
@@ -229,8 +232,12 @@ jobs:
             -s "${HB_PREFIX}/lib"
 
           # Strip all existing/duplicate LC_RPATH entries (including '@rpath/' added by dylibbundler)
-          # and set clean single runtime search paths so dyld never aborts with duplicate LC_RPATH.
-          python3 packaging/macos/fix_rpaths.py "$APP"
+          # and set clean single runtime search paths + verify MinOS & bundled deps.
+          if [ "${{ matrix.platform }}" = "macos-arm64" ]; then
+            python3 packaging/macos/fix_rpaths.py "$APP" --max-minos-major 14
+          else
+            python3 packaging/macos/fix_rpaths.py "$APP" --max-minos-major 15
+          fi
 
           mkdir -p rustytube.iconset
           for sz in 16 32 128 256 512; do
