@@ -70,12 +70,26 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv dylibbundler
-          MPV_PREFIX="$(brew --prefix mpv)"
-          HB_PREFIX="$(brew --prefix)"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install dylibbundler
+            MP_URL="$(curl -fsSL https://api.github.com/repos/macports/macports-base/releases/latest \
+              | python3 -c "import sys,json; data=json.load(sys.stdin); print(next(a['browser_download_url'] for a in data['assets'] if '15-Sequoia.pkg' in a['name']))")"
+            curl -fsSL "$MP_URL" -o /tmp/macports.pkg
+            sudo installer -pkg /tmp/macports.pkg -target /
+            export PATH="/opt/local/bin:$PATH"
+            sudo /opt/local/bin/port -N install mpv
+            MPV_PREFIX="/opt/local"
+            HB_PREFIX="/opt/local"
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install mpv dylibbundler
+            MPV_PREFIX="$(brew --prefix mpv)"
+            HB_PREFIX="$(brew --prefix)"
+          fi
           echo "LIBRARY_PATH=${MPV_PREFIX}/lib:${HB_PREFIX}/lib:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "CPATH=${MPV_PREFIX}/include:${HB_PREFIX}/include:${CPATH:-}" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-L ${MPV_PREFIX}/lib -L ${HB_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "MPV_PREFIX=${MPV_PREFIX}" >> "$GITHUB_ENV"
+          echo "HB_PREFIX=${HB_PREFIX}" >> "$GITHUB_ENV"
 
       - name: Install Windows dependencies (libmpv)
         if: runner.os == 'Windows'
@@ -184,8 +198,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/youtube-gpui" "$APP/Contents/MacOS/youtube-gpui"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 
-          MPV_PREFIX="$(brew --prefix mpv)"
-          HB_PREFIX="$(brew --prefix)"
+          MPV_PREFIX="${MPV_PREFIX:-$(brew --prefix mpv)}"
+          HB_PREFIX="${HB_PREFIX:-$(brew --prefix)}"
           dylibbundler -od -b \
             -x "$APP/Contents/MacOS/youtube-gpui" \
             -d "$APP/Contents/Frameworks/" \

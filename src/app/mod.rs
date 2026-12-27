@@ -242,6 +242,7 @@ pub struct YouTubeApp {
     pub default_quality_pref: String,
     pub manual_quality_override: bool,
     stream_fallback_attempted: bool,
+    ytdlp_fallback_attempted: bool,
     fast_stream_started: bool,
     buffering_since: Option<std::time::Instant>,
     last_quality_step_down: Option<std::time::Instant>,
@@ -783,6 +784,7 @@ impl YouTubeApp {
             default_quality_pref: load_saved_string("default_quality_pref", "auto"),
             manual_quality_override: false,
             stream_fallback_attempted: false,
+            ytdlp_fallback_attempted: false,
             fast_stream_started: false,
             buffering_since: None,
             last_quality_step_down: None,
@@ -1227,14 +1229,17 @@ impl YouTubeApp {
                             app.player.clear_error_for_retry();
                         }
 
-                        // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams
-                        if snap.error.is_some()
-                            && !app.stream_fallback_attempted
-                            && !app.watch_loading
-                        {
+                        // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams,
+                        // and if that still fails, escalate to yt-dlp.
+                        if snap.error.is_some() && !app.watch_loading {
                             if let Route::Watch(vid) = app.route.clone() {
-                                app.stream_fallback_attempted = true;
-                                app.retry_with_fallback_streams(vid, cx);
+                                if !app.stream_fallback_attempted {
+                                    app.stream_fallback_attempted = true;
+                                    app.retry_with_fallback_streams(vid, cx);
+                                } else if !app.ytdlp_fallback_attempted {
+                                    app.ytdlp_fallback_attempted = true;
+                                    app.retry_with_ytdlp_streams(vid, cx);
+                                }
                             }
                         }
 
@@ -3429,6 +3434,7 @@ impl YouTubeApp {
         self.miniplayer_drag_offset = None;
         self.manual_quality_override = false;
         self.stream_fallback_attempted = false;
+        self.ytdlp_fallback_attempted = false;
         self.fast_stream_started = false;
         self.buffering_since = None;
         self.last_quality_step_down = None;
@@ -4349,6 +4355,45 @@ impl YouTubeApp {
                     yt.fetch_fallback_streams_blocking(video_id.clone())
                         .or_else(|_| yt.fetch_ytdlp_streams_blocking(video_id))
                 })
+                .await;
+            this.update(cx, |app, cx| {
+                if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
+                    return;
+                }
+                if let Ok((options, audio_url)) = res {
+                    if let Some(opt) = pick_stream_for_pref(&options, &pref).cloned() {
+                        app.selected_quality = opt.label.clone();
+                        let audio = if opt.is_muxed { None } else { audio_url.clone() };
+                        let resume = if opt.label.starts_with("Live") {
+                            None
+                        } else {
+                            app.saved_resume_position(&expected_id)
+                        };
+                        app.player.load(opt.url, audio, resume);
+                    }
+                    if let Some(watch) = &mut app.watch_data {
+                        watch.stream_options = options;
+                        if audio_url.is_some() {
+                            watch.audio_url = audio_url;
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn retry_with_ytdlp_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
+        self.player.clear_error_for_retry();
+        let yt = self.yt.clone();
+        let expected_id = video_id.clone();
+        let pref = self.default_quality_pref.clone();
+        tracing::info!(video_id = %video_id, "Retrying playback with yt-dlp fallback");
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.fetch_ytdlp_streams_blocking(video_id) })
                 .await;
             this.update(cx, |app, cx| {
                 if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {

@@ -362,37 +362,55 @@ async fn handle_proxy_conn(
                     }
                 } else if let Some(total) = head.total_len {
                     if total > head_len {
-                        let mut hdrs = if range_hdr.is_some() {
-                            format!(
-                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\n",
-                                total - 1
-                            )
-                        } else {
-                            format!(
-                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n"
-                            )
-                        };
-                        if let Some(ct) = &head.content_type {
-                            hdrs.push_str(&format!("content-type: {ct}\r\n"));
-                        }
-                        hdrs.push_str("Connection: close\r\n\r\n");
-                        if write_half.write_all(hdrs.as_bytes()).await.is_err() {
-                            return;
-                        }
-                        if write_half.write_all(&head.bytes).await.is_err() {
-                            return;
-                        }
                         let ua = user_agent_for_stream_url(&real_url);
                         let tail_range = format!("bytes={head_len}-");
                         if let Some(mut resp) =
                             send_upstream_with_retry(&http, &real_url, ua, Some(&tail_range)).await
                         {
-                            while let Ok(Some(chunk)) = resp.chunk().await {
-                                if write_half.write_all(&chunk).await.is_err() {
-                                    break;
+                            if resp.status().is_success()
+                                || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                            {
+                                let mut hdrs = if range_hdr.is_some() {
+                                    format!(
+                                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\n",
+                                        total - 1
+                                    )
+                                } else {
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n"
+                                    )
+                                };
+                                if let Some(ct) = &head.content_type {
+                                    hdrs.push_str(&format!("content-type: {ct}\r\n"));
                                 }
+                                hdrs.push_str("Connection: close\r\n\r\n");
+                                if write_half.write_all(hdrs.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                if write_half.write_all(&head.bytes).await.is_err() {
+                                    return;
+                                }
+                                while let Ok(Some(chunk)) = resp.chunk().await {
+                                    if write_half.write_all(&chunk).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                return;
+                            } else {
+                                let status = resp.status();
+                                let reason = status.canonical_reason().unwrap_or("Forbidden");
+                                let err_hdr = format!(
+                                    "HTTP/1.1 {} {}\r\nConnection: close\r\n\r\n",
+                                    status.as_u16(),
+                                    reason
+                                );
+                                let _ = write_half.write_all(err_hdr.as_bytes()).await;
+                                return;
                             }
                         }
+                        let _ = write_half
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                            .await;
                         return;
                     }
                 }

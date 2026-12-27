@@ -1816,17 +1816,30 @@ impl YouTubeService {
                 }
             }
 
+            let app_lang = detect_app_language();
             if let Some((cached_opts, cached_audio)) = cached_streams {
                 stream_options = cached_opts;
                 if cached_audio.is_some() {
-                    audio_url = cached_audio;
+                    audio_url = cached_audio.clone();
+                    audio_tracks.clear();
+                    if let Some(au) = cached_audio {
+                        audio_tracks.push(AudioTrackOption {
+                            label: "Original".to_string(),
+                            url: au,
+                            is_default: true,
+                        });
+                    }
                 }
             } else {
+                if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
+                    audio_url = Some(preferred.url.clone());
+                }
                 stream_options.sort_by_key(|o| std::cmp::Reverse(o.height));
-                // Verify top playable stream is reachable (200/206); if 403, refresh via fallback clients/yt-dlp before returning
+                // Verify the target playable video & audio streams are reachable (200/206);
+                // if 403, refresh via fallback clients / yt-dlp before returning.
                 let top_ok = if let Some(cand) = stream_options
                     .iter()
-                    .find(|o| o.height <= 360)
+                    .find(|o| o.height <= 1080 && o.height >= 480)
                     .or_else(|| stream_options.iter().find(|o| o.height <= 720))
                     .or_else(|| stream_options.first())
                 {
@@ -1856,8 +1869,14 @@ impl YouTubeService {
                     .await
                     {
                         stream_options = fb_opts;
-                        if fb_audio.is_some() {
-                            audio_url = fb_audio;
+                        audio_tracks.clear();
+                        audio_url = fb_audio.clone();
+                        if let Some(au) = fb_audio {
+                            audio_tracks.push(AudioTrackOption {
+                                label: "Original".to_string(),
+                                url: au,
+                                is_default: true,
+                            });
                         }
                     }
                 }
@@ -1895,8 +1914,6 @@ impl YouTubeService {
                 audio_url = yt.get_stream_url(&video_id, &audio_filter).await.ok();
             }
 
-            // Audio priority: Default track > App language > First available
-            let app_lang = detect_app_language();
             if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
                 audio_url = Some(preferred.url.clone());
             }
@@ -3574,8 +3591,18 @@ async fn resolve_fallback_streams_async(
             .find(|o| o.height <= 720)
             .or_else(|| stream_options.first())
         {
-            let (video_ok, audio_ok) = tokio::join!(
+            let sd_cand = stream_options
+                .iter()
+                .find(|o| o.height <= 360 && o.url != cand.url);
+            let (video_ok, sd_ok, audio_ok) = tokio::join!(
                 verify_stream_url(http, &cand.url),
+                async {
+                    if let Some(sd) = sd_cand {
+                        verify_stream_url(http, &sd.url).await
+                    } else {
+                        true
+                    }
+                },
                 async {
                     if cand.is_muxed {
                         true
@@ -3586,7 +3613,7 @@ async fn resolve_fallback_streams_async(
                     }
                 }
             );
-            if video_ok && audio_ok {
+            if video_ok && sd_ok && audio_ok {
                 if let Some(lock) = last_working_client {
                     if let Ok(mut g) = lock.lock() {
                         *g = Some(client_name);
@@ -3623,7 +3650,7 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
     };
     http.get(url)
         .header("User-Agent", ua)
-        .header("Range", "bytes=0-1023")
+        .header("Range", "bytes=0-65535")
         .send()
         .await
         .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
