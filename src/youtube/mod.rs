@@ -127,6 +127,38 @@ pub struct ChapterItem {
     pub thumbnail_url: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveChatKind {
+    Text,
+    SuperChat {
+        amount: String,
+        header_color: Option<u32>,
+    },
+    Membership {
+        subtext: Option<String>,
+    },
+    System,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveChatItem {
+    pub id: String,
+    pub author: String,
+    pub author_avatar_url: Option<String>,
+    pub message: String,
+    pub is_owner: bool,
+    pub is_moderator: bool,
+    pub kind: LiveChatKind,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveChatBatch {
+    pub messages: Vec<LiveChatItem>,
+    pub continuation_token: Option<String>,
+    pub poll_timeout_ms: u64,
+    pub send_params: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct WatchData {
     pub detail: VideoDetail,
@@ -2310,6 +2342,132 @@ impl YouTubeService {
         })
     }
 
+    async fn fetch_live_chat_page_async(
+        yt: &innertube_rs::Innertube,
+        continuation_token: &str,
+    ) -> Result<LiveChatBatch> {
+        let resp = yt
+            .session
+            .post_innertube(
+                "/live_chat/get_live_chat",
+                serde_json::json!({ "continuation": continuation_token }),
+            )
+            .await?;
+        let raw: serde_json::Value = resp.json().await?;
+        let parsed = innertube_rs::endpoints::live_chat::parse_live_chat_response(&raw)?;
+
+        let send_params = raw
+            .pointer("/continuationContents/liveChatContinuation/actionPanel/liveChatMessageInputRenderer/sendButton/buttonRenderer/serviceEndpoint/sendLiveChatMessageEndpoint/params")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                raw.pointer("/continuationContents/liveChatContinuation/actionPanel")
+                    .and_then(|ap| find_json_string_field(ap, "params"))
+            });
+
+        let messages = parse_live_chat_items_from_raw(&raw);
+
+        Ok(LiveChatBatch {
+            messages,
+            continuation_token: parsed.continuation_token,
+            poll_timeout_ms: parsed.poll_timeout_ms.clamp(1000, 15000),
+            send_params,
+        })
+    }
+
+    pub fn fetch_live_chat_initial_blocking(
+        &self,
+        video_id: String,
+    ) -> Result<Option<LiveChatBatch>> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            let token = match yt.get_live_chat_token(&video_id).await {
+                Ok(Some(t)) => Some(t),
+                Ok(None) => None,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    anon.get_live_chat_token(&video_id).await.ok().flatten()
+                }
+            };
+            let Some(tok) = token else {
+                return Ok(None);
+            };
+            let batch = match Self::fetch_live_chat_page_async(&yt, &tok).await {
+                Ok(b) => b,
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    Self::fetch_live_chat_page_async(&anon, &tok).await?
+                }
+            };
+            Ok(Some(batch))
+        })
+    }
+
+    pub fn fetch_live_chat_poll_blocking(
+        &self,
+        continuation_token: String,
+    ) -> Result<LiveChatBatch> {
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let yt = Self::innertube(&client_lock, &cookie_lock).await?;
+            match Self::fetch_live_chat_page_async(&yt, &continuation_token).await {
+                Ok(b) => Ok(b),
+                Err(_) => {
+                    let anon = Self::innertube_anon(&anon_lock).await?;
+                    Self::fetch_live_chat_page_async(&anon, &continuation_token).await
+                }
+            }
+        })
+    }
+
+    pub fn send_live_chat_message_blocking(
+        &self,
+        send_params: String,
+        text: String,
+        client_message_id: String,
+    ) -> Result<()> {
+        let client_lock = self.client.clone();
+        let cookie_lock = self.cookie.clone();
+        self.runtime.block_on(async move {
+            let has_cookie = cookie_lock
+                .read()
+                .await
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty());
+            if !has_cookie {
+                return Err(anyhow::anyhow!(
+                    "Sign in to send messages in Live Chat"
+                ));
+            }
+            let client = Self::innertube(&client_lock, &cookie_lock).await?;
+            let resp = client
+                .session
+                .post_innertube(
+                    "/live_chat/send_message",
+                    serde_json::json!({
+                        "params": send_params,
+                        "clientMessageId": client_message_id,
+                        "richMessage": {
+                            "textSegments": [{ "text": text }]
+                        }
+                    }),
+                )
+                .await?;
+            if !resp.status().is_success() {
+                return Err(anyhow::anyhow!(
+                    "Failed to send live chat message (HTTP {})",
+                    resp.status()
+                ));
+            }
+            Ok(())
+        })
+    }
+
     pub fn fetch_channel_page_blocking(&self, channel_id: String) -> Result<ChannelPageData> {
         let client_lock = self.client.clone();
         let anon_lock = self.anon_client.clone();
@@ -3876,6 +4034,198 @@ pub fn pick_preferred_audio_track<'a>(
             l.contains(lang_keyword) || l.starts_with(app_lang)
         })
         .or_else(|| tracks.first())
+}
+
+fn extract_live_chat_text(v: &serde_json::Value) -> String {
+    if let Some(s) = v.get("simpleText").and_then(|x| x.as_str()) {
+        return s.to_string();
+    }
+    let Some(runs) = v.get("runs").and_then(|x| x.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for run in runs {
+        if let Some(t) = run.get("text").and_then(|x| x.as_str()) {
+            out.push_str(t);
+        } else if let Some(emoji) = run.get("emoji") {
+            if let Some(eid) = emoji.get("emojiId").and_then(|x| x.as_str()) {
+                if !emoji.get("isCustomEmoji").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    out.push_str(eid);
+                    continue;
+                }
+            }
+            if let Some(shortcut) = emoji
+                .get("shortcuts")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_str())
+            {
+                out.push_str(shortcut);
+            }
+        }
+    }
+    out
+}
+
+fn extract_live_chat_author_and_avatar(
+    node: &serde_json::Value,
+    fallback_name: &str,
+) -> (String, Option<String>, bool, bool) {
+    let author = node
+        .get("authorName")
+        .map(extract_live_chat_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+    let avatar = node
+        .pointer("/authorPhoto/thumbnails")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.last())
+        .and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .map(normalize_url);
+    let mut is_owner = false;
+    let mut is_moderator = false;
+    if let Some(badges) = node.get("authorBadges").and_then(|x| x.as_array()) {
+        for badge in badges {
+            let icon_type = badge
+                .pointer("/liveChatAuthorBadgeRenderer/icon/iconType")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if icon_type == "OWNER" {
+                is_owner = true;
+            } else if icon_type == "MODERATOR" {
+                is_moderator = true;
+            }
+        }
+    }
+    (author, avatar, is_owner, is_moderator)
+}
+
+fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> {
+    let actions = raw
+        .pointer("/continuationContents/liveChatContinuation/actions")
+        .or_else(|| raw.pointer("/continuationContents/liveChatContinuation/initialDisplayState/actions"))
+        .or_else(|| raw.pointer("/onResponseReceivedEndpoints/0/reloadContinuationItemsCommand/continuationItems"))
+        .or_else(|| raw.pointer("/onResponseReceivedEndpoints/0/appendContinuationItemsAction/continuationItems"))
+        .and_then(|a| a.as_array());
+
+    let Some(act_arr) = actions else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for action in act_arr {
+        let item = action
+            .pointer("/addChatItemAction/item")
+            .or_else(|| action.pointer("/addLiveChatTickerItemAction/item"))
+            .unwrap_or(action);
+
+        if let Some(node) = item.get("liveChatTextMessageRenderer") {
+            let id = node
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let message = node
+                .get("message")
+                .map(extract_live_chat_text)
+                .unwrap_or_default();
+            if message.trim().is_empty() {
+                continue;
+            }
+            let (author, author_avatar_url, is_owner, is_moderator) =
+                extract_live_chat_author_and_avatar(node, "Viewer");
+            out.push(LiveChatItem {
+                id,
+                author,
+                author_avatar_url,
+                message,
+                is_owner,
+                is_moderator,
+                kind: LiveChatKind::Text,
+            });
+        } else if let Some(node) = item.get("liveChatPaidMessageRenderer") {
+            let id = node
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let amount = node
+                .get("purchaseAmountText")
+                .map(extract_live_chat_text)
+                .unwrap_or_default();
+            let message = node
+                .get("message")
+                .map(extract_live_chat_text)
+                .unwrap_or_default();
+            let header_color = node
+                .get("headerBackgroundColor")
+                .and_then(|x| x.as_u64())
+                .map(|v| v as u32);
+            let (author, author_avatar_url, is_owner, is_moderator) =
+                extract_live_chat_author_and_avatar(node, "Viewer");
+            out.push(LiveChatItem {
+                id,
+                author,
+                author_avatar_url,
+                message,
+                is_owner,
+                is_moderator,
+                kind: LiveChatKind::SuperChat {
+                    amount,
+                    header_color,
+                },
+            });
+        } else if let Some(node) = item.get("liveChatMembershipItemRenderer") {
+            let id = node
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let subtext = node
+                .get("headerSubtext")
+                .map(extract_live_chat_text)
+                .filter(|s| !s.is_empty());
+            let message = node
+                .get("message")
+                .map(extract_live_chat_text)
+                .unwrap_or_default();
+            let (author, author_avatar_url, is_owner, is_moderator) =
+                extract_live_chat_author_and_avatar(node, "Member");
+            out.push(LiveChatItem {
+                id,
+                author,
+                author_avatar_url,
+                message,
+                is_owner,
+                is_moderator,
+                kind: LiveChatKind::Membership { subtext },
+            });
+        } else if let Some(node) = item.get("liveChatViewerEngagementMessageRenderer") {
+            let id = node
+                .get("id")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let message = node
+                .get("message")
+                .map(extract_live_chat_text)
+                .unwrap_or_default();
+            if !message.trim().is_empty() {
+                out.push(LiveChatItem {
+                    id,
+                    author: "System".to_string(),
+                    author_avatar_url: None,
+                    message,
+                    is_owner: false,
+                    is_moderator: false,
+                    kind: LiveChatKind::System,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn find_json_string_field(v: &serde_json::Value, key: &str) -> Option<String> {

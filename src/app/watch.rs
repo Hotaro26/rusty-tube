@@ -3323,6 +3323,303 @@ impl YouTubeApp {
             .into_any_element()
     }
 
+    fn render_live_chat_panel(
+        &self,
+        watch: &crate::youtube::WatchData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.live_chat_enabled || !watch.detail.is_live {
+            return None;
+        }
+        if self.live_chat_messages.is_empty()
+            && !self.live_chat_loading
+            && self.live_chat_continuation.is_none()
+            && self.live_chat_error.is_none()
+        {
+            return None;
+        }
+
+        let card_bg = cx.theme().popover;
+        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let can_send = self.account.is_some() && self.live_chat_send_params.is_some();
+        let chat_p = gpui_kit::base::spring(
+            "live-chat-panel-pop",
+            if self.live_chat_open { 1.0 } else { 0.0 },
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(border)
+                .bg(card_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(7.))
+                                        .h(px(7.))
+                                        .rounded_full()
+                                        .bg(rgb(0xff0033)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(fg)
+                                        .child("Live Chat"),
+                                ),
+                        )
+                        .child(
+                            Button::new("live-chat-toggle")
+                                .ghost()
+                                .xsmall()
+                                .icon(if self.live_chat_open {
+                                    LucideIcon::ChevronUp
+                                } else {
+                                    LucideIcon::ChevronDown
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_chat_open = !this.live_chat_open;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(chat_p > 0.02, |panel| {
+                    panel.child(
+                        div()
+                            .overflow_hidden()
+                            .max_h(px(400.0 * chat_p))
+                            .opacity(chat_p.clamp(0.0, 1.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("live-chat-scroll")
+                                            .h(px(340.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.live_chat_scroll_handle)
+                                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                                            .p_2p5()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                .when(self.live_chat_loading && self.live_chat_messages.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .py_4()
+                                            .text_center()
+                                            .child("Loading live chat…"),
+                                    )
+                                })
+                                .when_some(self.live_chat_error.clone(), |d, err| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().danger)
+                                            .child(err),
+                                    )
+                                })
+                                .children(self.live_chat_messages.iter().enumerate().map(|(i, item)| {
+                                    let avatar = item
+                                        .author_avatar_url
+                                        .as_ref()
+                                        .and_then(|u| self.thumbnails.get(u));
+                                    let author_color = if item.is_owner {
+                                        rgb(0xffb300).into()
+                                    } else if item.is_moderator {
+                                        rgb(0x5e84f1).into()
+                                    } else {
+                                        muted
+                                    };
+                                    match &item.kind {
+                                        crate::youtube::LiveChatKind::SuperChat { amount, .. } => div()
+                                            .id(SharedString::from(format!("lc-sc-{i}")))
+                                            .p_2()
+                                            .rounded(px(8.))
+                                            .bg(rgb(0x1e88e5).opacity(0.18))
+                                            .border_1()
+                                            .border_color(rgb(0x1e88e5).opacity(0.4))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(fg)
+                                                            .child(item.author.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_bold()
+                                                            .text_color(rgb(0x64b5f6))
+                                                            .child(amount.clone()),
+                                                    ),
+                                            )
+                                            .when(!item.message.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(fg)
+                                                        .child(item.message.clone()),
+                                                )
+                                            })
+                                            .into_any_element(),
+                                        crate::youtube::LiveChatKind::Membership { subtext } => div()
+                                            .id(SharedString::from(format!("lc-mem-{i}")))
+                                            .p_2()
+                                            .rounded(px(8.))
+                                            .bg(rgb(0x0f9d58).opacity(0.16))
+                                            .border_1()
+                                            .border_color(rgb(0x0f9d58).opacity(0.35))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(rgb(0x57bb8a))
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        item.author,
+                                                        subtext.as_deref().unwrap_or("Member")
+                                                    )),
+                                            )
+                                            .when(!item.message.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(fg)
+                                                        .child(item.message.clone()),
+                                                )
+                                            })
+                                            .into_any_element(),
+                                        crate::youtube::LiveChatKind::System => div()
+                                            .id(SharedString::from(format!("lc-sys-{i}")))
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .px_1()
+                                            .child(item.message.clone())
+                                            .into_any_element(),
+                                        crate::youtube::LiveChatKind::Text => div()
+                                            .id(SharedString::from(format!("lc-msg-{i}")))
+                                            .flex()
+                                            .flex_row()
+                                            .items_start()
+                                            .gap_2()
+                                            .child(render_avatar(avatar, &item.author, 20.0, cx))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .font_semibold()
+                                                                    .text_color(author_color)
+                                                                    .child(item.author.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(fg)
+                                                                    .child(item.message.clone()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .into_any_element(),
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .p_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .when(can_send, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.live_chat_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("live-chat-send-btn")
+                                            .primary()
+                                            .small()
+                                            .icon(LucideIcon::SendHorizontal)
+                                            .disabled(self.live_chat_sending)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_live_chat_message(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(!can_send, |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .px_1()
+                                            .child(if self.account.is_none() {
+                                                "Sign in to chat in live streams"
+                                            } else {
+                                                "Live chat is read-only for this stream"
+                                            }),
+                                    )
+                                }),
+                                    ),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn render_up_next(
         &self,
         watch: &crate::youtube::WatchData,
@@ -3429,10 +3726,13 @@ impl YouTubeApp {
             _ => watch.related_videos.iter().collect(),
         };
 
+        let live_chat_panel = self.render_live_chat_panel(watch, window, cx);
+
         div()
             .flex()
             .flex_col()
             .gap_2()
+            .when_some(live_chat_panel, |d, panel| d.child(panel))
             .when_some(chapters_panel, |d, panel| d.child(panel))
             .child(
                 div()

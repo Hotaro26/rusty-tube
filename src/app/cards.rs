@@ -405,9 +405,32 @@ pub fn render_avatar(
             )
             .into_any_element()
     } else {
-        Avatar::new()
-            .name(initial.to_string())
-            .into_any_element()
+        let initial_char = initial
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        if size_px < 28.0 {
+            div()
+                .flex_shrink_0()
+                .w(px(size_px))
+                .h(px(size_px))
+                .rounded_full()
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().muted_foreground)
+                .child(initial_char)
+                .into_any_element()
+        } else {
+            Avatar::new()
+                .name(initial.to_string())
+                .into_any_element()
+        }
     }
 }
 

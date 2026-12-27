@@ -319,6 +319,18 @@ pub struct YouTubeApp {
     pub new_playlist_input: Entity<InputState>,
     pub comment_input: Entity<InputState>,
     pub reply_input: Entity<InputState>,
+    pub live_chat_input: Entity<InputState>,
+    pub live_chat_enabled: bool,
+    pub live_chat_open: bool,
+    pub live_chat_messages: Vec<crate::youtube::LiveChatItem>,
+    pub live_chat_seen_ids: HashSet<String>,
+    pub live_chat_continuation: Option<String>,
+    pub live_chat_send_params: Option<String>,
+    pub live_chat_loading: bool,
+    pub live_chat_sending: bool,
+    pub live_chat_error: Option<String>,
+    pub live_chat_scroll_handle: ScrollHandle,
+    live_chat_task: Option<Task<()>>,
     pub replying_to_comment_id: Option<String>,
     pub posting_comment: bool,
     pub posting_reply: bool,
@@ -461,6 +473,8 @@ impl YouTubeApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment…"));
         let reply_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a reply…"));
+        let live_chat_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Chat in live stream…"));
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(0.5));
         let volume_slider = cx.new(|_| {
             SliderState::new()
@@ -627,6 +641,11 @@ impl YouTubeApp {
             this.subtitle_bg_opacity = op;
             save_f32_setting("subtitle_bg_opacity", op);
             cx.notify();
+        });
+        let live_chat_sub = cx.subscribe_in(&live_chat_input, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_live_chat_message(window, cx);
+            }
         });
 
         let poll_task = Self::spawn_player_poll_task(window, cx);
@@ -833,6 +852,18 @@ impl YouTubeApp {
             new_playlist_input,
             comment_input,
             reply_input,
+            live_chat_input,
+            live_chat_enabled: load_saved_bool("live_chat_enabled", true),
+            live_chat_open: true,
+            live_chat_messages: Vec::new(),
+            live_chat_seen_ids: HashSet::new(),
+            live_chat_continuation: None,
+            live_chat_send_params: None,
+            live_chat_loading: false,
+            live_chat_sending: false,
+            live_chat_error: None,
+            live_chat_scroll_handle: ScrollHandle::new(),
+            live_chat_task: None,
             replying_to_comment_id: None,
             posting_comment: false,
             posting_reply: false,
@@ -929,6 +960,7 @@ impl YouTubeApp {
                 auto_hide_sub,
                 sub_size_sub,
                 sub_opacity_sub,
+                live_chat_sub,
                 swipe_sub,
             ],
         };
@@ -3412,6 +3444,9 @@ impl YouTubeApp {
         self.up_next_filter_key = "all";
         self.description_expanded = false;
         self.comments_expanded = false;
+        self.stop_live_chat();
+        self.watch_left_scroll_handle.set_offset(point(px(0.), px(0.)));
+        self.watch_right_scroll_handle.set_offset(point(px(0.), px(0.)));
         self.seek_slider
             .update(cx, |s, cx| s.set_value(SliderValue::Single(0.0), window, cx));
         cx.notify();
@@ -3567,7 +3602,14 @@ impl YouTubeApp {
                             }
                         }
                         app.up_next_continuation = watch.up_next_continuation.clone();
+                        let is_live = watch.detail.is_live;
+                        let live_vid = watch.detail.video_id.clone();
                         app.watch_data = Some(watch);
+                        if is_live && app.live_chat_enabled {
+                            app.start_live_chat(live_vid, cx);
+                        } else {
+                            app.stop_live_chat();
+                        }
                     }
                     Err(e) => {
                         app.watch_error = Some(e.to_string());
@@ -3832,6 +3874,207 @@ impl YouTubeApp {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    pub fn stop_live_chat(&mut self) {
+        self.live_chat_task = None;
+        self.live_chat_messages.clear();
+        self.live_chat_seen_ids.clear();
+        self.live_chat_continuation = None;
+        self.live_chat_send_params = None;
+        self.live_chat_loading = false;
+        self.live_chat_sending = false;
+        self.live_chat_error = None;
+    }
+
+    fn apply_live_chat_batch(
+        &mut self,
+        batch: crate::youtube::LiveChatBatch,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_chat_continuation = batch.continuation_token;
+        if batch.send_params.is_some() {
+            self.live_chat_send_params = batch.send_params;
+        }
+        let mut added = false;
+        for item in batch.messages {
+            if !item.id.is_empty() && !self.live_chat_seen_ids.insert(item.id.clone()) {
+                continue;
+            }
+            if let Some(url) = &item.author_avatar_url {
+                self.enqueue_image(url.clone(), cx);
+            }
+            self.live_chat_messages.push(item);
+            added = true;
+        }
+        const MAX_CHAT_ITEMS: usize = 200;
+        if self.live_chat_messages.len() > MAX_CHAT_ITEMS {
+            let excess = self.live_chat_messages.len() - MAX_CHAT_ITEMS;
+            for old in self.live_chat_messages.drain(..excess) {
+                self.live_chat_seen_ids.remove(&old.id);
+            }
+        }
+        if added {
+            self.live_chat_scroll_handle.scroll_to_bottom();
+        }
+    }
+
+    pub fn start_live_chat(&mut self, video_id: String, cx: &mut Context<Self>) {
+        self.stop_live_chat();
+        if !self.live_chat_enabled {
+            return;
+        }
+        self.live_chat_open = true;
+        self.live_chat_loading = true;
+        let yt = self.yt.clone();
+        self.live_chat_task = Some(cx.spawn(async move |this, cx| {
+            let vid_init = video_id.clone();
+            let yt_init = yt.clone();
+            let init_res = cx
+                .background_spawn(async move { yt_init.fetch_live_chat_initial_blocking(vid_init) })
+                .await;
+
+            let mut next_token: Option<String> = None;
+            let mut poll_ms: u64 = 2500;
+                let keep_going = this
+                .update(cx, |app, cx| {
+                    app.live_chat_loading = false;
+                    if !app.live_chat_enabled
+                        || !matches!(&app.route, Route::Watch(v) if v == &video_id)
+                    {
+                        return false;
+                    }
+                    match init_res {
+                        Ok(Some(batch)) => {
+                            poll_ms = batch.poll_timeout_ms.clamp(1200, 10000);
+                            next_token = batch.continuation_token.clone();
+                            app.apply_live_chat_batch(batch, cx);
+                            cx.notify();
+                            next_token.is_some()
+                        }
+                        Ok(None) => {
+                            cx.notify();
+                            false
+                        }
+                        Err(e) => {
+                            app.live_chat_error = Some(e.to_string());
+                            cx.notify();
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+
+            if !keep_going {
+                return;
+            }
+
+            while let Some(tok) = next_token.take() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(poll_ms))
+                    .await;
+
+                let yt_poll = yt.clone();
+                let poll_res = cx
+                    .background_spawn(async move { yt_poll.fetch_live_chat_poll_blocking(tok) })
+                    .await;
+
+                let should_continue = this
+                    .update(cx, |app, cx| {
+                        if !app.live_chat_enabled
+                            || !matches!(&app.route, Route::Watch(v) if v == &video_id)
+                        {
+                            return false;
+                        }
+                        if !app.live_chat_open {
+                            return true;
+                        }
+                        match poll_res {
+                            Ok(batch) => {
+                                poll_ms = batch.poll_timeout_ms.clamp(1200, 10000);
+                                next_token = batch.continuation_token.clone();
+                                app.apply_live_chat_batch(batch, cx);
+                                cx.notify();
+                                next_token.is_some()
+                            }
+                            Err(_) => false,
+                        }
+                    })
+                    .unwrap_or(false);
+
+                if !should_continue {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn submit_live_chat_message(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live_chat_sending {
+            return;
+        }
+        if self.account.is_none() {
+            self.show_toast("Sign in to chat in live streams", cx);
+            return;
+        }
+        let Some(send_params) = self.live_chat_send_params.clone() else {
+            self.show_toast("Live chat messaging is not available for this stream", cx);
+            return;
+        };
+        let text = self.live_chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let client_msg_id = format!(
+            "rustytube-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        self.live_chat_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.live_chat_sending = true;
+
+        let author = self
+            .account
+            .as_ref()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "You".to_string());
+        let avatar_url = self.account.as_ref().and_then(|a| a.avatar_url.clone());
+        self.live_chat_seen_ids.insert(client_msg_id.clone());
+        self.live_chat_messages.push(crate::youtube::LiveChatItem {
+            id: client_msg_id.clone(),
+            author,
+            author_avatar_url: avatar_url,
+            message: text.clone(),
+            is_owner: false,
+            is_moderator: false,
+            kind: crate::youtube::LiveChatKind::Text,
+        });
+        self.live_chat_scroll_handle.scroll_to_bottom();
+        cx.notify();
+
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    yt.send_live_chat_message_blocking(send_params, text, client_msg_id)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.live_chat_sending = false;
+                if let Err(e) = res {
+                    app.show_toast(format!("Live chat failed: {e}"), cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -4331,6 +4574,7 @@ impl YouTubeApp {
             || self.new_playlist_input.read(cx).focus_handle(cx).is_focused(window)
             || self.comment_input.read(cx).focus_handle(cx).is_focused(window)
             || self.reply_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.live_chat_input.read(cx).focus_handle(cx).is_focused(window)
         {
             return;
         }
@@ -9274,6 +9518,40 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value(false),
                                 )
                                 .description("Allow selecting and copying text in video descriptions, comments, and replies."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Live Chat",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).live_chat_enabled
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("live_chat_enabled", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.live_chat_enabled = val;
+                                                    if !val {
+                                                        this.stop_live_chat();
+                                                    } else if let Route::Watch(vid) = this.route.clone() {
+                                                        if this
+                                                            .watch_data
+                                                            .as_ref()
+                                                            .is_some_and(|w| w.detail.is_live)
+                                                        {
+                                                            this.start_live_chat(vid, cx);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show Live Chat on live streams and poll for new messages. Turn off to save network and CPU."),
                             ),
                     )
                     .group(
@@ -9446,6 +9724,40 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value(false),
                                 )
                                 .description("Allow selecting and copying text in video descriptions, comments, and replies."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Live Chat",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).live_chat_enabled
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("live_chat_enabled", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.live_chat_enabled = val;
+                                                    if !val {
+                                                        this.stop_live_chat();
+                                                    } else if let Route::Watch(vid) = this.route.clone() {
+                                                        if this
+                                                            .watch_data
+                                                            .as_ref()
+                                                            .is_some_and(|w| w.detail.is_live)
+                                                        {
+                                                            this.start_live_chat(vid, cx);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(true),
+                                )
+                                .description("Show Live Chat on live streams and poll for new messages. Turn off to save network and CPU."),
                             ),
                     )
                     .group(
