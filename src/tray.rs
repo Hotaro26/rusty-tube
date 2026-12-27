@@ -30,9 +30,20 @@ pub struct MprisState {
 static MPRIS_STATE: OnceLock<RwLock<MprisState>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static MPRIS_NOTIFY: OnceLock<Notify> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static MACOS_MEDIA_WAKE: OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+#[cfg(target_os = "windows")]
+static WIN_TRAY_HWND: OnceLock<isize> = OnceLock::new();
 
 fn mpris_state_lock() -> &'static RwLock<MprisState> {
     MPRIS_STATE.get_or_init(|| RwLock::new(MprisState::default()))
+}
+
+fn current_mpris() -> MprisState {
+    mpris_state_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
@@ -40,24 +51,55 @@ fn mpris_notify() -> &'static Notify {
     MPRIS_NOTIFY.get_or_init(Notify::new)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_media_wake() -> &'static (std::sync::Mutex<bool>, std::sync::Condvar) {
+    MACOS_MEDIA_WAKE.get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()))
+}
+
+fn notify_media_controls() {
+    #[cfg(target_os = "linux")]
+    mpris_notify().notify_one();
+
+    #[cfg(target_os = "macos")]
+    {
+        let (lock, cvar) = macos_media_wake();
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cvar.notify_one();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(&hwnd_raw) = WIN_TRAY_HWND.get() {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+        const WM_MPRIS_UPDATE: u32 = WM_APP + 2;
+        unsafe {
+            let _ = PostMessageW(hwnd_raw as HWND, WM_MPRIS_UPDATE, 0, 0);
+        }
+    }
+}
+
 pub fn update_mpris_state(state: MprisState) {
     let mut changed = false;
     if let Ok(mut guard) = mpris_state_lock().write() {
+        let seek_jumped = guard.has_track
+            && state.has_track
+            && guard.video_id == state.video_id
+            && (guard.position_secs - state.position_secs).abs() > 2.5;
         changed = guard.title != state.title
             || guard.artist != state.artist
             || guard.art_url != state.art_url
             || guard.video_id != state.video_id
             || guard.is_playing != state.is_playing
             || guard.has_track != state.has_track
-            || (guard.duration_secs - state.duration_secs).abs() > 0.5;
+            || (guard.duration_secs - state.duration_secs).abs() > 0.5
+            || seek_jumped;
         *guard = state;
     }
-    #[cfg(target_os = "linux")]
     if changed {
-        mpris_notify().notify_one();
+        notify_media_controls();
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = changed;
 }
 
 #[cfg(target_os = "linux")]
@@ -274,13 +316,6 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
 
     struct MprisPlayer {
         tx: std::sync::mpsc::Sender<TrayAction>,
-    }
-
-    fn current_mpris() -> MprisState {
-        mpris_state_lock()
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
     }
 
     #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
@@ -582,6 +617,7 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
 
 #[cfg(target_os = "windows")]
 pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
+    use std::cell::RefCell;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -597,11 +633,16 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
     };
 
     const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_MPRIS_UPDATE: u32 = WM_APP + 2;
     const CMD_SHOW: usize = 1001;
     const CMD_QUIT: usize = 1002;
 
     static WIN_TRAY_TX: OnceLock<std::sync::mpsc::Sender<TrayAction>> = OnceLock::new();
-    let _ = WIN_TRAY_TX.set(tx);
+    let _ = WIN_TRAY_TX.set(tx.clone());
+
+    thread_local! {
+        static WIN_MEDIA_CONTROLS: RefCell<Option<souvlaki::MediaControls>> = const { RefCell::new(None) };
+    }
 
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
@@ -610,6 +651,14 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_MPRIS_UPDATE => {
+                WIN_MEDIA_CONTROLS.with(|cell| {
+                    if let Some(controls) = cell.borrow_mut().as_mut() {
+                        sync_souvlaki_controls(controls, &current_mpris());
+                    }
+                });
+                0
+            }
             WM_TRAYICON => {
                 let ev = (lparam as u32) & 0xFFFF;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -705,6 +754,13 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
             if hwnd.is_null() {
                 return;
             }
+            let _ = WIN_TRAY_HWND.set(hwnd as isize);
+            if let Some(mut controls) = create_souvlaki_controls(Some(hwnd as *mut std::ffi::c_void), tx) {
+                sync_souvlaki_controls(&mut controls, &current_mpris());
+                WIN_MEDIA_CONTROLS.with(|cell| {
+                    *cell.borrow_mut() = Some(controls);
+                });
+            }
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
@@ -723,8 +779,126 @@ pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
                 DispatchMessageW(&msg);
             }
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            WIN_MEDIA_CONTROLS.with(|cell| {
+                let _ = cell.borrow_mut().take();
+            });
         });
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn map_souvlaki_event(event: souvlaki::MediaControlEvent) -> Option<TrayAction> {
+    use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
+    const SEEK_STEP_SECS: f64 = 10.0;
+
+    Some(match event {
+        MediaControlEvent::Play => TrayAction::Play,
+        MediaControlEvent::Pause => TrayAction::Pause,
+        MediaControlEvent::Stop => TrayAction::Stop,
+        MediaControlEvent::Toggle => TrayAction::PlayPause,
+        MediaControlEvent::Next => TrayAction::Next,
+        MediaControlEvent::SetPosition(MediaPosition(pos)) => {
+            TrayAction::SetPositionSecs(pos.as_secs_f64())
+        }
+        MediaControlEvent::Seek(dir) => TrayAction::SeekDelta(match dir {
+            SeekDirection::Forward => SEEK_STEP_SECS,
+            SeekDirection::Backward => -SEEK_STEP_SECS,
+        }),
+        MediaControlEvent::SeekBy(dir, dur) => TrayAction::SeekDelta(match dir {
+            SeekDirection::Forward => dur.as_secs_f64(),
+            SeekDirection::Backward => -dur.as_secs_f64(),
+        }),
+        _ => return None,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn create_souvlaki_controls(
+    hwnd: Option<*mut std::ffi::c_void>,
+    tx: std::sync::mpsc::Sender<TrayAction>,
+) -> Option<souvlaki::MediaControls> {
+    let config = souvlaki::PlatformConfig {
+        dbus_name: "rustytube",
+        display_name: "RustyTube",
+        hwnd,
+    };
+    let mut controls = match souvlaki::MediaControls::new(config) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Failed to initialize OS media controls: {e:?}");
+            return None;
+        }
+    };
+    if let Err(e) = controls.attach(move |event| {
+        if let Some(action) = map_souvlaki_event(event) {
+            let _ = tx.send(action);
+        }
+    }) {
+        tracing::warn!("Failed to attach OS media control listener: {e:?}");
+    } else {
+        tracing::info!("Registered OS media controls (SMTC / Now Playing)");
+    }
+    Some(controls)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn sync_souvlaki_controls(controls: &mut souvlaki::MediaControls, st: &MprisState) {
+    use std::time::Duration;
+    use souvlaki::{MediaMetadata, MediaPlayback, MediaPosition};
+
+    if !st.has_track {
+        let _ = controls.set_playback(MediaPlayback::Stopped);
+        let _ = controls.set_metadata(MediaMetadata::default());
+        return;
+    }
+
+    let metadata = MediaMetadata {
+        title: (!st.title.is_empty()).then_some(st.title.as_str()),
+        artist: (!st.artist.is_empty()).then_some(st.artist.as_str()),
+        album: None,
+        duration: (st.duration_secs > 0.0).then(|| Duration::from_secs_f64(st.duration_secs)),
+        cover_url: (!st.art_url.is_empty()).then_some(st.art_url.as_str()),
+    };
+    if let Err(e) = controls.set_metadata(metadata) {
+        tracing::debug!("Failed to update OS media metadata: {e:?}");
+    }
+
+    let progress = Some(MediaPosition(Duration::from_secs_f64(st.position_secs.max(0.0))));
+    let playback = if st.is_playing {
+        MediaPlayback::Playing { progress }
+    } else {
+        MediaPlayback::Paused { progress }
+    };
+    if let Err(e) = controls.set_playback(playback) {
+        tracing::debug!("Failed to update OS playback state: {e:?}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_tray(tx: std::sync::mpsc::Sender<TrayAction>) {
+    let _ = std::thread::Builder::new()
+        .name("rustytube-media-controls".to_string())
+        .spawn(move || {
+            let Some(mut controls) = create_souvlaki_controls(None, tx) else {
+                return;
+            };
+            sync_souvlaki_controls(&mut controls, &current_mpris());
+            let (lock, cvar) = macos_media_wake();
+            loop {
+                let Ok(mut pending) = lock.lock() else {
+                    break;
+                };
+                while !*pending {
+                    let Ok(guard) = cvar.wait(pending) else {
+                        return;
+                    };
+                    pending = guard;
+                }
+                *pending = false;
+                drop(pending);
+                sync_souvlaki_controls(&mut controls, &current_mpris());
+            }
+        });
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn start_tray(_tx: std::sync::mpsc::Sender<TrayAction>) {}
