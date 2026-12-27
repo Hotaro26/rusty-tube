@@ -243,6 +243,7 @@ pub struct YouTubeApp {
     pub manual_quality_override: bool,
     stream_fallback_attempted: bool,
     ytdlp_fallback_attempted: bool,
+    mid_playback_recovery_at: Option<std::time::Instant>,
     fast_stream_started: bool,
     buffering_since: Option<std::time::Instant>,
     last_quality_step_down: Option<std::time::Instant>,
@@ -785,6 +786,7 @@ impl YouTubeApp {
             manual_quality_override: false,
             stream_fallback_attempted: false,
             ytdlp_fallback_attempted: false,
+            mid_playback_recovery_at: None,
             fast_stream_started: false,
             buffering_since: None,
             last_quality_step_down: None,
@@ -1229,10 +1231,21 @@ impl YouTubeApp {
                             app.player.clear_error_for_retry();
                         }
 
-                        // If mpv hit a playback error (e.g. HTTP 403 on VISIONOS CDN), retry with fallback client streams,
-                        // and if that still fails, escalate to yt-dlp.
+                        // If mpv hit a playback error (e.g. HTTP 403 or expired mid-playback URL),
+                        // recover automatically via fallback InnerTube clients and yt-dlp.
                         if snap.error.is_some() && !app.watch_loading {
                             if let Route::Watch(vid) = app.route.clone() {
+                                if app.stream_fallback_attempted
+                                    && app.ytdlp_fallback_attempted
+                                    && snap.position_secs > 1.0
+                                    && app
+                                        .mid_playback_recovery_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+                                {
+                                    app.mid_playback_recovery_at = Some(std::time::Instant::now());
+                                    app.stream_fallback_attempted = false;
+                                    app.ytdlp_fallback_attempted = false;
+                                }
                                 if !app.stream_fallback_attempted {
                                     app.stream_fallback_attempted = true;
                                     app.retry_with_fallback_streams(vid, cx);
@@ -3435,6 +3448,7 @@ impl YouTubeApp {
         self.manual_quality_override = false;
         self.stream_fallback_attempted = false;
         self.ytdlp_fallback_attempted = false;
+        self.mid_playback_recovery_at = None;
         self.fast_stream_started = false;
         self.buffering_since = None;
         self.last_quality_step_down = None;
@@ -4345,6 +4359,7 @@ impl YouTubeApp {
 
     fn retry_with_fallback_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
         self.player.clear_error_for_retry();
+        self.yt.invalidate_stream_cache(&video_id);
         let yt = self.yt.clone();
         let expected_id = video_id.clone();
         let pref = self.default_quality_pref.clone();
@@ -4387,6 +4402,7 @@ impl YouTubeApp {
 
     fn retry_with_ytdlp_streams(&mut self, video_id: String, cx: &mut Context<Self>) {
         self.player.clear_error_for_retry();
+        self.yt.invalidate_stream_cache(&video_id);
         let yt = self.yt.clone();
         let expected_id = video_id.clone();
         let pref = self.default_quality_pref.clone();
