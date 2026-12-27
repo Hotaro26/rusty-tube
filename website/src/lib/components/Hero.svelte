@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { base } from '$app/paths';
 	import { repo } from '$lib/data/links';
+	import { github } from '$lib/github.svelte';
 	import Logo from './Logo.svelte';
 	import Mark from './Mark.svelte';
 
 	let { version = null }: { version?: string | null } = $props();
+
+	const activeVersion = $derived(github.version ?? version);
 </script>
 
 <section id="top" class="hero">
@@ -27,8 +30,8 @@
 		</div>
 
 		<p class="fine" data-enter style="--enter: 0.2s">
-			{#if version}
-				<a class="mono" href="{base}/changelog">{version}</a>
+			{#if activeVersion}
+				<a class="mono" href="{base}/changelog">{activeVersion}</a>
 				<span class="dot">·</span>
 			{/if}
 			macOS, Linux, Windows

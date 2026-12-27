@@ -1,13 +1,15 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { detectPlatform, platforms, type Platform } from '$lib/data/platforms';
+	import { github } from '$lib/github.svelte';
 	import { reveal } from '$lib/reveal';
 	import CopyButton from './CopyButton.svelte';
 	import Mark from './Mark.svelte';
 
 	let { version = null }: { version?: string | null } = $props();
 
-	const all = $derived(platforms(version));
+	const activeVersion = $derived(github.version ?? version);
+	const all = $derived(platforms(activeVersion, github.assets));
 
 	let chosen = $state<Platform['id']>('windows');
 
@@ -19,7 +21,7 @@
 
 	/** Whether the link downloads a release asset rather than opening a page. A page opens in a new tab. */
 	function isFile(href: string) {
-		return href.includes('/releases/download/');
+		return href.includes('/releases/download/') || href.includes('/releases/latest/download/');
 	}
 </script>
 
@@ -74,11 +76,11 @@
 				<div class="main">
 					<span class="logo"><Mark name={current.mark} size={44} /></span>
 					<h3>RustyTube for {current.label}</h3>
-					{#if current.main.detail || version}
+					{#if current.main.detail || activeVersion}
 						<p class="fine">
 							{#if current.main.detail}<span>{current.main.detail}</span>{/if}
-							{#if current.main.detail && version}<span class="dot">·</span>{/if}
-							{#if version}<span class="mono">{version}</span>{/if}
+							{#if current.main.detail && activeVersion}<span class="dot">·</span>{/if}
+							{#if activeVersion}<span class="mono">{activeVersion}</span>{/if}
 						</p>
 					{/if}
 					<div class="actions">

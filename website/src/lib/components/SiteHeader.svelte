@@ -11,7 +11,6 @@
 
 	let { stars = null }: { stars?: number | null } = $props();
 
-	let live = $state(null);
 	let open = $state(false);
 	let header = $state<HTMLElement | null>(null);
 	let duration = $state(200);
@@ -29,7 +28,7 @@
 	]);
 
 	const label = $derived.by(() => {
-		const count = live ?? stars;
+		const count = stars;
 		if (count === null) return null;
 		if (count < 1000) return String(count);
 		return (count / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
@@ -37,15 +36,8 @@
 
 	afterNavigate(() => (open = false));
 
-	onMount(async () => {
+	onMount(() => {
 		if (matchMedia('(prefers-reduced-motion: reduce)').matches) duration = 0;
-
-		try {
-			const res = await fetch('https://api.github.com/repos/Hotaro26/rusty-tube');
-			if (res.ok) live = (await res.json()).stargazers_count;
-		} catch {
-			live = null;
-		}
 	});
 </script>
 

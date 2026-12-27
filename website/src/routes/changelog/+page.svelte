@@ -1,9 +1,19 @@
 <script lang="ts">
+	import { onMount, untrack } from 'svelte';
+	import { github, seedGitHub, syncGitHub } from '$lib/github.svelte';
 	import { reveal } from '$lib/reveal';
 	import { releases as releasesUrl } from '$lib/data/links';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
+
+	untrack(() => seedGitHub({ releases: data.releases }));
+
+	const items = $derived(github.releases.length > 0 ? github.releases : data.releases);
+
+	onMount(() => {
+		void syncGitHub();
+	});
 </script>
 
 <svelte:head>
@@ -20,14 +30,14 @@
 			</p>
 		</div>
 
-		{#if data.releases.length === 0}
+		{#if items.length === 0}
 			<p class="empty">
 				Could not load release notes right now. View all releases on
 				<a href={releasesUrl}>GitHub</a>.
 			</p>
 		{:else}
 			<div class="releases" use:reveal={{ stagger: true }}>
-				{#each data.releases as rel (rel.tag)}
+				{#each items as rel (rel.tag)}
 					<article class="release" id={rel.tag}>
 						<div class="meta">
 							<a class="tag mono" href={rel.url}>{rel.tag}</a>

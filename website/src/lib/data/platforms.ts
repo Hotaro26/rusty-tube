@@ -18,9 +18,22 @@ export type Platform = {
 	options: Option[];
 };
 
-export function platforms(version: string | null): Platform[] {
+export function platforms(
+	version: string | null,
+	assets: Record<string, string> = {}
+): Platform[] {
 	const asset = (name: string) =>
-		version ? `${releases}/download/${version}/${name}` : `${releases}/latest`;
+		assets[name] ??
+		(version ? `${releases}/download/${version}/${name}` : `${releases}/latest/download/${name}`);
+
+	const debEntry = Object.entries(assets).find(([name]) =>
+		/^rustytube_.*_amd64\.deb$/i.test(name)
+	);
+	const debHref =
+		debEntry?.[1] ??
+		(version
+			? `${releases}/download/${version}/rustytube_${version.replace(/^v/, '')}_amd64.deb`
+			: `${releases}/latest`);
 
 	return [
 		{
@@ -29,12 +42,12 @@ export function platforms(version: string | null): Platform[] {
 			mark: 'windows',
 			main: {
 				label: 'Download for Windows',
-				href: `${releases}/latest/download/rustytube-windows-x86_64-setup.exe`,
+				href: asset('rustytube-windows-x86_64-setup.exe'),
 				detail: '64-bit Windows 10 / 11'
 			},
 			alternate: {
 				label: 'Portable .zip',
-				href: `${releases}/latest/download/rustytube-windows-x86_64.zip`
+				href: asset('rustytube-windows-x86_64.zip')
 			},
 			options: [
 				{
@@ -42,7 +55,7 @@ export function platforms(version: string | null): Platform[] {
 					command:
 						'irm https://raw.githubusercontent.com/Hotaro26/rusty-tube/main/packaging/rustytube.ps1 | iex'
 				},
-				{ title: 'Portable', href: `${releases}/latest/download/rustytube-windows-x86_64.zip` }
+				{ title: 'Portable', href: asset('rustytube-windows-x86_64.zip') }
 			]
 		},
 		{
@@ -79,9 +92,7 @@ export function platforms(version: string | null): Platform[] {
 			mark: 'linux',
 			main: {
 				label: 'Download .deb package',
-				href: version
-					? `${releases}/download/${version}/rustytube_${version.replace(/^v/, '')}_amd64.deb`
-					: `${releases}/latest`,
+				href: debHref,
 				detail: 'Ubuntu / Debian x86_64'
 			},
 			alternate: {
