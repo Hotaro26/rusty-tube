@@ -175,7 +175,7 @@ jobs:
             -d "$APP/Contents/Frameworks/" \
             -p "@executable_path/../Frameworks/" \
             -s "${MPV_PREFIX}/lib" \
-            -s "${HB_PREFIX}/lib" || true
+            -s "${HB_PREFIX}/lib"
           install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/youtube-gpui" || true
 
           mkdir -p rustytube.iconset
@@ -184,7 +184,17 @@ jobs:
           done
           cp assets/rustytube-512.png "rustytube.iconset/icon_256x256@2x.png"
           iconutil -c icns rustytube.iconset -o "$APP/Contents/Resources/rustytube.icns"
-          codesign --force --deep --sign - "$APP" || true
+
+          # Sign inside-out on Apple Silicon / macOS so every bundled dylib has a valid ad-hoc signature
+          for dylib in "$APP/Contents/Frameworks/"*.dylib; do
+            if [ -f "$dylib" ]; then
+              codesign --force --sign - "$dylib"
+            fi
+          done
+          codesign --force --sign - "$APP/Contents/MacOS/youtube-gpui"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          otool -L "$APP/Contents/MacOS/youtube-gpui"
           STAGE_MAC="rustytube-${{ matrix.platform }}"
           mkdir -p "$STAGE_MAC"
           mv "$APP" "$STAGE_MAC/"
