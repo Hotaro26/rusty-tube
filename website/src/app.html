@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<link rel="icon" href="%sveltekit.assets%/rustytube-128.png" sizes="128x128" />
+		<link rel="icon" href="%sveltekit.assets%/rustytube-app-icon.svg" type="image/svg+xml" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/rustytube-512.png" />
+		<link rel="preconnect" href="https://fonts.googleapis.com" />
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+		<link
+			rel="stylesheet"
+			href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+		/>
+		<script>
+			const root = document.documentElement;
+			root.classList.add('js');
+
+			try {
+				const scheme = localStorage.getItem('scheme');
+				if (scheme) {
+					const slug = scheme
+						.toLowerCase()
+						.normalize('NFD')
+						.replace(/[\u0300-\u036f]/g, '')
+						.replace(/[^a-z0-9]+/g, '-');
+					const light = [
+						'light',
+						'catppuccin-latte',
+						'gruvbox-light',
+						'gruvbox-light-hard',
+						'rose-pine-dawn',
+						'solarized-light'
+					];
+					const bright = light.includes(slug);
+					root.dataset.scheme = slug;
+					root.dataset.theme = bright ? 'light' : 'dark';
+				}
+			} catch {}
+
+			addEventListener('beforeunload', () => scrollTo(0, 0));
+
+			const settled = () => root.classList.add('fonts');
+
+			if (document.fonts) {
+				document.fonts.ready.then(settled);
+				setTimeout(settled, 900);
+			} else {
+				settled();
+			}
+		</script>
+		%sveltekit.head%
+	</head>
+	<body>
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>
