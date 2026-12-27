@@ -212,42 +212,7 @@ jobs:
 
           # Strip all existing/duplicate LC_RPATH entries (including '@rpath/' added by dylibbundler)
           # and set clean single runtime search paths so dyld never aborts with duplicate LC_RPATH.
-          python3 - "$APP" <<'PYEOF'
-import glob, os, re, subprocess, sys
-
-app = sys.argv[1]
-exe = os.path.join(app, "Contents", "MacOS", "youtube-gpui")
-dylibs = sorted(glob.glob(os.path.join(app, "Contents", "Frameworks", "*.dylib")))
-
-def get_rpaths(path):
-    out = subprocess.check_output(["otool", "-l", path], text=True)
-    rpaths = []
-    lines = out.splitlines()
-    for i, line in enumerate(lines):
-        if "cmd LC_RPATH" in line:
-            for j in range(i + 1, min(i + 6, len(lines))):
-                m = re.match(r"\s*path\s+(.+?)\s+\(offset\s+\d+\)", lines[j])
-                if m:
-                    rpaths.append(m.group(1))
-                    break
-    return rpaths
-
-for target, wanted in [(exe, "@executable_path/../Frameworks")] + [(d, "@loader_path") for d in dylibs]:
-    for rp in get_rpaths(target):
-        subprocess.run(["install_name_tool", "-delete_rpath", rp, target], check=False)
-    subprocess.run(["install_name_tool", "-add_rpath", wanted, target], check=(target == exe))
-
-# Verify no duplicate LC_RPATH or invalid '@rpath/' remains anywhere in the bundle
-for path in [exe] + dylibs:
-    rpaths = get_rpaths(path)
-    assert len(rpaths) == len(set(rpaths)), f"Duplicate LC_RPATH in {path}: {rpaths}"
-    assert "@rpath/" not in rpaths and "@rpath" not in rpaths, f"Invalid LC_RPATH in {path}: {rpaths}"
-    deps = subprocess.check_output(["otool", "-L", path], text=True)
-    for line in deps.splitlines()[1:]:
-        dep = line.strip().split(" (", 1)[0]
-        assert not dep.startswith("/opt/homebrew/") and not dep.startswith("/opt/local/"), f"Unbundled dep in {path}: {dep}"
-print(f"Verified clean rpaths and deps for {len(dylibs) + 1} Mach-O files.")
-PYEOF
+          python3 packaging/macos/fix_rpaths.py "$APP"
 
           mkdir -p rustytube.iconset
           for sz in 16 32 128 256 512; do
