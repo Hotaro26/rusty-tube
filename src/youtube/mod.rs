@@ -244,6 +244,59 @@ pub struct YouTubeService {
     watch_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, WatchData)>>>,
     last_working_client: Arc<std::sync::Mutex<Option<&'static str>>>,
     prefetch_semaphore: Arc<tokio::sync::Semaphore>,
+    ytdlp_primary_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    innertube_403_streak: Arc<std::sync::atomic::AtomicU32>,
+    resolver_mode: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// Controls how stream URLs are resolved for playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamResolverMode {
+    Hybrid,
+    YtdlpOnly,
+    InnertubeOnly,
+}
+
+impl StreamResolverMode {
+    pub fn from_setting(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ytdlp" | "ytdlp_only" => Self::YtdlpOnly,
+            "innertube" | "innertube_only" => Self::InnertubeOnly,
+            _ => Self::Hybrid,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::YtdlpOnly => "ytdlp",
+            Self::InnertubeOnly => "innertube",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Hybrid => "Hybrid",
+            Self::YtdlpOnly => "yt-dlp Only",
+            Self::InnertubeOnly => "InnerTube Only",
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Hybrid => 0,
+            Self::YtdlpOnly => 1,
+            Self::InnertubeOnly => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::YtdlpOnly,
+            2 => Self::InnertubeOnly,
+            _ => Self::Hybrid,
+        }
+    }
 }
 
 pub fn decode_cached_image_file(
@@ -306,7 +359,99 @@ impl YouTubeService {
             watch_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_working_client: Arc::new(std::sync::Mutex::new(load_saved_working_client())),
             prefetch_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            ytdlp_primary_until: Arc::new(std::sync::Mutex::new(None)),
+            innertube_403_streak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            resolver_mode: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         })
+    }
+
+    /// Sets the active stream resolver strategy, resets cooldown counters, and clears cached URLs.
+    pub fn set_stream_resolver_mode(&self, mode: StreamResolverMode) {
+        self.resolver_mode
+            .store(mode.as_u8(), std::sync::atomic::Ordering::Relaxed);
+        self.innertube_403_streak
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut guard) = self.ytdlp_primary_until.lock() {
+            *guard = None;
+        }
+        self.clear_stream_cache();
+    }
+
+    /// Returns the configured stream resolver strategy.
+    pub fn stream_resolver_mode(&self) -> StreamResolverMode {
+        StreamResolverMode::from_u8(
+            self.resolver_mode
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Returns true while yt-dlp should be attempted first (explicit YtdlpOnly mode or Hybrid cooldown).
+    pub fn is_ytdlp_primary(&self) -> bool {
+        match self.stream_resolver_mode() {
+            StreamResolverMode::YtdlpOnly => return true,
+            StreamResolverMode::InnertubeOnly => return false,
+            StreamResolverMode::Hybrid => {}
+        }
+        let Ok(mut guard) = self.ytdlp_primary_until.lock() else {
+            return false;
+        };
+        if let Some(until) = *guard {
+            if std::time::Instant::now() < until {
+                return true;
+            }
+            *guard = None;
+        }
+        false
+    }
+
+    /// Invalidates cached streams for `video_id`, rotates the anonymous InnerTube session,
+    /// and promotes yt-dlp to primary resolver for 10 minutes after consecutive 403 failures in Hybrid mode.
+    pub fn report_innertube_playback_failure(&self, video_id: &str) {
+        self.invalidate_stream_cache(video_id);
+        if let Ok(mut guard) = self.last_working_client.lock() {
+            *guard = None;
+        }
+        if let Ok(mut anon_guard) = self.anon_client.try_write() {
+            *anon_guard = None;
+        } else {
+            let anon_lock = self.anon_client.clone();
+            self.runtime.spawn(async move {
+                *anon_lock.write().await = None;
+            });
+        }
+        if self.stream_resolver_mode() != StreamResolverMode::Hybrid {
+            return;
+        }
+        let streak = self
+            .innertube_403_streak
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if streak >= 2 {
+            if let Ok(mut until_guard) = self.ytdlp_primary_until.lock() {
+                let first_promotion = until_guard.is_none_or(|t| std::time::Instant::now() >= t);
+                *until_guard = Some(
+                    std::time::Instant::now() + std::time::Duration::from_secs(10 * 60),
+                );
+                if first_promotion {
+                    tracing::info!(
+                        streak,
+                        "Promoting yt-dlp to primary resolver for 10m after consecutive InnerTube failures"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Resets the consecutive InnerTube failure counter once an InnerTube stream plays cleanly.
+    pub fn report_innertube_playback_success(&self) {
+        if self
+            .innertube_403_streak
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            self.innertube_403_streak
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn spawn_prefetch<F>(&self, task: F)
@@ -1371,9 +1516,32 @@ impl YouTubeService {
         &self,
         video_id: String,
     ) -> Result<(Vec<StreamOption>, Option<String>)> {
+        let mode = self.stream_resolver_mode();
+        self.load_fast_streams_inner(video_id, mode != StreamResolverMode::InnertubeOnly, mode)
+    }
+
+    /// Lightweight prefetch resolver used in background Up Next warming; never spawns yt-dlp
+    /// and skips work while yt-dlp mode/cooldown is active to avoid extra RAM/CPU usage.
+    pub fn load_prefetch_streams_blocking(
+        &self,
+        video_id: String,
+    ) -> Result<(Vec<StreamOption>, Option<String>)> {
+        if self.is_ytdlp_primary() {
+            anyhow::bail!("Skipping background InnerTube prefetch while yt-dlp is primary");
+        }
+        self.load_fast_streams_inner(video_id, false, self.stream_resolver_mode())
+    }
+
+    fn load_fast_streams_inner(
+        &self,
+        video_id: String,
+        allow_ytdlp: bool,
+        mode: StreamResolverMode,
+    ) -> Result<(Vec<StreamOption>, Option<String>)> {
         if let Some(cached) = Self::get_cached_streams(&self.stream_cache, &video_id) {
             return Ok(cached);
         }
+        let ytdlp_primary = allow_ytdlp && self.is_ytdlp_primary();
         let client_lock = self.client.clone();
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
@@ -1382,6 +1550,15 @@ impl YouTubeService {
         let last_client_lock = self.last_working_client.clone();
         let preferred_client = last_client_lock.lock().ok().and_then(|g| *g);
         self.runtime.block_on(async move {
+            if ytdlp_primary {
+                if let Some((yt_opts, yt_audio)) = resolve_via_ytdlp(&http, &video_id).await {
+                    Self::put_cached_streams(&stream_cache, video_id, &yt_opts, &yt_audio);
+                    return Ok((yt_opts, yt_audio));
+                }
+                if mode == StreamResolverMode::YtdlpOnly {
+                    anyhow::bail!("yt-dlp Only mode could not resolve playable streams");
+                }
+            }
             // Prefer anonymous InnerTube for stream URLs so googlevideo.com URLs aren't bound
             // to browser cookies (which causes HTTP 403 in mpv); fall back to signed-in client
             // only if anonymous returns no playable streams (e.g. age-restricted/private).
@@ -1405,6 +1582,7 @@ impl YouTubeService {
                 &http,
                 &video_id,
                 Some(&last_client_lock),
+                allow_ytdlp,
             )
             .await
             {
@@ -1613,6 +1791,7 @@ impl YouTubeService {
                         &http,
                         &video_id,
                         Some(&last_client_lock),
+                        allow_ytdlp,
                     )
                     .await
                     {
@@ -2069,6 +2248,46 @@ impl YouTubeService {
                         audio_url = Some(preferred.url.clone());
                     }
                 }
+            } else if self.is_ytdlp_primary() {
+                let mut verified = false;
+                if let Some((fb_opts, fb_audio)) = resolve_via_ytdlp(&self.http, &video_id).await {
+                    stream_options = fb_opts;
+                    audio_tracks.clear();
+                    audio_url = fb_audio.clone();
+                    if let Some(au) = fb_audio {
+                        audio_tracks.push(AudioTrackOption {
+                            label: "Original".to_string(),
+                            url: au,
+                            is_default: true,
+                        });
+                    }
+                    verified = true;
+                } else if self.stream_resolver_mode() != StreamResolverMode::YtdlpOnly {
+                    if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
+                        &anon_lock,
+                        &self.http,
+                        &video_id,
+                        Some(&last_client_lock),
+                        true,
+                    )
+                    .await
+                    {
+                        stream_options = fb_opts;
+                        audio_tracks.clear();
+                        audio_url = fb_audio.clone();
+                        if let Some(au) = fb_audio {
+                            audio_tracks.push(AudioTrackOption {
+                                label: "Original".to_string(),
+                                url: au,
+                                is_default: true,
+                            });
+                        }
+                        verified = true;
+                    }
+                }
+                if verified {
+                    Self::put_cached_streams(&stream_cache, video_id.clone(), &stream_options, &audio_url);
+                }
             } else {
                 if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
                     audio_url = Some(preferred.url.clone());
@@ -2091,11 +2310,13 @@ impl YouTubeService {
                     }
                 }
                 if !verified {
+                    let allow_ytdlp = self.stream_resolver_mode() != StreamResolverMode::InnertubeOnly;
                     if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
                         &anon_lock,
                         &self.http,
                         &video_id,
                         Some(&last_client_lock),
+                        allow_ytdlp,
                     )
                     .await
                     {
@@ -3033,13 +3254,18 @@ impl YouTubeService {
         &self,
         video_id: String,
     ) -> Result<(Vec<StreamOption>, Option<String>)> {
+        let mode = self.stream_resolver_mode();
+        if mode == StreamResolverMode::YtdlpOnly {
+            return self.fetch_ytdlp_streams_blocking(video_id);
+        }
+        let allow_ytdlp = mode != StreamResolverMode::InnertubeOnly;
         let anon_lock = self.anon_client.clone();
         let http = self.http.clone();
         let last_client_lock = self.last_working_client.clone();
         let stream_cache = self.stream_cache.clone();
         self.runtime.block_on(async move {
             let (opts, audio) =
-                resolve_fallback_streams_async(&anon_lock, &http, &video_id, Some(&last_client_lock))
+                resolve_fallback_streams_async(&anon_lock, &http, &video_id, Some(&last_client_lock), allow_ytdlp)
                     .await
                     .ok_or_else(|| anyhow::anyhow!("No playable fallback stream URLs available"))?;
             Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
@@ -3926,10 +4152,17 @@ async fn resolve_fallback_streams_async(
     http: &reqwest::Client,
     video_id: &str,
     last_working_client: Option<&std::sync::Mutex<Option<&'static str>>>,
+    allow_ytdlp: bool,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
     match tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        resolve_fallback_streams_inner(anon_lock, http, video_id, last_working_client),
+        resolve_fallback_streams_inner(
+            anon_lock,
+            http,
+            video_id,
+            last_working_client,
+            allow_ytdlp,
+        ),
     )
     .await
     {
@@ -3946,6 +4179,7 @@ async fn resolve_fallback_streams_inner(
     http: &reqwest::Client,
     video_id: &str,
     last_working_client: Option<&std::sync::Mutex<Option<&'static str>>>,
+    allow_ytdlp: bool,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
     let yt = YouTubeService::innertube_anon(anon_lock).await.ok()?;
 
@@ -3968,7 +4202,7 @@ async fn resolve_fallback_streams_inner(
         let cname = *client_name;
         set.spawn(async move { resolve_single_client_streams(yt_c, http_c, vid_c, cname).await });
     }
-    {
+    if allow_ytdlp {
         let http_c = http.clone();
         let vid_c = video_id.to_string();
         set.spawn(async move {
@@ -4025,35 +4259,33 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
     } else {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     };
-    // Probe past the 512 KB head boundary first: some YouTube clients (e.g. WEB without po_token)
-    // allow bytes=0-8191 cleanly and return HTTP 403 once StreamProxy fetches past 512 KB.
-    let Ok(resp) = http
-        .get(url)
-        .header("User-Agent", ua)
-        .header("Range", "bytes=524288-532479")
-        .timeout(std::time::Duration::from_secs(4))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    let status = resp.status();
-    if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
-        return true;
-    }
-    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return http
-            .get(url)
+    // Probe both head (0..8KB) and past the 512 KB boundary concurrently so streams that
+    // block either range with HTTP 403 are rejected before reaching mpv.
+    let (r0, r512) = tokio::join!(
+        http.get(url)
             .header("User-Agent", ua)
-            .header("Range", "bytes=0-65535")
+            .header("Range", "bytes=0-8191")
             .timeout(std::time::Duration::from_secs(4))
-            .send()
-            .await
-            .is_ok_and(|r| {
-                r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT
-            });
+            .send(),
+        http.get(url)
+            .header("User-Agent", ua)
+            .header("Range", "bytes=524288-532479")
+            .timeout(std::time::Duration::from_secs(4))
+            .send(),
+    );
+    let head_ok = r0.is_ok_and(|r| {
+        let s = r.status();
+        s.is_success() || s == reqwest::StatusCode::PARTIAL_CONTENT
+    });
+    if !head_ok {
+        return false;
     }
-    false
+    r512.is_ok_and(|r| {
+        let s = r.status();
+        s.is_success()
+            || s == reqwest::StatusCode::PARTIAL_CONTENT
+            || s == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+    })
 }
 
 fn parse_comments_page(
@@ -4368,189 +4600,104 @@ fn select_diverse_audio_candidates(sorted_cands: &[(f64, String, String)]) -> Ve
     picked
 }
 
-async fn resolve_via_ytdlp(
-    http: &reqwest::Client,
-    video_id: &str,
-) -> Option<(Vec<StreamOption>, Option<String>)> {
-    let ytdlp_bin = find_ytdlp_binary()?;
-    let vid = video_id.to_string();
-    let parsed_cands = tokio::task::spawn_blocking(move || {
-        let watch_url = format!("https://www.youtube.com/watch?v={vid}");
-        for use_cookies in [false, true] {
-            let cookies = if use_cookies {
-                write_temp_ytdlp_cookies()
-            } else {
-                TempYtdlpCookies(None)
-            };
-            if use_cookies && cookies.path().is_none() {
+static YTDLP_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+type YtdlpParsedCandidates = (Vec<StreamOption>, Vec<(f64, String, String)>, Vec<StreamOption>);
+
+fn parse_ytdlp_formats_json(json: &serde_json::Value) -> Option<YtdlpParsedCandidates> {
+    let formats = json.get("formats").and_then(|f| f.as_array())?;
+    let mut video_opts: Vec<StreamOption> = Vec::new();
+    let mut muxed_opts: Vec<StreamOption> = Vec::new();
+    let mut audio_cands: Vec<(f64, String, String)> = Vec::new();
+
+    for fmt in formats {
+        let Some(url) = fmt.get("url").and_then(|u| u.as_str()) else {
+            continue;
+        };
+        if !url.starts_with("http") {
+            continue;
+        }
+        let proto = fmt.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
+        if proto.contains("m3u8") || proto.contains("dash") {
+            continue;
+        }
+        let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+        let acodec = fmt.get("acodec").and_then(|a| a.as_str()).unwrap_or("none");
+        let has_v = vcodec != "none";
+        let has_a = acodec != "none";
+
+        if has_v && !has_a {
+            let height = fmt.get("height").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
+            if height == 0 {
                 continue;
             }
-            let mut cmd_j = std::process::Command::new(&ytdlp_bin);
-            cmd_j.args(["--no-playlist", "--no-warnings", "-J"]);
-            if let Some(cpath) = cookies.path() {
-                cmd_j.arg("--cookies").arg(cpath);
-            }
-            cmd_j.arg(&watch_url);
-            if let Ok(out) = run_command_with_timeout(cmd_j, std::time::Duration::from_secs(10))
-                .ok_or(())
-            {
-                if out.status.success() {
-                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                        if let Some(formats) = json.get("formats").and_then(|f| f.as_array()) {
-                            let mut video_opts: Vec<StreamOption> = Vec::new();
-                            let mut muxed_opts: Vec<StreamOption> = Vec::new();
-                            let mut audio_cands: Vec<(f64, String, String)> = Vec::new();
-
-                            for fmt in formats {
-                                let Some(url) = fmt.get("url").and_then(|u| u.as_str()) else {
-                                    continue;
-                                };
-                                if !url.starts_with("http") {
-                                    continue;
-                                }
-                                let proto =
-                                    fmt.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
-                                if proto.contains("m3u8") || proto.contains("dash") {
-                                    continue;
-                                }
-                                let vcodec =
-                                    fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
-                                let acodec =
-                                    fmt.get("acodec").and_then(|a| a.as_str()).unwrap_or("none");
-                                let has_v = vcodec != "none";
-                                let has_a = acodec != "none";
-
-                                if has_v && !has_a {
-                                    let height = fmt
-                                        .get("height")
-                                        .and_then(|h| h.as_u64())
-                                        .unwrap_or(0) as u32;
-                                    if height == 0 {
-                                        continue;
-                                    }
-                                    let fps =
-                                        fmt.get("fps").and_then(|f| f.as_f64()).unwrap_or(30.0);
-                                    let note_label = fmt
-                                        .get("format_note")
-                                        .and_then(|n| n.as_str())
-                                        .map(str::trim)
-                                        .filter(|n| {
-                                            n.chars().next().is_some_and(|c| c.is_ascii_digit())
-                                                && n.contains('p')
-                                        })
-                                        .map(str::to_string);
-                                    let label = note_label.unwrap_or_else(|| {
-                                        if fps >= 50.0 {
-                                            format!("{height}p60")
-                                        } else {
-                                            format!("{height}p")
-                                        }
-                                    });
-                                    if !video_opts.iter().any(|o| o.label == label) {
-                                        video_opts.push(StreamOption {
-                                            label,
-                                            url: url.to_string(),
-                                            height,
-                                            is_muxed: false,
-                                        });
-                                    }
-                                } else if !has_v && has_a {
-                                    let abr =
-                                        fmt.get("abr").and_then(|a| a.as_f64()).unwrap_or(0.0);
-                                    let ext = fmt
-                                        .get("ext")
-                                        .and_then(|e| e.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let is_dubbed = fmt
-                                        .get("format_note")
-                                        .and_then(|n| n.as_str())
-                                        .is_some_and(|n| n.to_lowercase().contains("dubbed"))
-                                        || url.contains("acont%3Ddubbed")
-                                        || url.contains("acont=dubbed");
-                                    let score = abr
-                                        + if ext == "m4a" { 50.0 } else { 0.0 }
-                                        - if is_dubbed { 200.0 } else { 0.0 };
-                                    audio_cands.push((score, ext, url.to_string()));
-                                } else if has_v && has_a {
-                                    let height = fmt
-                                        .get("height")
-                                        .and_then(|h| h.as_u64())
-                                        .unwrap_or(360) as u32;
-                                    let label = format!("{height}p");
-                                    if !muxed_opts.iter().any(|o| o.label == label) {
-                                        muxed_opts.push(StreamOption {
-                                            label,
-                                            url: url.to_string(),
-                                            height,
-                                            is_muxed: true,
-                                        });
-                                    }
-                                }
-                            }
-
-                            video_opts.sort_by_key(|o| std::cmp::Reverse(o.height));
-                            muxed_opts.sort_by_key(|o| std::cmp::Reverse(o.height));
-                            audio_cands.sort_by(|a, b| {
-                                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                            if (!video_opts.is_empty() && !audio_cands.is_empty())
-                                || !muxed_opts.is_empty()
-                            {
-                                return Some((video_opts, audio_cands, muxed_opts));
-                            }
-                        }
-                    }
+            let fps = fmt.get("fps").and_then(|f| f.as_f64()).unwrap_or(30.0);
+            let note_label = fmt
+                .get("format_note")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit()) && n.contains('p'))
+                .map(str::to_string);
+            let label = note_label.unwrap_or_else(|| {
+                if fps >= 50.0 {
+                    format!("{height}p60")
+                } else {
+                    format!("{height}p")
                 }
+            });
+            if !video_opts.iter().any(|o| o.label == label) {
+                video_opts.push(StreamOption {
+                    label,
+                    url: url.to_string(),
+                    height,
+                    is_muxed: false,
+                });
+            }
+        } else if !has_v && has_a {
+            let abr = fmt.get("abr").and_then(|a| a.as_f64()).unwrap_or(0.0);
+            let ext = fmt
+                .get("ext")
+                .and_then(|e| e.as_str())
+                .unwrap_or("")
+                .to_string();
+            let is_dubbed = fmt
+                .get("format_note")
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| n.to_lowercase().contains("dubbed"))
+                || url.contains("acont%3Ddubbed")
+                || url.contains("acont=dubbed");
+            let score = abr
+                + if ext == "m4a" { 50.0 } else { 0.0 }
+                - if is_dubbed { 200.0 } else { 0.0 };
+            audio_cands.push((score, ext, url.to_string()));
+        } else if has_v && has_a {
+            let height = fmt.get("height").and_then(|h| h.as_u64()).unwrap_or(360) as u32;
+            let label = format!("{height}p");
+            if !muxed_opts.iter().any(|o| o.label == label) {
+                muxed_opts.push(StreamOption {
+                    label,
+                    url: url.to_string(),
+                    height,
+                    is_muxed: true,
+                });
             }
         }
+    }
 
-        let mut cmd_g = std::process::Command::new(&ytdlp_bin);
-        cmd_g.args([
-            "--no-playlist",
-            "--no-warnings",
-            "-f",
-            "bestvideo[height<=720][ext=mp4]+bestaudio/best[height<=720]/best",
-            "-g",
-            &watch_url,
-        ]);
-        let out = run_command_with_timeout(cmd_g, std::time::Duration::from_secs(10))?;
-        if !out.status.success() {
-            return None;
-        }
-        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| l.starts_with("http"))
-            .collect();
-        match lines.as_slice() {
-            [video, audio, ..] => Some((
-                vec![StreamOption {
-                    label: "720p".to_string(),
-                    url: video.clone(),
-                    height: 720,
-                    is_muxed: false,
-                }],
-                vec![(100.0, "m4a".to_string(), audio.clone())],
-                Vec::new(),
-            )),
-            [muxed] => Some((
-                Vec::new(),
-                Vec::new(),
-                vec![StreamOption {
-                    label: "Auto".to_string(),
-                    url: muxed.clone(),
-                    height: 360,
-                    is_muxed: true,
-                }],
-            )),
-            _ => None,
-        }
-    })
-    .await
-    .ok()
-    .flatten()?;
+    video_opts.sort_by_key(|o| std::cmp::Reverse(o.height));
+    muxed_opts.sort_by_key(|o| std::cmp::Reverse(o.height));
+    audio_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    if (!video_opts.is_empty() && !audio_cands.is_empty()) || !muxed_opts.is_empty() {
+        Some((video_opts, audio_cands, muxed_opts))
+    } else {
+        None
+    }
+}
 
+async fn verify_ytdlp_candidates(
+    http: &reqwest::Client,
+    parsed_cands: YtdlpParsedCandidates,
+) -> Option<(Vec<StreamOption>, Option<String>)> {
     let (video_opts, audio_cands, muxed_opts) = parsed_cands;
     let top_audio = select_diverse_audio_candidates(&audio_cands);
     let mut seen_heights: Vec<u32> = Vec::new();
@@ -4612,6 +4759,124 @@ async fn resolve_via_ytdlp(
         }
     }
     None
+}
+
+async fn resolve_via_ytdlp(
+    http: &reqwest::Client,
+    video_id: &str,
+) -> Option<(Vec<StreamOption>, Option<String>)> {
+    let _permit = YTDLP_SEMAPHORE.acquire().await.ok()?;
+    let ytdlp_bin = find_ytdlp_binary()?;
+
+    // Pass 1: fast android_vr,visionos extraction (~2.8-3.5s instead of ~5-7s full scrape).
+    let bin_fast = ytdlp_bin.clone();
+    let vid_fast = video_id.to_string();
+    let fast_cands = tokio::task::spawn_blocking(move || {
+        let watch_url = format!("https://www.youtube.com/watch?v={vid_fast}");
+        let mut cmd_j = std::process::Command::new(&bin_fast);
+        cmd_j.args([
+            "--no-playlist",
+            "--no-warnings",
+            "--extractor-args",
+            "youtube:player_client=android_vr,visionos",
+            "-J",
+            &watch_url,
+        ]);
+        let out = run_command_with_timeout(cmd_j, std::time::Duration::from_secs(8))?;
+        if !out.status.success() {
+            return None;
+        }
+        let json = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?;
+        parse_ytdlp_formats_json(&json)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(cands) = fast_cands {
+        if let Some(verified) = verify_ytdlp_candidates(http, cands).await {
+            return Some(verified);
+        }
+    }
+
+    // Pass 2: full client + cookie fallback when targeted fast extraction isn't sufficient.
+    let vid = video_id.to_string();
+    let parsed_cands = tokio::task::spawn_blocking(move || {
+        let watch_url = format!("https://www.youtube.com/watch?v={vid}");
+        for use_cookies in [false, true] {
+            let cookies = if use_cookies {
+                write_temp_ytdlp_cookies()
+            } else {
+                TempYtdlpCookies(None)
+            };
+            if use_cookies && cookies.path().is_none() {
+                continue;
+            }
+            let mut cmd_j = std::process::Command::new(&ytdlp_bin);
+            cmd_j.args(["--no-playlist", "--no-warnings", "-J"]);
+            if let Some(cpath) = cookies.path() {
+                cmd_j.arg("--cookies").arg(cpath);
+            }
+            cmd_j.arg(&watch_url);
+            if let Some(out) = run_command_with_timeout(cmd_j, std::time::Duration::from_secs(10))
+            {
+                if out.status.success() {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                        if let Some(cands) = parse_ytdlp_formats_json(&json) {
+                            return Some(cands);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cmd_g = std::process::Command::new(&ytdlp_bin);
+        cmd_g.args([
+            "--no-playlist",
+            "--no-warnings",
+            "-f",
+            "bestvideo[height<=720][ext=mp4]+bestaudio/best[height<=720]/best",
+            "-g",
+            &watch_url,
+        ]);
+        let out = run_command_with_timeout(cmd_g, std::time::Duration::from_secs(10))?;
+        if !out.status.success() {
+            return None;
+        }
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| l.starts_with("http"))
+            .collect();
+        match lines.as_slice() {
+            [video, audio, ..] => Some((
+                vec![StreamOption {
+                    label: "720p".to_string(),
+                    url: video.clone(),
+                    height: 720,
+                    is_muxed: false,
+                }],
+                vec![(100.0, "m4a".to_string(), audio.clone())],
+                Vec::new(),
+            )),
+            [muxed] => Some((
+                Vec::new(),
+                Vec::new(),
+                vec![StreamOption {
+                    label: "Auto".to_string(),
+                    url: muxed.clone(),
+                    height: 360,
+                    is_muxed: true,
+                }],
+            )),
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    verify_ytdlp_candidates(http, parsed_cands).await
 }
 
 async fn fetch_json3_captions(
@@ -5612,6 +5877,83 @@ mod tests {
         assert_eq!(items[0].client_id.as_deref(), Some("rustytube-123"));
         assert_eq!(items[0].author, "ChannelName");
         assert_eq!(items[0].message, "hello world");
+    }
+
+    #[test]
+    fn promotes_ytdlp_primary_after_consecutive_failures_and_resets() {
+        let svc = YouTubeService::new(None).unwrap();
+        assert!(!svc.is_ytdlp_primary());
+        svc.report_innertube_playback_failure("vid1");
+        assert!(!svc.is_ytdlp_primary());
+        svc.report_innertube_playback_success();
+        svc.report_innertube_playback_failure("vid2");
+        assert!(!svc.is_ytdlp_primary());
+        svc.report_innertube_playback_failure("vid3");
+        assert!(svc.is_ytdlp_primary());
+    }
+
+    #[test]
+    fn parses_ytdlp_formats_json_preferring_non_dubbed_audio_and_note_labels() {
+        let sample = serde_json::json!({
+            "formats": [
+                {
+                    "url": "https://cdn/v720",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "height": 534,
+                    "fps": 30.0,
+                    "format_note": "720p"
+                },
+                {
+                    "url": "https://cdn/a_dub",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                    "abr": 128.0,
+                    "ext": "m4a",
+                    "format_note": "English dubbed-auto"
+                },
+                {
+                    "url": "https://cdn/a_opus",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "opus",
+                    "abr": 128.0,
+                    "ext": "webm"
+                }
+            ]
+        });
+        let (videos, audios, _muxed) = super::parse_ytdlp_formats_json(&sample).unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].label, "720p");
+        let picked = select_diverse_audio_candidates(&audios);
+        assert_eq!(picked[0], "https://cdn/a_opus");
+    }
+
+    #[test]
+    fn stream_resolver_mode_controls_ytdlp_primary_and_clears_cache() {
+        let svc = YouTubeService::new(None).unwrap();
+        assert_eq!(
+            svc.stream_resolver_mode(),
+            super::StreamResolverMode::Hybrid
+        );
+        svc.report_innertube_playback_failure("vid1");
+        svc.report_innertube_playback_failure("vid2");
+        assert!(svc.is_ytdlp_primary());
+
+        svc.set_stream_resolver_mode(super::StreamResolverMode::InnertubeOnly);
+        assert_eq!(
+            svc.stream_resolver_mode(),
+            super::StreamResolverMode::InnertubeOnly
+        );
+        assert!(!svc.is_ytdlp_primary());
+        svc.report_innertube_playback_failure("vid3");
+        svc.report_innertube_playback_failure("vid4");
+        assert!(!svc.is_ytdlp_primary());
+
+        svc.set_stream_resolver_mode(super::StreamResolverMode::YtdlpOnly);
+        assert!(svc.is_ytdlp_primary());
     }
 
     #[test]

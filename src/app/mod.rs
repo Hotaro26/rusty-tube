@@ -16,8 +16,8 @@ use crate::app::swipe_cue::{SwipeCue, SwipeTurned, pop_icon_scale};
 use crate::auth;
 use crate::player::{MpvPlayer, format_duration};
 use crate::youtube::{
-    AccountProfile, CategoryChip, ChannelPageData, NotificationItem, PlaylistSummary, VideoSummary,
-    WatchData, YouTubeService,
+    AccountProfile, CategoryChip, ChannelPageData, NotificationItem, PlaylistSummary,
+    StreamResolverMode, VideoSummary, WatchData, YouTubeService,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::Disableable as _;
@@ -197,6 +197,7 @@ pub struct YouTubeApp {
     history_scroll_handle: ScrollHandle,
     channel_scroll_handle: ScrollHandle,
     notifications_scroll_handle: ScrollHandle,
+    logs_sidebar_scroll_handle: ScrollHandle,
     downloads_scroll_handle: ScrollHandle,
     pub watch_left_scroll_handle: ScrollHandle,
     pub watch_right_scroll_handle: ScrollHandle,
@@ -240,6 +241,7 @@ pub struct YouTubeApp {
     pub player_settings_tab: PlayerSettingsTab,
     pub selected_quality: String,
     pub default_quality_pref: String,
+    pub stream_resolver_mode: StreamResolverMode,
     pub manual_quality_override: bool,
     stream_fallback_attempted: bool,
     ytdlp_fallback_attempted: bool,
@@ -350,6 +352,9 @@ pub struct YouTubeApp {
     pub download_controls: HashMap<String, DownloadControl>,
     pub download_modal: Option<DownloadModalState>,
     pub show_notifications_menu: bool,
+    pub show_logs_sidebar: bool,
+    logs_sidebar_last_seq: u64,
+    logs_sidebar_poll_task: Option<Task<()>>,
     pub notifications_loading: bool,
     pub unseen_notifications_count: u64,
     pub notifications: Vec<NotificationItem>,
@@ -745,6 +750,7 @@ impl YouTubeApp {
             history_scroll_handle: ScrollHandle::new(),
             channel_scroll_handle: ScrollHandle::new(),
             notifications_scroll_handle: ScrollHandle::new(),
+            logs_sidebar_scroll_handle: ScrollHandle::new(),
             downloads_scroll_handle: ScrollHandle::new(),
             watch_left_scroll_handle: ScrollHandle::new(),
             watch_right_scroll_handle: ScrollHandle::new(),
@@ -786,6 +792,10 @@ impl YouTubeApp {
             player_settings_tab: PlayerSettingsTab::Root,
             selected_quality: "Auto".to_string(),
             default_quality_pref: load_saved_string("default_quality_pref", "auto"),
+            stream_resolver_mode: StreamResolverMode::from_setting(&load_saved_string(
+                "stream_resolver_mode",
+                "hybrid",
+            )),
             manual_quality_override: false,
             stream_fallback_attempted: false,
             ytdlp_fallback_attempted: false,
@@ -913,6 +923,9 @@ impl YouTubeApp {
             download_controls: HashMap::new(),
             download_modal: None,
             show_notifications_menu: false,
+            show_logs_sidebar: false,
+            logs_sidebar_last_seq: crate::log_sequence(),
+            logs_sidebar_poll_task: None,
             notifications_loading: false,
             unseen_notifications_count: 0,
             notifications: Vec::new(),
@@ -1071,6 +1084,7 @@ impl YouTubeApp {
             app.enqueue_video_images(&hist, cx);
         }
         app.sync_zen_service_flags();
+        app.yt.set_stream_resolver_mode(app.stream_resolver_mode);
         if app.home_feed_cache_enabled && !app.is_zen_home_hidden() {
             if let Some(cached_home) = load_home_feed_cache(app.active_account_id.as_deref()) {
                 if !cached_home.chips.is_empty() {
@@ -1230,15 +1244,30 @@ impl YouTubeApp {
                             app.buffering_since = None;
                         }
 
+                        if snap.error.is_none()
+                            && snap.frame.is_some()
+                            && snap.is_playing
+                            && !app.stream_fallback_attempted
+                            && !app.ytdlp_fallback_attempted
+                        {
+                            app.yt.report_innertube_playback_success();
+                        }
+
                         // If fast-stream hit an error while full watch metadata is still loading,
-                        // clear the transient error and let load_watch_blocking load its resolved stream.
+                        // invalidate the stale stream cache so watch doesn't replay the same dead URL.
                         if snap.error.is_some() && app.watch_loading && app.fast_stream_started {
                             app.fast_stream_started = false;
+                            if let Route::Watch(vid) = &app.route {
+                                app.yt.report_innertube_playback_failure(vid);
+                            }
+                            if app.yt.is_ytdlp_primary() {
+                                app.stream_fallback_attempted = true;
+                            }
                             app.player.clear_error_for_retry();
                         }
 
                         // If mpv hit a playback error (e.g. HTTP 403 or expired mid-playback URL),
-                        // recover automatically via fallback InnerTube clients and yt-dlp.
+                        // recover automatically via fallback InnerTube clients or yt-dlp.
                         if snap.error.is_some() && !app.watch_loading {
                             if let Route::Watch(vid) = app.route.clone() {
                                 if app.stream_fallback_attempted
@@ -1254,10 +1283,31 @@ impl YouTubeApp {
                                 }
                                 if !app.stream_fallback_attempted {
                                     app.stream_fallback_attempted = true;
-                                    app.retry_with_fallback_streams(vid, cx);
+                                    match app.yt.stream_resolver_mode() {
+                                        StreamResolverMode::InnertubeOnly => {
+                                            app.yt.report_innertube_playback_failure(&vid);
+                                            app.ytdlp_fallback_attempted = true;
+                                            app.retry_with_fallback_streams(vid, cx);
+                                        }
+                                        StreamResolverMode::YtdlpOnly => {
+                                            app.ytdlp_fallback_attempted = true;
+                                            app.retry_with_ytdlp_streams(vid, cx);
+                                        }
+                                        StreamResolverMode::Hybrid => {
+                                            app.yt.report_innertube_playback_failure(&vid);
+                                            if app.yt.is_ytdlp_primary() {
+                                                app.ytdlp_fallback_attempted = true;
+                                                app.retry_with_ytdlp_streams(vid, cx);
+                                            } else {
+                                                app.retry_with_fallback_streams(vid, cx);
+                                            }
+                                        }
+                                    }
                                 } else if !app.ytdlp_fallback_attempted {
                                     app.ytdlp_fallback_attempted = true;
-                                    app.retry_with_ytdlp_streams(vid, cx);
+                                    if app.yt.stream_resolver_mode() != StreamResolverMode::InnertubeOnly {
+                                        app.retry_with_ytdlp_streams(vid, cx);
+                                    }
                                 }
                             }
                         }
@@ -1877,6 +1927,7 @@ impl YouTubeApp {
             app.enqueue_video_images(&hist, cx);
         }
         app.sync_zen_service_flags();
+        app.yt.set_stream_resolver_mode(app.stream_resolver_mode);
         app.load_home_feed(None, cx);
                     }
                     Err(e) => {
@@ -1961,6 +2012,7 @@ impl YouTubeApp {
             app.enqueue_video_images(&hist, cx);
         }
         app.sync_zen_service_flags();
+        app.yt.set_stream_resolver_mode(app.stream_resolver_mode);
         app.load_home_feed(None, cx);
             })
             .ok();
@@ -2028,6 +2080,7 @@ impl YouTubeApp {
             app.enqueue_video_images(&hist, cx);
         }
         app.sync_zen_service_flags();
+        app.yt.set_stream_resolver_mode(app.stream_resolver_mode);
         app.load_home_feed(None, cx);
             })
             .ok();
@@ -3784,11 +3837,12 @@ impl YouTubeApp {
     pub fn build_diagnostics_report(&self) -> String {
         let logs = crate::captured_logs();
         format!(
-            "RustyTube Diagnostics Report\nVersion: v{}\nOS: {} ({})\nPlayback Quality: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\nyt-dlp: {}\n\n--- Logs ---\n{}\n",
+            "RustyTube Diagnostics Report\nVersion: v{}\nOS: {} ({})\nPlayback Quality: {}\nStream Resolver: {}\nPlayer UI BG: {:?}\nQuick Search BG: {:?}\nAuto-Hide Controls: {} ({:.1}s)\nSigned In: {}\nyt-dlp: {}\n\n--- Logs ---\n{}\n",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.default_quality_pref,
+            self.stream_resolver_mode.display_label(),
             self.player_ui_bg,
             self.quick_search_bg,
             self.auto_hide_controls,
@@ -4553,8 +4607,13 @@ impl YouTubeApp {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    yt.fetch_fallback_streams_blocking(video_id.clone())
-                        .or_else(|_| yt.fetch_ytdlp_streams_blocking(video_id))
+                    let allow_ytdlp = yt.stream_resolver_mode() == StreamResolverMode::Hybrid;
+                    let r = yt.fetch_fallback_streams_blocking(video_id.clone());
+                    if allow_ytdlp {
+                        r.or_else(|_| yt.fetch_ytdlp_streams_blocking(video_id))
+                    } else {
+                        r
+                    }
                 })
                 .await;
             this.update(cx, |app, cx| {
@@ -4799,6 +4858,11 @@ impl YouTubeApp {
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
+            return;
+        }
+
+        if self.show_logs_sidebar && key == "escape" {
+            self.toggle_logs_sidebar(Some(false), window, cx);
             return;
         }
 
@@ -7858,6 +7922,323 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
             .into_any_element()
     }
 
+    /// Toggles (or explicitly sets) the global live logs sidebar drawer.
+    pub fn toggle_logs_sidebar(
+        &mut self,
+        open: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = open.unwrap_or(!self.show_logs_sidebar);
+        if next == self.show_logs_sidebar {
+            return;
+        }
+        self.show_logs_sidebar = next;
+        if next {
+            self.logs_sidebar_last_seq = crate::log_sequence();
+            self.logs_sidebar_scroll_handle.scroll_to_bottom();
+            self.logs_sidebar_poll_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if !app.show_logs_sidebar {
+                                return false;
+                            }
+                            let seq = crate::log_sequence();
+                            if seq != app.logs_sidebar_last_seq {
+                                app.logs_sidebar_last_seq = seq;
+                                let offset_y: f32 =
+                                    (-app.logs_sidebar_scroll_handle.offset().y).into();
+                                let max_y: f32 =
+                                    app.logs_sidebar_scroll_handle.max_offset().y.into();
+                                if offset_y >= (max_y - 48.0).max(0.0) {
+                                    app.logs_sidebar_scroll_handle.scroll_to_bottom();
+                                }
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
+        } else {
+            self.logs_sidebar_poll_task = None;
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Renders the global `Ctrl+L` live logs sidebar drawer with Copy, Save, and Clear controls.
+    fn render_logs_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        const LIVE_LOGS_VIEW_LIMIT: usize = 500;
+        let win_w: f32 = window.bounds().size.width.into();
+        let expanded_w = (win_w - 32.0).clamp(320.0, 500.0);
+        let target_w = if self.show_logs_sidebar {
+            expanded_w
+        } else {
+            0.0_f32
+        };
+        let anim_w = gpui_kit::base::spring(
+            "live-logs-sidebar-width",
+            target_w,
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
+
+        if anim_w < 2.0 {
+            return div().into_any_element();
+        }
+
+        let lines = crate::captured_log_lines();
+        let total_lines = lines.len();
+        let start_idx = total_lines.saturating_sub(LIVE_LOGS_VIEW_LIMIT);
+        let visible_lines = lines[start_idx..].to_vec();
+        let mono_font = cx.theme().semantic_tokens().typography.mono.clone();
+        let glass = self.menu_glass_effect;
+        let panel_bg = if glass {
+            cx.theme().popover.opacity(0.90)
+        } else {
+            cx.theme().sidebar
+        };
+
+        div()
+            .id("live-logs-sidebar")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(anim_w))
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(panel_bg)
+            .when(glass, |d| d.backdrop_blur(px(26.)).backdrop_saturate(1.4))
+            .border_l_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .shadow_2xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.45))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(8.))
+                                            .h(px(8.))
+                                            .rounded_full()
+                                            .bg(rgb(0x22c55e)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(cx.theme().foreground)
+                                            .child("Live Logs"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(cx.theme().secondary)
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if total_lines > LIVE_LOGS_VIEW_LIMIT {
+                                                format!("last {LIVE_LOGS_VIEW_LIMIT} / {total_lines}")
+                                            } else {
+                                                format!("{total_lines} lines")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(cx.theme().border.opacity(0.6))
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Ctrl+L"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("close-logs-sidebar")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().secondary))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_logs_sidebar(Some(false), window, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::X)
+                                                    .size(px(15.))
+                                                    .text_color(cx.theme().muted_foreground),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("live-logs-copy-btn")
+                                    .rounded_full()
+                                    .xsmall()
+                                    .outline()
+                                    .icon(LucideIcon::Copy)
+                                    .label("Copy")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let report = this.build_diagnostics_report();
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                            report,
+                                        ));
+                                        this.show_toast("Logs copied to clipboard", cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("live-logs-save-btn")
+                                    .rounded_full()
+                                    .xsmall()
+                                    .primary()
+                                    .icon(LucideIcon::Download)
+                                    .label("Save")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match this.save_logs_to_file() {
+                                            Ok(path) => {
+                                                this.show_toast(
+                                                    format!("Saved logs to {}", path.display()),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                this.show_toast(e, cx);
+                                            }
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("live-logs-clear-btn")
+                                    .rounded_full()
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(LucideIcon::Trash)
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        crate::clear_captured_logs();
+                                        this.logs_sidebar_last_seq = crate::log_sequence();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("live-logs-bottom-btn")
+                                    .rounded_full()
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(LucideIcon::ChevronDown)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logs_sidebar_scroll_handle.scroll_to_bottom();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("live-logs-scroll-list")
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .p_3()
+                            .track_scroll(&self.logs_sidebar_scroll_handle)
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .when(visible_lines.is_empty(), |list| {
+                                list.child(
+                                    div()
+                                        .py_6()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("No application logs captured yet."),
+                                )
+                            })
+                            .children(visible_lines.into_iter().enumerate().map(|(i, line)| {
+                                let line_color = if line.contains(" ERROR ") {
+                                    rgb(0xf87171).into()
+                                } else if line.contains(" WARN ") {
+                                    rgb(0xfbbf24).into()
+                                } else {
+                                    cx.theme().foreground.opacity(0.88)
+                                };
+                                div()
+                                    .id(SharedString::from(format!("live-log-line-{i}")))
+                                    .w_full()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.45)))
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .line_height(px(17.))
+                                    .text_color(line_color)
+                                    .child(line)
+                            })),
+                    )
+                    .when(self.show_scrollbars, |d| {
+                        d.child(Scrollbar::vertical(&self.logs_sidebar_scroll_handle))
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_quick_search_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let target_p = if self.show_quick_search { 1.0_f32 } else { 0.0_f32 };
         let anim_p = gpui_kit::base::spring(
@@ -9211,6 +9592,8 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let player_bg_write = app_entity.clone();
         let qual_pref_read = app_entity.clone();
         let qual_pref_write = app_entity.clone();
+        let resolver_read = app_entity.clone();
+        let resolver_write = app_entity.clone();
         let cc_read = app_entity.clone();
         let cc_write = app_entity.clone();
         let sb_read = app_entity.clone();
@@ -9673,6 +10056,36 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value("auto"),
                                 )
                                 .description("Auto adjusts quality based on buffering/network for smooth playback."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Stream Resolver",
+                                    SettingField::dropdown(
+                                        vec![
+                                            ("hybrid".into(), "Hybrid (Recommended)".into()),
+                                            ("ytdlp".into(), "yt-dlp Only".into()),
+                                            ("innertube".into(), "InnerTube Only".into()),
+                                        ],
+                                        move |cx| resolver_read.read(cx).stream_resolver_mode.as_setting().into(),
+                                        move |val, cx| {
+                                            let next = StreamResolverMode::from_setting(val.as_ref());
+                                            save_string_setting("stream_resolver_mode", next.as_setting());
+                                            resolver_write.update(cx, |this, cx| {
+                                                this.stream_resolver_mode = next;
+                                                this.yt.set_stream_resolver_mode(next);
+                                                if next == StreamResolverMode::YtdlpOnly && !this.ytdlp_installed {
+                                                    this.show_toast(
+                                                        "yt-dlp Only selected, but yt-dlp is not installed yet",
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                    .default_value("hybrid"),
+                                )
+                                .description("Hybrid uses fast native InnerTube and auto-switches to yt-dlp on 403s. Pick yt-dlp Only or InnerTube Only if one breaks."),
                             )
                             .item(
                                 SettingItem::new(
@@ -11783,6 +12196,14 @@ impl Render for YouTubeApp {
             .id("youtube-root")
             .relative()
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.control
+                    && event.keystroke.key.eq_ignore_ascii_case("l")
+                {
+                    this.toggle_logs_sidebar(None, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -12358,6 +12779,7 @@ impl Render for YouTubeApp {
                 !is_fullscreen_watch && self.miniplayer_active && !matches!(self.route, Route::Watch(_)),
                 |this| this.child(self.render_miniplayer(window, cx)),
             )
+            .child(self.render_logs_sidebar(window, cx))
             .child(self.render_toasts(cx))
     }
 }
@@ -12397,7 +12819,7 @@ fn prefetch_and_prewarm_video(
     pref: String,
     video_id: String,
 ) {
-    if let Ok((options, audio)) = yt.load_fast_streams_blocking(video_id) {
+    if let Ok((options, audio)) = yt.load_prefetch_streams_blocking(video_id) {
         if let Some(opt) = pick_stream_for_pref(&options, &pref) {
             player.prewarm_stream(&opt.url);
             if !opt.is_muxed {

@@ -16,12 +16,24 @@ impl Global for HeldApp {}
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn log_buffer() -> &'static Mutex<VecDeque<String>> {
     LOG_BUFFER.get_or_init(|| Mutex::new(VecDeque::with_capacity(3000)))
+}
+
+fn push_log_line(line: String) {
+    if let Ok(mut guard) = log_buffer().lock() {
+        if guard.len() >= 3000 {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+    LOG_SEQ.fetch_add(1, Ordering::Relaxed);
 }
 
 struct TeeLogWriter {
@@ -35,12 +47,7 @@ impl Write for TeeLogWriter {
         while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&self.line_buf[..pos]).into_owned();
             self.line_buf.drain(..=pos);
-            if let Ok(mut guard) = log_buffer().lock() {
-                if guard.len() >= 3000 {
-                    guard.pop_front();
-                }
-                guard.push_back(line);
-            }
+            push_log_line(line);
         }
         Ok(buf.len())
     }
@@ -49,12 +56,7 @@ impl Write for TeeLogWriter {
         if !self.line_buf.is_empty() {
             let line = String::from_utf8_lossy(&self.line_buf).into_owned();
             self.line_buf.clear();
-            if let Ok(mut guard) = log_buffer().lock() {
-                if guard.len() >= 3000 {
-                    guard.pop_front();
-                }
-                guard.push_back(line);
-            }
+            push_log_line(line);
         }
         std::io::stderr().flush()
     }
@@ -72,11 +74,29 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogMakeWriter {
     }
 }
 
-pub fn captured_logs() -> String {
+/// Returns a snapshot of every captured log line currently in the ring buffer.
+pub fn captured_log_lines() -> Vec<String> {
     log_buffer()
         .lock()
-        .map(|g| g.iter().cloned().collect::<Vec<_>>().join("\n"))
+        .map(|g| g.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+pub fn captured_logs() -> String {
+    captured_log_lines().join("\n")
+}
+
+/// Monotonic sequence counter incremented whenever captured logs change.
+pub fn log_sequence() -> u64 {
+    LOG_SEQ.load(Ordering::Relaxed)
+}
+
+/// Clears the captured log ring buffer and notifies listeners via `log_sequence()`.
+pub fn clear_captured_logs() {
+    if let Ok(mut guard) = log_buffer().lock() {
+        guard.clear();
+    }
+    LOG_SEQ.fetch_add(1, Ordering::Relaxed);
 }
 
 fn load_window_icon() -> Option<Arc<image::RgbaImage>> {
@@ -259,4 +279,24 @@ fn main() {
             })
             .detach();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_log_buffer_records_and_clears_with_sequence() {
+        clear_captured_logs();
+        let before = log_sequence();
+        push_log_line("2026-12-27T12:00:00Z INFO test-log-entry".to_string());
+        assert!(log_sequence() > before);
+        assert!(captured_logs().contains("test-log-entry"));
+        assert!(captured_log_lines().iter().any(|l| l.contains("test-log-entry")));
+
+        let mid = log_sequence();
+        clear_captured_logs();
+        assert!(log_sequence() > mid);
+        assert!(captured_log_lines().is_empty());
+    }
 }
