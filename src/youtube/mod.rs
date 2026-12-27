@@ -143,6 +143,7 @@ pub enum LiveChatKind {
 #[derive(Debug, Clone)]
 pub struct LiveChatItem {
     pub id: String,
+    pub client_id: Option<String>,
     pub author: String,
     pub author_avatar_url: Option<String>,
     pub message: String,
@@ -717,10 +718,41 @@ impl YouTubeService {
                 None
             };
 
-            let feed: HomeFeed = if let Some(yt) = &existing_yt {
-                yt.get_home_feed(params.as_deref()).await.unwrap_or_default()
+            let feed: HomeFeed = if let Some(p) = params.as_deref() {
+                // Home filter pills carry continuationCommand tokens; try continuation first,
+                // and fall back to browse params only if continuation returns empty or errors.
+                let cont_res = if let Some(yt) = &existing_yt {
+                    yt.get_home_feed_continuation(p).await
+                } else if let Some(session) = &light_session {
+                    innertube_rs::endpoints::feed::get_home_feed_continuation(session, p).await
+                } else {
+                    Err(innertube_rs::InnertubeError::Other("no session".into()))
+                };
+                match cont_res {
+                    Ok(f) if !f.videos.is_empty() => f,
+                    cont_fallback => {
+                        let param_res = if let Some(yt) = &existing_yt {
+                            yt.get_home_feed(Some(p)).await
+                        } else if let Some(session) = &light_session {
+                            innertube_rs::endpoints::feed::get_home_feed(session, Some(p)).await
+                        } else {
+                            Err(innertube_rs::InnertubeError::Other("no session".into()))
+                        };
+                        match param_res {
+                            Ok(f) => f,
+                            Err(e) => match cont_fallback {
+                                Ok(empty_cont) => empty_cont,
+                                Err(_) => {
+                                    anyhow::bail!("Failed to load category feed: {e}")
+                                }
+                            },
+                        }
+                    }
+                }
+            } else if let Some(yt) = &existing_yt {
+                yt.get_home_feed(None).await.unwrap_or_default()
             } else if let Some(session) = &light_session {
-                innertube_rs::endpoints::feed::get_home_feed(session, params.as_deref())
+                innertube_rs::endpoints::feed::get_home_feed(session, None)
                     .await
                     .unwrap_or_default()
             } else {
@@ -2143,27 +2175,7 @@ impl YouTubeService {
                         (avatar, Vec::new(), None)
                     } else {
                         let cont = next.continuation_token;
-                        let related = next
-                            .related_videos
-                            .into_iter()
-                            .filter(|r| !r.video_id.is_empty() && r.video_id != video_id)
-                            .map(|r| VideoSummary {
-                                video_id: r.video_id,
-                                title: r.title,
-                                author: r.author,
-                                channel_id: r.author_id,
-                                duration: r.duration_text,
-                                view_count: r.view_count_text,
-                                published_time: r.published_time_text,
-                                thumbnail_url: r
-                                    .thumbnails
-                                    .last()
-                                    .or_else(|| r.thumbnails.first())
-                                    .map(|t| normalize_url(&t.url)),
-                                avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
-                                is_live: r.is_live,
-                            })
-                            .collect();
+                        let related = map_and_dedupe_related_videos(next.related_videos, &video_id);
                         (avatar, related, cont)
                     }
                 }
@@ -2667,7 +2679,11 @@ impl YouTubeService {
         })
     }
 
-    pub fn mark_not_interested_blocking(&self, video_id: String) -> Result<bool> {
+    pub fn mark_not_interested_blocking(
+        &self,
+        video_id: String,
+        source_video_id: Option<String>,
+    ) -> Result<bool> {
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
@@ -2681,17 +2697,32 @@ impl YouTubeService {
             }
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let mut token = None;
-            if let Ok(resp) = yt
-                .session
-                .post_innertube(
-                    "/browse",
-                    serde_json::json!({ "browseId": "FEwhat_to_watch" }),
-                )
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(raw) = resp.json::<serde_json::Value>().await {
-                        token = find_not_interested_feedback_token(&raw, &video_id);
+            if let Some(src_vid) = source_video_id.as_deref() {
+                if let Ok(resp) = yt
+                    .session
+                    .post_innertube("/next", serde_json::json!({ "videoId": src_vid }))
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(raw) = resp.json::<serde_json::Value>().await {
+                            token = find_not_interested_feedback_token(&raw, &video_id);
+                        }
+                    }
+                }
+            }
+            if token.is_none() {
+                if let Ok(resp) = yt
+                    .session
+                    .post_innertube(
+                        "/browse",
+                        serde_json::json!({ "browseId": "FEwhat_to_watch" }),
+                    )
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(raw) = resp.json::<serde_json::Value>().await {
+                            token = find_not_interested_feedback_token(&raw, &video_id);
+                        }
                     }
                 }
             }
@@ -2730,7 +2761,7 @@ impl YouTubeService {
         send_params: String,
         text: String,
         client_message_id: String,
-    ) -> Result<()> {
+    ) -> Result<Option<LiveChatItem>> {
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
@@ -2764,7 +2795,12 @@ impl YouTubeService {
                     resp.status()
                 ));
             }
-            Ok::<(), anyhow::Error>(())
+            let server_item = resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|raw| parse_live_chat_items_from_raw(&raw).into_iter().next());
+            Ok(server_item)
         })
     }
 
@@ -2879,6 +2915,9 @@ impl YouTubeService {
         video_id: String,
         next_token: Option<String>,
     ) -> Result<(Vec<VideoSummary>, Option<String>)> {
+        let Some(token) = next_token.filter(|t| !t.trim().is_empty()) else {
+            return Ok((Vec::new(), None));
+        };
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
@@ -2888,31 +2927,11 @@ impl YouTubeService {
                 &video_id,
                 None,
                 None,
-                next_token.as_deref(),
+                Some(token.as_str()),
             )
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch more Up Next videos: {e}"))?;
-            let videos: Vec<VideoSummary> = next
-                .related_videos
-                .into_iter()
-                .filter(|r| !r.video_id.is_empty() && r.video_id != video_id)
-                .map(|r| VideoSummary {
-                    video_id: r.video_id,
-                    title: r.title,
-                    author: r.author,
-                    channel_id: r.author_id,
-                    duration: r.duration_text,
-                    view_count: r.view_count_text,
-                    published_time: r.published_time_text,
-                    thumbnail_url: r
-                        .thumbnails
-                        .last()
-                        .or_else(|| r.thumbnails.first())
-                        .map(|t| normalize_url(&t.url)),
-                    avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
-                    is_live: r.is_live,
-                })
-                .collect();
+            let videos = map_and_dedupe_related_videos(next.related_videos, &video_id);
             Ok((videos, next.continuation_token))
         })
     }
@@ -3829,11 +3848,21 @@ async fn verify_playable_streams(
     else {
         return false;
     };
+    let hd720_cand = stream_options
+        .iter()
+        .find(|o| o.height <= 720 && o.height > 360 && o.url != cand.url);
     let sd_cand = stream_options
         .iter()
         .find(|o| o.height <= 360 && o.url != cand.url);
-    let (v_ok, sd_ok, a_ok) = tokio::join!(
+    let (v_ok, hd720_ok, sd_ok, a_ok) = tokio::join!(
         verify_stream_url(http, &cand.url),
+        async {
+            if let Some(hd720) = hd720_cand {
+                verify_stream_url(http, &hd720.url).await
+            } else {
+                true
+            }
+        },
         async {
             if let Some(sd) = sd_cand {
                 verify_stream_url(http, &sd.url).await
@@ -3851,7 +3880,7 @@ async fn verify_playable_streams(
             }
         }
     );
-    v_ok && sd_ok && a_ok
+    v_ok && hd720_ok && sd_ok && a_ok
 }
 
 fn client_name_to_static(name: &str) -> Option<&'static str> {
@@ -4401,11 +4430,22 @@ async fn resolve_via_ytdlp(
                                     }
                                     let fps =
                                         fmt.get("fps").and_then(|f| f.as_f64()).unwrap_or(30.0);
-                                    let label = if fps >= 50.0 {
-                                        format!("{height}p60")
-                                    } else {
-                                        format!("{height}p")
-                                    };
+                                    let note_label = fmt
+                                        .get("format_note")
+                                        .and_then(|n| n.as_str())
+                                        .map(str::trim)
+                                        .filter(|n| {
+                                            n.chars().next().is_some_and(|c| c.is_ascii_digit())
+                                                && n.contains('p')
+                                        })
+                                        .map(str::to_string);
+                                    let label = note_label.unwrap_or_else(|| {
+                                        if fps >= 50.0 {
+                                            format!("{height}p60")
+                                        } else {
+                                            format!("{height}p")
+                                        }
+                                    });
                                     if !video_opts.iter().any(|o| o.label == label) {
                                         video_opts.push(StreamOption {
                                             label,
@@ -4820,6 +4860,7 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
     let actions = raw
         .pointer("/continuationContents/liveChatContinuation/actions")
         .or_else(|| raw.pointer("/continuationContents/liveChatContinuation/initialDisplayState/actions"))
+        .or_else(|| raw.get("actions"))
         .or_else(|| raw.pointer("/onResponseReceivedEndpoints/0/reloadContinuationItemsCommand/continuationItems"))
         .or_else(|| raw.pointer("/onResponseReceivedEndpoints/0/appendContinuationItemsAction/continuationItems"))
         .and_then(|a| a.as_array());
@@ -4830,6 +4871,11 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
 
     let mut out = Vec::new();
     for action in act_arr {
+        let client_id = action
+            .pointer("/addChatItemAction/clientId")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let item = action
             .pointer("/addChatItemAction/item")
             .or_else(|| action.pointer("/addLiveChatTickerItemAction/item"))
@@ -4852,6 +4898,7 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
                 extract_live_chat_author_and_avatar(node, "Viewer");
             out.push(LiveChatItem {
                 id,
+                client_id,
                 author,
                 author_avatar_url,
                 message,
@@ -4881,6 +4928,7 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
                 extract_live_chat_author_and_avatar(node, "Viewer");
             out.push(LiveChatItem {
                 id,
+                client_id,
                 author,
                 author_avatar_url,
                 message,
@@ -4909,6 +4957,7 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
                 extract_live_chat_author_and_avatar(node, "Member");
             out.push(LiveChatItem {
                 id,
+                client_id,
                 author,
                 author_avatar_url,
                 message,
@@ -4929,6 +4978,7 @@ fn parse_live_chat_items_from_raw(raw: &serde_json::Value) -> Vec<LiveChatItem> 
             if !message.trim().is_empty() {
                 out.push(LiveChatItem {
                     id,
+                    client_id: None,
                     author: "System".to_string(),
                     author_avatar_url: None,
                     message,
@@ -5358,6 +5408,37 @@ pub(crate) fn extract_reply_continuation_from_next_json(
     first_token
 }
 
+fn map_and_dedupe_related_videos(
+    related: Vec<innertube_rs::models::next::RelatedVideo>,
+    current_video_id: &str,
+) -> Vec<VideoSummary> {
+    let mut seen = HashSet::new();
+    related
+        .into_iter()
+        .filter(|r| {
+            !r.video_id.is_empty()
+                && r.video_id != current_video_id
+                && seen.insert(r.video_id.clone())
+        })
+        .map(|r| VideoSummary {
+            video_id: r.video_id,
+            title: r.title,
+            author: r.author,
+            channel_id: r.author_id,
+            duration: r.duration_text,
+            view_count: r.view_count_text,
+            published_time: r.published_time_text,
+            thumbnail_url: r
+                .thumbnails
+                .last()
+                .or_else(|| r.thumbnails.first())
+                .map(|t| normalize_url(&t.url)),
+            avatar_url: r.author_avatar.map(|u| normalize_url(&u)),
+            is_live: r.is_live,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -5507,6 +5588,30 @@ mod tests {
         ];
         let picked = select_diverse_audio_candidates(&sorted);
         assert_eq!(picked, vec!["m4a-1", "m4a-2", "m4a-3", "opus-1", "opus-2"]);
+    }
+
+    #[test]
+    fn parses_live_chat_send_response_actions_and_client_id() {
+        let raw = serde_json::json!({
+            "actions": [{
+                "addChatItemAction": {
+                    "clientId": "rustytube-123",
+                    "item": {
+                        "liveChatTextMessageRenderer": {
+                            "id": "ChwServerId1",
+                            "message": { "runs": [{ "text": "hello world" }] },
+                            "authorName": { "simpleText": "ChannelName" }
+                        }
+                    }
+                }
+            }]
+        });
+        let items = super::parse_live_chat_items_from_raw(&raw);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "ChwServerId1");
+        assert_eq!(items[0].client_id.as_deref(), Some("rustytube-123"));
+        assert_eq!(items[0].author, "ChannelName");
+        assert_eq!(items[0].message, "hello world");
     }
 
     #[test]

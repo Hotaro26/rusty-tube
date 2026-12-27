@@ -3695,7 +3695,7 @@ impl YouTubeApp {
             ("recent", "Recently uploaded".to_string()),
         ];
 
-        let filtered: Vec<&crate::youtube::VideoSummary> = match self.up_next_filter_key {
+        let mut filtered: Vec<&crate::youtube::VideoSummary> = match self.up_next_filter_key {
             "channel" => watch
                 .related_videos
                 .iter()
@@ -3725,6 +3725,7 @@ impl YouTubeApp {
                 .collect(),
             _ => watch.related_videos.iter().collect(),
         };
+        filtered.retain(|v| !self.hidden_video_ids.contains(&v.video_id));
 
         let live_chat_panel = self.render_live_chat_panel(watch, window, cx);
 

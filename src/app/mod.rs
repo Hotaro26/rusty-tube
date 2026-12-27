@@ -3165,6 +3165,15 @@ impl YouTubeApp {
                     Ok(mut data) => {
                         if !data.chips.is_empty() {
                             app.home_chips = data.chips;
+                            if !is_default_home {
+                                if let Some(sel) = app
+                                    .home_chips
+                                    .iter()
+                                    .find(|c| c.is_selected && c.params.is_some())
+                                {
+                                    app.active_chip = sel.params.clone();
+                                }
+                            }
                         }
                         if is_default_home {
                             crate::youtube::shuffle_videos(&mut data.videos);
@@ -3233,7 +3242,11 @@ impl YouTubeApp {
                     let fresh: Vec<VideoSummary> = ch
                         .videos
                         .into_iter()
-                        .filter(|v| v.video_id != watch.detail.video_id && !existing.contains(&v.video_id))
+                        .filter(|v| {
+                            v.video_id != watch.detail.video_id
+                                && !existing.contains(&v.video_id)
+                                && !app.hidden_video_ids.contains(&v.video_id)
+                        })
                         .take(15)
                         .collect();
                     if !fresh.is_empty() {
@@ -3281,7 +3294,9 @@ impl YouTubeApp {
                             videos
                                 .into_iter()
                                 .filter(|v| {
-                                    v.video_id != expected_vid && !existing.contains(&v.video_id)
+                                    v.video_id != expected_vid
+                                        && !existing.contains(&v.video_id)
+                                        && !app.hidden_video_ids.contains(&v.video_id)
                                 })
                                 .collect::<Vec<_>>()
                         } else {
@@ -3327,10 +3342,11 @@ impl YouTubeApp {
                 if let Ok(data) = res {
                     app.enqueue_video_images(&data.videos, cx);
                     for v in data.videos {
-                        if !app
-                            .feed_videos
-                            .iter()
-                            .any(|existing| existing.video_id == v.video_id)
+                        if !app.hidden_video_ids.contains(&v.video_id)
+                            && !app
+                                .feed_videos
+                                .iter()
+                                .any(|existing| existing.video_id == v.video_id)
                         {
                             app.feed_videos.push(v);
                         }
@@ -3593,6 +3609,18 @@ impl YouTubeApp {
                 app.watch_loading = false;
                 match res {
                     Ok(mut watch) => {
+                        let recent_watched: HashSet<String> = app
+                            .history
+                            .iter()
+                            .take(20)
+                            .map(|v| v.video_id.clone())
+                            .collect();
+                        watch.related_videos = diversify_up_next_videos(
+                            watch.related_videos,
+                            &watch.detail.video_id,
+                            &app.hidden_video_ids,
+                            &recent_watched,
+                        );
                         if !app.is_zen_up_next_hidden() {
                             app.enqueue_video_images(&watch.related_videos, cx);
                             if let Some(next_vid) = app
@@ -3979,6 +4007,67 @@ impl YouTubeApp {
         self.live_chat_error = None;
     }
 
+    fn reconcile_or_append_live_chat_item(
+        &mut self,
+        item: crate::youtube::LiveChatItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(cid) = item.client_id.as_deref() {
+            if let Some(pos) = self
+                .live_chat_messages
+                .iter()
+                .position(|m| m.client_id.as_deref() == Some(cid) || m.id == cid)
+            {
+                if !item.id.is_empty() {
+                    self.live_chat_seen_ids.insert(item.id.clone());
+                }
+                self.live_chat_seen_ids.insert(cid.to_string());
+                if let Some(url) = &item.author_avatar_url {
+                    self.enqueue_image(url.clone(), cx);
+                }
+                self.live_chat_messages[pos] = item;
+                return false;
+            }
+            if self.live_chat_seen_ids.contains(cid) {
+                if !item.id.is_empty() {
+                    self.live_chat_seen_ids.insert(item.id);
+                }
+                return false;
+            }
+        }
+        if !item.id.is_empty() && self.live_chat_seen_ids.contains(&item.id) {
+            return false;
+        }
+        // Fallback match for servers omitting clientId when reconciling our pending optimistic message.
+        if item.client_id.is_none() {
+            if let Some(pos) = self
+                .live_chat_messages
+                .iter()
+                .rposition(|m| m.id.starts_with("rustytube-") && m.message == item.message)
+            {
+                if !item.id.is_empty() {
+                    self.live_chat_seen_ids.insert(item.id.clone());
+                }
+                if let Some(url) = &item.author_avatar_url {
+                    self.enqueue_image(url.clone(), cx);
+                }
+                self.live_chat_messages[pos] = item;
+                return false;
+            }
+        }
+        if !item.id.is_empty() {
+            self.live_chat_seen_ids.insert(item.id.clone());
+        }
+        if let Some(cid) = &item.client_id {
+            self.live_chat_seen_ids.insert(cid.clone());
+        }
+        if let Some(url) = &item.author_avatar_url {
+            self.enqueue_image(url.clone(), cx);
+        }
+        self.live_chat_messages.push(item);
+        true
+    }
+
     fn apply_live_chat_batch(
         &mut self,
         batch: crate::youtube::LiveChatBatch,
@@ -3990,20 +4079,18 @@ impl YouTubeApp {
         }
         let mut added = false;
         for item in batch.messages {
-            if !item.id.is_empty() && !self.live_chat_seen_ids.insert(item.id.clone()) {
-                continue;
+            if self.reconcile_or_append_live_chat_item(item, cx) {
+                added = true;
             }
-            if let Some(url) = &item.author_avatar_url {
-                self.enqueue_image(url.clone(), cx);
-            }
-            self.live_chat_messages.push(item);
-            added = true;
         }
         const MAX_CHAT_ITEMS: usize = 200;
         if self.live_chat_messages.len() > MAX_CHAT_ITEMS {
             let excess = self.live_chat_messages.len() - MAX_CHAT_ITEMS;
             for old in self.live_chat_messages.drain(..excess) {
                 self.live_chat_seen_ids.remove(&old.id);
+                if let Some(cid) = old.client_id {
+                    self.live_chat_seen_ids.remove(&cid);
+                }
             }
         }
         if added {
@@ -4141,6 +4228,7 @@ impl YouTubeApp {
         self.live_chat_seen_ids.insert(client_msg_id.clone());
         self.live_chat_messages.push(crate::youtube::LiveChatItem {
             id: client_msg_id.clone(),
+            client_id: Some(client_msg_id.clone()),
             author,
             author_avatar_url: avatar_url,
             message: text.clone(),
@@ -4152,6 +4240,7 @@ impl YouTubeApp {
         cx.notify();
 
         let yt = self.yt.clone();
+        let sent_cid = client_msg_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
@@ -4160,8 +4249,16 @@ impl YouTubeApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.live_chat_sending = false;
-                if let Err(e) = res {
-                    app.show_toast(format!("Live chat failed: {e}"), cx);
+                match res {
+                    Ok(Some(server_item)) => {
+                        app.reconcile_or_append_live_chat_item(server_item, cx);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        app.live_chat_messages.retain(|m| m.id != sent_cid);
+                        app.live_chat_seen_ids.remove(&sent_cid);
+                        app.show_toast(format!("Live chat failed: {e}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -4405,12 +4502,22 @@ impl YouTubeApp {
         }
         match res {
             Ok((options, audio_url)) => {
-                if let Some(opt) = pick_stream_for_pref(&options, &self.default_quality_pref).cloned()
+                let target_pref = if self.manual_quality_override
+                    && !self.selected_quality.is_empty()
+                    && self.selected_quality != "Auto"
                 {
+                    self.selected_quality.as_str()
+                } else {
+                    self.default_quality_pref.as_str()
+                };
+                let cur_pos = self.player.snapshot().position_secs;
+                if let Some(opt) = pick_stream_for_pref(&options, target_pref).cloned() {
                     self.selected_quality = opt.label.clone();
                     let audio = if opt.is_muxed { None } else { audio_url.clone() };
                     let resume = if opt.label.starts_with("Live") {
                         None
+                    } else if cur_pos > 1.0 {
+                        Some(cur_pos)
                     } else {
                         self.saved_resume_position(expected_id)
                     };
@@ -4516,6 +4623,9 @@ impl YouTubeApp {
             return;
         };
         self.manual_quality_override = true;
+        self.stream_fallback_attempted = false;
+        self.ytdlp_fallback_attempted = false;
+        self.last_quality_step_down = None;
         self.selected_quality = option.label.clone();
         self.show_quality_menu = false;
         let audio = if option.is_muxed {
@@ -5982,8 +6092,12 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                         .gap_2p5()
                         .pb_1()
                         .children(self.home_chips.iter().take(14).enumerate().map(|(i, chip)| {
-                            let selected = self.active_chip == chip.params
-                                || (self.active_chip.is_none() && chip.is_selected);
+                            let is_all_chip = chip.text.eq_ignore_ascii_case("all");
+                            let selected = if self.active_chip.is_none() {
+                                chip.is_selected || is_all_chip
+                            } else {
+                                self.active_chip == chip.params
+                            };
                             let params = chip.params.clone();
                             div()
                                 .id(SharedString::from(format!("chip-{i}")))
@@ -6003,7 +6117,12 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                         .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.load_home_feed(params.clone(), cx);
+                                    let target = if is_all_chip || selected {
+                                        None
+                                    } else {
+                                        params.clone()
+                                    };
+                                    this.load_home_feed(target, cx);
                                 }))
                                 .child(chip.text.clone())
                         })),
@@ -8023,6 +8142,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         self.subscriptions_videos.retain(|v| v.video_id != video_id);
         self.search_videos.retain(|v| v.video_id != video_id);
         self.quick_search_results.retain(|v| v.video_id != video_id);
+        self.play_next_queue.retain(|v| v.video_id != video_id);
         if let Some(w) = &mut self.watch_data {
             w.related_videos.retain(|v| v.video_id != video_id);
         }
@@ -8030,10 +8150,16 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         cx.notify();
 
         if self.account.is_some() {
+            let source_video_id = match &self.route {
+                Route::Watch(cur) if cur != &video_id => Some(cur.clone()),
+                _ => None,
+            };
             let yt = self.yt.clone();
             cx.spawn(async move |_, cx| {
                 let _ = cx
-                    .background_spawn(async move { yt.mark_not_interested_blocking(video_id) })
+                    .background_spawn(async move {
+                        yt.mark_not_interested_blocking(video_id, source_video_id)
+                    })
                     .await;
             })
             .detach();
@@ -12283,6 +12409,19 @@ fn prefetch_and_prewarm_video(
     }
 }
 
+fn parse_quality_label_height(label: &str) -> Option<u32> {
+    let digits: String = label
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
 fn pick_stream_for_pref<'a>(
     options: &'a [crate::youtube::StreamOption],
     pref: &str,
@@ -12290,17 +12429,21 @@ fn pick_stream_for_pref<'a>(
     if options.is_empty() {
         return None;
     }
+    if let Some(exact) = options.iter().find(|o| o.label == pref) {
+        return Some(exact);
+    }
     let target_h: u32 = match pref {
         "1080" => 1080,
         "480" => 480,
         "360" => 360,
         // "auto" or "720": start at 720p (or best <= 720p) for fast smooth start
-        _ => 720,
+        "auto" | "720" => 720,
+        other => parse_quality_label_height(other).unwrap_or(720),
     };
     options
         .iter()
-        .filter(|o| o.height <= target_h)
-        .max_by_key(|o| o.height)
+        .filter(|o| parse_quality_label_height(&o.label).unwrap_or(o.height) <= target_h)
+        .max_by_key(|o| parse_quality_label_height(&o.label).unwrap_or(o.height))
         .or_else(|| options.last())
 }
 
@@ -13329,9 +13472,74 @@ fn save_sidebar_order(order: &[NavSection]) {
     save_string_setting("sidebar_order", &serialized.join(","));
 }
 
+/// Removes hidden, duplicate, and current-video entries from Up Next, sinks recently watched
+/// videos below unseen ones, and interleaves channels so top recommendations feel varied.
+fn diversify_up_next_videos(
+    candidates: Vec<VideoSummary>,
+    current_video_id: &str,
+    hidden_ids: &HashSet<String>,
+    recent_watched_ids: &HashSet<String>,
+) -> Vec<VideoSummary> {
+    let mut seen_ids = HashSet::new();
+    let mut unseen = Vec::new();
+    let mut watched = Vec::new();
+    for v in candidates {
+        if v.video_id.is_empty()
+            || v.video_id == current_video_id
+            || hidden_ids.contains(&v.video_id)
+            || !seen_ids.insert(v.video_id.clone())
+        {
+            continue;
+        }
+        if recent_watched_ids.contains(&v.video_id) {
+            watched.push(v);
+        } else {
+            unseen.push(v);
+        }
+    }
+
+    let mut seen_channels = HashSet::new();
+    let mut primary = Vec::with_capacity(unseen.len());
+    let mut deferred = Vec::new();
+    for v in unseen {
+        let ch_key = v
+            .channel_id
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| v.author.to_ascii_lowercase());
+        if ch_key.is_empty() || seen_channels.insert(ch_key) {
+            primary.push(v);
+        } else {
+            deferred.push(v);
+        }
+    }
+
+    primary.extend(deferred);
+    primary.extend(watched);
+    primary
+}
+
 #[cfg(test)]
 mod update_tests {
-    use super::is_newer_version;
+    use super::{VideoSummary, diversify_up_next_videos, is_newer_version, pick_stream_for_pref};
+    use crate::youtube::StreamOption;
+    use std::collections::HashSet;
+
+    fn dummy_video(id: &str, channel: &str) -> VideoSummary {
+        VideoSummary {
+            video_id: id.to_string(),
+            title: format!("Title {id}"),
+            author: channel.to_string(),
+            channel_id: Some(channel.to_string()),
+            duration: None,
+            view_count: None,
+            published_time: None,
+            thumbnail_url: None,
+            avatar_url: None,
+            is_live: false,
+        }
+    }
 
     #[test]
     fn compares_semver_versions() {
@@ -13339,6 +13547,57 @@ mod update_tests {
         assert!(is_newer_version("v0.2.0", "0.1.8"));
         assert!(!is_newer_version("0.1.8", "0.1.8"));
         assert!(!is_newer_version("0.1.7", "0.1.8"));
+    }
+
+    #[test]
+    fn up_next_filters_hidden_dedupes_and_diversifies() {
+        let input = vec![
+            dummy_video("cur", "chA"),
+            dummy_video("v1", "chA"),
+            dummy_video("v2", "chA"),
+            dummy_video("hidden1", "chB"),
+            dummy_video("watched1", "chC"),
+            dummy_video("v3", "chB"),
+            dummy_video("v1", "chA"),
+        ];
+        let hidden = HashSet::from(["hidden1".to_string()]);
+        let watched = HashSet::from(["watched1".to_string()]);
+        let out = diversify_up_next_videos(input, "cur", &hidden, &watched);
+        let ids: Vec<&str> = out.iter().map(|v| v.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["v1", "v3", "v2", "watched1"]);
+    }
+
+    #[test]
+    fn picks_ultrawide_quality_by_label_tier() {
+        let opts = vec![
+            StreamOption {
+                label: "1080p".into(),
+                url: "u1080".into(),
+                height: 802,
+                is_muxed: false,
+            },
+            StreamOption {
+                label: "720p".into(),
+                url: "u720".into(),
+                height: 534,
+                is_muxed: false,
+            },
+            StreamOption {
+                label: "480p".into(),
+                url: "u480".into(),
+                height: 356,
+                is_muxed: false,
+            },
+            StreamOption {
+                label: "360p".into(),
+                url: "u360".into(),
+                height: 268,
+                is_muxed: false,
+            },
+        ];
+        assert_eq!(pick_stream_for_pref(&opts, "360").unwrap().label, "360p");
+        assert_eq!(pick_stream_for_pref(&opts, "720p").unwrap().label, "720p");
+        assert_eq!(pick_stream_for_pref(&opts, "1080p60").unwrap().label, "1080p");
     }
 }
 

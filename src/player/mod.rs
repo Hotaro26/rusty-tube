@@ -300,11 +300,11 @@ async fn send_upstream_with_retry(
             }
             Ok(resp) => return Some(resp),
             Err(e) if attempt < 2 => {
-                last_err = Some(e.to_string());
+                last_err = Some(format!("{e:?}"));
                 tokio::time::sleep(Duration::from_millis(80 * (attempt as u64 + 1))).await;
             }
             Err(e) => {
-                last_err = Some(e.to_string());
+                last_err = Some(format!("{e:?}"));
             }
         }
     }
