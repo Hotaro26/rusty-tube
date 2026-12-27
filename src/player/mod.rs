@@ -20,13 +20,13 @@ const MPV_RENDER_PARAM_SW_STRIDE: mpv_render_param_type = 19;
 const MPV_RENDER_PARAM_SW_POINTER: mpv_render_param_type = 20;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_void};
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
 
 const RENDER_WIDTH: u32 = 1280;
 const RENDER_HEIGHT: u32 = 720;
@@ -90,10 +90,16 @@ struct PrefetchedHead {
     total_len: Option<u64>,
 }
 
+#[derive(Clone)]
+enum HeadEntry {
+    Pending(Arc<tokio::sync::Notify>),
+    Ready(PrefetchedHead),
+}
+
 struct StreamProxy {
     port: u16,
     urls: Arc<RwLock<HashMap<u64, String>>>,
-    heads: Arc<RwLock<HashMap<u64, PrefetchedHead>>>,
+    heads: Arc<RwLock<HashMap<u64, HeadEntry>>>,
     rt: Arc<tokio::runtime::Runtime>,
     http: reqwest::Client,
     next_id: AtomicU64,
@@ -103,8 +109,9 @@ impl StreamProxy {
     fn start() -> Option<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").ok()?;
         let port = listener.local_addr().ok()?.port();
+        listener.set_nonblocking(true).ok()?;
         let urls: Arc<RwLock<HashMap<u64, String>>> = Arc::new(RwLock::new(HashMap::new()));
-        let heads: Arc<RwLock<HashMap<u64, PrefetchedHead>>> = Arc::new(RwLock::new(HashMap::new()));
+        let heads: Arc<RwLock<HashMap<u64, HeadEntry>>> = Arc::new(RwLock::new(HashMap::new()));
         let urls_bg = urls.clone();
         let heads_bg = heads.clone();
 
@@ -124,23 +131,22 @@ impl StreamProxy {
 
         let rt_accept = rt.clone();
         let http_accept = http.clone();
-        thread::Builder::new()
-            .name("mpv-stream-proxy".to_string())
-            .spawn(move || {
-                for conn in listener.incoming() {
-                    let Ok(stream) = conn else {
-                        continue;
-                    };
-                    let urls_c = urls_bg.clone();
-                    let heads_c = heads_bg.clone();
-                    let rt_c = rt_accept.clone();
-                    let http_c = http_accept.clone();
-                    thread::spawn(move || {
-                        handle_proxy_conn(stream, &urls_c, &heads_c, &rt_c, &http_c);
-                    });
-                }
-            })
-            .ok()?;
+        rt.spawn(async move {
+            let Ok(tokio_listener) = tokio::net::TcpListener::from_std(listener) else {
+                return;
+            };
+            loop {
+                let Ok((stream, _)) = tokio_listener.accept().await else {
+                    continue;
+                };
+                let urls_c = urls_bg.clone();
+                let heads_c = heads_bg.clone();
+                let http_c = http_accept.clone();
+                rt_accept.spawn(async move {
+                    handle_proxy_conn(stream, urls_c, heads_c, http_c).await;
+                });
+            }
+        });
 
         Some(Self {
             port,
@@ -172,10 +178,15 @@ impl StreamProxy {
         }
         // Prefetch first 512 KB in background so mpv gets moov atom + initial frames immediately.
         if !url.contains(".m3u8") {
+            let notify = Arc::new(tokio::sync::Notify::new());
+            if let Ok(mut hmap) = self.heads.write() {
+                hmap.insert(id, HeadEntry::Pending(notify.clone()));
+            }
             let heads_c = self.heads.clone();
             let http_c = self.http.clone();
             self.rt.spawn(async move {
                 let ua = user_agent_for_stream_url(&url);
+                let mut inserted = false;
                 if let Ok(resp) = http_c
                     .get(&url)
                     .header("User-Agent", ua)
@@ -183,7 +194,9 @@ impl StreamProxy {
                     .send()
                     .await
                 {
-                    if resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    if resp.status().is_success()
+                        || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    {
                         let content_type = resp
                             .headers()
                             .get("content-type")
@@ -200,17 +213,26 @@ impl StreamProxy {
                                 if let Ok(mut hmap) = heads_c.write() {
                                     hmap.insert(
                                         id,
-                                        PrefetchedHead {
+                                        HeadEntry::Ready(PrefetchedHead {
                                             bytes: Arc::new(bytes.to_vec()),
                                             content_type,
                                             total_len,
-                                        },
+                                        }),
                                     );
+                                    inserted = true;
                                 }
                             }
                         }
                     }
                 }
+                if !inserted {
+                    if let Ok(mut hmap) = heads_c.write() {
+                        if matches!(hmap.get(&id), Some(HeadEntry::Pending(_))) {
+                            hmap.remove(&id);
+                        }
+                    }
+                }
+                notify.notify_waiters();
             });
         }
         format!("http://127.0.0.1:{}/{}", self.port, id)
@@ -229,30 +251,54 @@ fn parse_byte_range(hdr: Option<&str>) -> Option<(u64, Option<u64>)> {
     Some((start, end))
 }
 
-fn handle_proxy_conn(
-    mut stream: TcpStream,
-    urls: &RwLock<HashMap<u64, String>>,
-    heads: &RwLock<HashMap<u64, PrefetchedHead>>,
-    rt: &tokio::runtime::Runtime,
+async fn send_upstream_with_retry(
     http: &reqwest::Client,
+    url: &str,
+    ua: &str,
+    range: Option<&str>,
+) -> Option<reqwest::Response> {
+    for attempt in 0..2 {
+        let mut req = http.get(url).header("User-Agent", ua);
+        if let Some(r) = range {
+            req = req.header("Range", r);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_server_error() && attempt == 0 => {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            Ok(resp) => return Some(resp),
+            Err(_) if attempt == 0 => {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+async fn handle_proxy_conn(
+    stream: tokio::net::TcpStream,
+    urls: Arc<RwLock<HashMap<u64, String>>>,
+    heads: Arc<RwLock<HashMap<u64, HeadEntry>>>,
+    http: reqwest::Client,
 ) {
     let _ = stream.set_nodelay(true);
-    let Ok(cloned) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(cloned);
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = TokioBufReader::new(read_half);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).is_err() {
+    if reader.read_line(&mut req_line).await.is_err() {
         return;
     }
-    let id: Option<u64> = req_line
-        .split_whitespace()
-        .nth(1)
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let id: Option<u64> = parts
+        .next()
         .and_then(|p| p.trim_start_matches('/').parse().ok());
     let mut range_hdr: Option<String> = None;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+        if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -263,111 +309,132 @@ fn handle_proxy_conn(
     }
 
     let Some(id_val) = id else {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        let _ = write_half
+            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+            .await;
         return;
     };
     let Some(real_url) = urls.read().ok().and_then(|m| m.get(&id_val).cloned()) else {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        let _ = write_half
+            .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+            .await;
         return;
     };
 
-    // Fast path: serve from prefetched 512 KB head cache when request starts at byte 0
-    if let Some(head) = heads.read().ok().and_then(|m| m.get(&id_val).cloned()) {
-        if let Some((0, maybe_end)) = parse_byte_range(range_hdr.as_deref()).or(Some((0, None))) {
-            let head_len = head.bytes.len() as u64;
-            if let Some(req_end) = maybe_end {
-                if req_end < head_len {
-                    let slice = &head.bytes[..=(req_end as usize)];
-                    let mut hdrs = format!(
-                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n",
-                        slice.len()
-                    );
-                    if let Some(total) = head.total_len {
-                        hdrs.push_str(&format!("Content-Range: bytes 0-{req_end}/{total}\r\n"));
-                    }
-                    if let Some(ct) = &head.content_type {
-                        hdrs.push_str(&format!("content-type: {ct}\r\n"));
-                    }
-                    hdrs.push_str("Connection: close\r\n\r\n");
-                    if stream.write_all(hdrs.as_bytes()).is_ok() {
-                        let _ = stream.write_all(slice);
-                    }
-                    return;
-                }
-            } else if let Some(total) = head.total_len {
-                if total > head_len {
-                    let mut hdrs = if range_hdr.is_some() {
-                        format!(
-                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\n",
-                            total - 1
-                        )
-                    } else {
-                        format!(
-                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n"
-                        )
-                    };
-                    if let Some(ct) = &head.content_type {
-                        hdrs.push_str(&format!("content-type: {ct}\r\n"));
-                    }
-                    hdrs.push_str("Connection: close\r\n\r\n");
-                    if stream.write_all(hdrs.as_bytes()).is_err() {
+    // Fast path: serve from prefetched 512 KB head cache when request starts at byte 0,
+    // coalescing with an in-flight prefetch if one is already running.
+    if !is_head
+        && matches!(
+            parse_byte_range(range_hdr.as_deref()).or(Some((0, None))),
+            Some((0, _))
+        )
+    {
+        let pending_notify = match heads.read().ok().and_then(|m| m.get(&id_val).cloned()) {
+            Some(HeadEntry::Pending(n)) => Some(n),
+            _ => None,
+        };
+        if let Some(notify) = pending_notify {
+            let _ = tokio::time::timeout(Duration::from_millis(400), notify.notified()).await;
+        }
+        if let Some(HeadEntry::Ready(head)) = heads.read().ok().and_then(|m| m.get(&id_val).cloned())
+        {
+            if let Some((0, maybe_end)) = parse_byte_range(range_hdr.as_deref()).or(Some((0, None)))
+            {
+                let head_len = head.bytes.len() as u64;
+                if let Some(req_end) = maybe_end {
+                    if req_end < head_len {
+                        let slice = &head.bytes[..=(req_end as usize)];
+                        let mut hdrs = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\n",
+                            slice.len()
+                        );
+                        if let Some(total) = head.total_len {
+                            hdrs.push_str(&format!("Content-Range: bytes 0-{req_end}/{total}\r\n"));
+                        }
+                        if let Some(ct) = &head.content_type {
+                            hdrs.push_str(&format!("content-type: {ct}\r\n"));
+                        }
+                        hdrs.push_str("Connection: close\r\n\r\n");
+                        if write_half.write_all(hdrs.as_bytes()).await.is_ok() {
+                            let _ = write_half.write_all(slice).await;
+                        }
                         return;
                     }
-                    if stream.write_all(&head.bytes).is_err() {
-                        return;
-                    }
-                    let ua = user_agent_for_stream_url(&real_url);
-                    rt.block_on(async {
-                        if let Ok(mut resp) = http
-                            .get(&real_url)
-                            .header("User-Agent", ua)
-                            .header("Range", format!("bytes={head_len}-"))
-                            .send()
-                            .await
+                } else if let Some(total) = head.total_len {
+                    if total > head_len {
+                        let mut hdrs = if range_hdr.is_some() {
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\n",
+                                total - 1
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\n"
+                            )
+                        };
+                        if let Some(ct) = &head.content_type {
+                            hdrs.push_str(&format!("content-type: {ct}\r\n"));
+                        }
+                        hdrs.push_str("Connection: close\r\n\r\n");
+                        if write_half.write_all(hdrs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if write_half.write_all(&head.bytes).await.is_err() {
+                            return;
+                        }
+                        let ua = user_agent_for_stream_url(&real_url);
+                        let tail_range = format!("bytes={head_len}-");
+                        if let Some(mut resp) =
+                            send_upstream_with_retry(&http, &real_url, ua, Some(&tail_range)).await
                         {
                             while let Ok(Some(chunk)) = resp.chunk().await {
-                                if stream.write_all(&chunk).is_err() {
+                                if write_half.write_all(&chunk).await.is_err() {
                                     break;
                                 }
                             }
                         }
-                    });
-                    return;
+                        return;
+                    }
                 }
             }
         }
     }
 
     let ua = user_agent_for_stream_url(&real_url);
-    rt.block_on(async {
-        let mut req = http.get(&real_url).header("User-Agent", ua);
-        if let Some(r) = &range_hdr {
-            req = req.header("Range", r);
-        }
-        let Ok(mut resp) = req.send().await else {
-            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
-            return;
-        };
+    let Some(mut resp) =
+        send_upstream_with_retry(&http, &real_url, ua, range_hdr.as_deref()).await
+    else {
+        let _ = write_half
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
 
-        let status = resp.status();
-        let reason = status.canonical_reason().unwrap_or("OK");
-        let mut hdrs = format!("HTTP/1.1 {} {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n", status.as_u16(), reason);
-        for name in ["content-type", "content-length", "content-range"] {
-            if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
-                hdrs.push_str(&format!("{name}: {val}\r\n"));
-            }
+    let status = resp.status();
+    let reason = status.canonical_reason().unwrap_or("OK");
+    let mut hdrs = format!(
+        "HTTP/1.1 {} {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+        status.as_u16(),
+        reason
+    );
+    for name in ["content-type", "content-length", "content-range"] {
+        if let Some(val) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
+            hdrs.push_str(&format!("{name}: {val}\r\n"));
         }
-        hdrs.push_str("\r\n");
-        if stream.write_all(hdrs.as_bytes()).is_err() {
-            return;
-        }
+    }
+    hdrs.push_str("\r\n");
+    if write_half.write_all(hdrs.as_bytes()).await.is_err() {
+        return;
+    }
+    if is_head {
+        return;
+    }
 
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if stream.write_all(&chunk).is_err() {
-                break;
-            }
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if write_half.write_all(&chunk).await.is_err() {
+            break;
         }
-    });
+    }
 }
 
 pub struct MpvPlayer {
@@ -555,10 +622,42 @@ impl Drop for MpvPlayer {
     }
 }
 
+struct RenderWake {
+    flag: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl RenderWake {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.cvar.notify_one();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        if self.flag.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(guard) = self.lock.lock() {
+            if !self.flag.load(Ordering::Acquire) {
+                let _ = self.cvar.wait_timeout(guard, timeout);
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn on_mpv_render_update(ctx: *mut c_void) {
     if !ctx.is_null() {
-        let flag = unsafe { &*(ctx as *const AtomicBool) };
-        flag.store(true, Ordering::Release);
+        let wake = unsafe { &*(ctx as *const RenderWake) };
+        wake.signal();
     }
 }
 
@@ -640,8 +739,8 @@ fn run_mpv_worker(
             return;
         }
 
-        let needs_render = Arc::new(AtomicBool::new(false));
-        let callback_ctx = Arc::as_ptr(&needs_render) as *mut c_void;
+        let render_wake = Arc::new(RenderWake::new());
+        let callback_ctx = Arc::as_ptr(&render_wake) as *mut c_void;
         mpv_render_context_set_update_callback(
             render_ctx,
             Some(on_mpv_render_update),
@@ -649,6 +748,8 @@ fn run_mpv_worker(
         );
 
         let sw_format = CString::new("bgra").unwrap();
+        let frame_byte_len = (RENDER_WIDTH * RENDER_HEIGHT * 4) as usize;
+        let mut frame_buf: Vec<u8> = vec![0u8; frame_byte_len];
         let stride: usize = (RENDER_WIDTH * 4) as usize;
         let mut size_arr: [c_int; 2] = [RENDER_WIDTH as c_int, RENDER_HEIGHT as c_int];
         let mut pending_audio_url: Option<String> = None;
@@ -813,10 +914,12 @@ fn run_mpv_worker(
                 }
             }
 
-            if needs_render.swap(false, Ordering::AcqRel) {
+            if render_wake.flag.swap(false, Ordering::AcqRel) {
                 let flags = mpv_render_context_update(render_ctx);
                 if flags != 0 {
-                    let mut buf = vec![0u8; (RENDER_WIDTH * RENDER_HEIGHT * 4) as usize];
+                    if frame_buf.len() != frame_byte_len {
+                        frame_buf.resize(frame_byte_len, 0);
+                    }
                     let mut params = [
                         mpv_render_param {
                             type_: MPV_RENDER_PARAM_SW_SIZE,
@@ -832,7 +935,7 @@ fn run_mpv_worker(
                         },
                         mpv_render_param {
                             type_: MPV_RENDER_PARAM_SW_POINTER,
-                            data: buf.as_mut_ptr() as *mut c_void,
+                            data: frame_buf.as_mut_ptr() as *mut c_void,
                         },
                         mpv_render_param {
                             type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
@@ -844,7 +947,8 @@ fn run_mpv_worker(
                         && file_loaded
                         && active_epoch == playback_epoch.load(Ordering::Acquire)
                     {
-                        if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, buf) {
+                        let raw = std::mem::replace(&mut frame_buf, Vec::with_capacity(frame_byte_len));
+                        if let Some(rgba) = RgbaImage::from_raw(RENDER_WIDTH, RENDER_HEIGHT, raw) {
                             let img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
                             if let Ok(mut g) = snapshot.lock() {
                                 g.frame = Some(img);
@@ -967,7 +1071,12 @@ fn run_mpv_worker(
                 g.speed = speed;
             }
 
-            thread::sleep(Duration::from_millis(16));
+            let wait_dur = if !file_loaded || (paused && !seeking && !paused_for_cache) {
+                Duration::from_millis(60)
+            } else {
+                Duration::from_millis(16)
+            };
+            render_wake.wait_timeout(wait_dur);
         }
 
         mpv_render_context_set_update_callback(render_ctx, None, ptr::null_mut());

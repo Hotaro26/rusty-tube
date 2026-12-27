@@ -260,36 +260,12 @@ impl Render for TrueMiniplayerView {
                             .px_2()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .justify_center()
                             .opacity(0.0)
                             .group_hover("mini-video", |s| s.opacity(1.0))
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.start_window_move();
                             })
-                            .child(
-                                div()
-                                    .id("true-miniplayer-expand-top")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded_full()
-                                    .bg(rgb(0x000000).opacity(0.65))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x000000).opacity(0.9)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.exit_to_main_window(false, window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(LucideIcon::Maximize2)
-                                            .size(px(14.))
-                                            .text_color(rgb(0xffffff)),
-                                    ),
-                            )
                             .child(
                                 div()
                                     .flex()
@@ -301,30 +277,6 @@ impl Render for TrueMiniplayerView {
                                         Icon::new(LucideIcon::GripHorizontal)
                                             .size(px(14.))
                                             .text_color(rgb(0xffffff).opacity(0.75)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("true-miniplayer-close-top")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded_full()
-                                    .bg(rgb(0x000000).opacity(0.65))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0xff0033).opacity(0.9)))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.exit_to_main_window(true, window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(LucideIcon::X)
-                                            .size(px(14.))
-                                            .text_color(rgb(0xffffff)),
                                     ),
                             ),
                     ),

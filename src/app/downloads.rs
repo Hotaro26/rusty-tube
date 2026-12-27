@@ -1016,6 +1016,13 @@ impl YouTubeApp {
         cx.notify();
     }
 
+    pub fn request_delete_download(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(item) = self.downloads.iter().find(|d| d.id == id) {
+            self.confirm_delete_download = Some((item.id.clone(), item.title.clone()));
+            cx.notify();
+        }
+    }
+
     pub fn delete_downloaded_item(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(ctrl) = self.download_controls.remove(id) {
             ctrl.cancelled.store(true, Ordering::Relaxed);
@@ -1621,7 +1628,7 @@ impl YouTubeApp {
                                                         .xsmall()
                                                         .icon(LucideIcon::Trash)
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.delete_downloaded_item(&item_del, cx);
+                                                            this.request_delete_download(&item_del, cx);
                                                         })),
                                                 ),
                                         ),

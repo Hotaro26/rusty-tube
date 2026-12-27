@@ -351,6 +351,7 @@ pub struct YouTubeApp {
     pub saved_accounts: Vec<auth::SavedAccount>,
     pub active_account_id: Option<String>,
     pub confirm_logout_account: Option<(String, String)>,
+    pub confirm_delete_download: Option<(String, String)>,
     pub login_in_progress: bool,
     pub login_error: Option<String>,
     pub is_listening: bool,
@@ -862,6 +863,7 @@ impl YouTubeApp {
             saved_accounts: accounts_store.accounts,
             active_account_id: accounts_store.active_id,
             confirm_logout_account: None,
+            confirm_delete_download: None,
             login_in_progress: false,
             login_error: None,
             is_listening: false,
@@ -4292,6 +4294,15 @@ impl YouTubeApp {
         if self.show_save_playlist_modal {
             if key == "escape" {
                 self.show_save_playlist_modal = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.confirm_delete_download.is_some() {
+            if key == "escape" {
+                self.confirm_delete_download = None;
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
@@ -7886,7 +7897,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.video_context_menu = None;
-                                    this.delete_downloaded_item(&del_id, cx);
+                                    this.request_delete_download(&del_id, cx);
                                 }))
                                 .child(
                                     Icon::new(LucideIcon::Trash)
@@ -11365,6 +11376,84 @@ impl Render for YouTubeApp {
                     }
                 },
             )
+            .when_some(self.confirm_delete_download.clone(), |this, (dl_id, dl_title)| {
+                let id_confirm = dl_id;
+                this.child(
+                    div()
+                        .id("delete-download-confirm-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x000000).opacity(0.55))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_delete_download = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("delete-download-confirm-dialog")
+                                .w(px(380.))
+                                .p_5()
+                                .rounded(px(16.))
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .shadow_xl()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child("Delete downloaded video?"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "\"{dl_title}\" will be permanently removed from your downloads and deleted from disk."
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            Button::new("cancel-delete-dl-btn")
+                                                .outline()
+                                                .small()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_download = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("confirm-delete-dl-btn")
+                                                .danger()
+                                                .small()
+                                                .icon(LucideIcon::Trash)
+                                                .label("Delete")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_delete_download = None;
+                                                    this.delete_downloaded_item(&id_confirm, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.confirm_logout_account.clone(), |this, (acc_id, acc_name)| {
                 let id_confirm = acc_id;
                 this.child(
