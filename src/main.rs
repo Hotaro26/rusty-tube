@@ -192,6 +192,12 @@ pub fn open_or_activate_main_window(cx: &mut gpui_kit::App) {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::args().any(|a| a == "--login-webview") {
+        let fresh = std::env::args().any(|a| a == "--fresh");
+        std::process::exit(auth::run_macos_login_webview(fresh));
+    }
+
     if tray::try_activate_existing_instance() {
         return;
     }

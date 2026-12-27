@@ -858,7 +858,9 @@ fn run_mpv_worker(
         }
 
         set_opt(mpv, "vo", "libmpv");
-        set_opt(mpv, "ao", "pipewire,pulse,alsa,auto");
+        if let Some(ao) = default_mpv_audio_output() {
+            set_opt(mpv, "ao", ao);
+        }
         set_opt(mpv, "profile", "fast");
         set_opt(mpv, "hwdec", "auto-copy");
         set_opt(mpv, "framedrop", "vo");
@@ -1638,5 +1640,31 @@ mod tests {
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn mpv_audio_output_avoids_literal_auto_and_linux_drivers_on_non_linux() {
+        let ao = default_mpv_audio_output();
+        if cfg!(target_os = "linux") {
+            assert_eq!(ao, Some("pipewire,pulse,alsa"));
+        } else {
+            assert_eq!(ao, None);
+        }
+        if let Some(val) = ao {
+            assert!(!val.split(',').any(|d| d == "auto"));
+        }
+    }
+}
+
+/// Returns explicit `ao` driver preference for platforms that need one (Linux),
+/// or `None` on macOS/Windows so libmpv uses its native default probe (`coreaudio`, `wasapi`, etc.).
+fn default_mpv_audio_output() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        Some("pipewire,pulse,alsa")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }

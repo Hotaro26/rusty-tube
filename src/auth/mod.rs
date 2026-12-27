@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
+#[cfg(not(target_os = "macos"))]
 const LOGIN_WEBVIEW_PY: &str = r#"
 import sys
 import gi
@@ -387,36 +388,45 @@ pub fn remove_saved_account(id: &str) -> (AccountsStore, Option<SavedAccount>) {
     (store, active)
 }
 
-pub fn launch_webview_login_blocking(fresh: bool) -> Result<(String, Option<String>)> {
-    let mut cmd = Command::new("python3");
-    cmd.arg("-c").arg(LOGIN_WEBVIEW_PY);
-    if fresh {
-        cmd.arg("--fresh");
-    }
-    let output = cmd
-        .output()
-        .context("Failed to launch WebKit2 login window (requires python3 + PyGObject WebKit2)")?;
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn rustytube_macos_login_webview(fresh: i32) -> i32;
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+/// Runs the native macOS `WKWebView` sign-in window on the current process main thread.
+#[cfg(target_os = "macos")]
+pub fn run_macos_login_webview(fresh: bool) -> i32 {
+    unsafe { rustytube_macos_login_webview(if fresh { 1 } else { 0 }) }
+}
+
+fn parse_login_lines(stdout: &str) -> (Option<String>, Option<String>) {
     let mut avatar_url = None;
     let mut cookie_str = None;
     for line in stdout.lines() {
         if let Some(av) = line.strip_prefix("AVATAR:") {
             let trimmed = av.trim();
             if !trimmed.is_empty() {
-                let _ = save_avatar(trimmed);
                 avatar_url = Some(trimmed.to_string());
             }
         } else if let Some(cookies) = line.strip_prefix("COOKIES:") {
             let trimmed = cookies.trim();
             if !trimmed.is_empty() {
-                save_cookie(trimmed)?;
                 cookie_str = Some(trimmed.to_string());
             }
         }
     }
+    (cookie_str, avatar_url)
+}
+
+fn parse_login_output(output: &std::process::Output) -> Result<(String, Option<String>)> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (cookie_str, avatar_url) = parse_login_lines(&stdout);
+    if let Some(av) = &avatar_url {
+        let _ = save_avatar(av);
+    }
 
     if let Some(c) = cookie_str {
+        save_cookie(&c)?;
         return Ok((c, avatar_url));
     }
 
@@ -426,4 +436,50 @@ pub fn launch_webview_login_blocking(fresh: bool) -> Result<(String, Option<Stri
     }
 
     bail!("Login cancelled or no YouTube session cookies captured")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_login_lines;
+
+    #[test]
+    fn parses_avatar_and_cookies_stdout_lines() {
+        let out = "AVATAR:https://yt3.ggpht.com/a/test.jpg\nCOOKIES:SID=abc; SAPISID=xyz\n";
+        let (cookies, avatar) = parse_login_lines(out);
+        assert_eq!(cookies.as_deref(), Some("SID=abc; SAPISID=xyz"));
+        assert_eq!(avatar.as_deref(), Some("https://yt3.ggpht.com/a/test.jpg"));
+
+        let (none_c, none_a) = parse_login_lines("AVATAR:   \nCOOKIES:\n");
+        assert!(none_c.is_none());
+        assert!(none_a.is_none());
+    }
+}
+
+pub fn launch_webview_login_blocking(fresh: bool) -> Result<(String, Option<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().context("Failed to locate RustyTube executable")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--login-webview");
+        if fresh {
+            cmd.arg("--fresh");
+        }
+        let output = cmd
+            .output()
+            .context("Failed to launch native macOS WebKit login window")?;
+        return parse_login_output(&output);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c").arg(LOGIN_WEBVIEW_PY);
+        if fresh {
+            cmd.arg("--fresh");
+        }
+        let output = cmd
+            .output()
+            .context("Failed to launch WebKit2 login window (requires python3 + PyGObject WebKit2)")?;
+        parse_login_output(&output)
+    }
 }
