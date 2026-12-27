@@ -10,6 +10,7 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::Focusable as _;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Bounds, Context, Corners, Hsla,
@@ -2352,16 +2353,20 @@ impl YouTubeApp {
                                         ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().foreground)
-                                    .child(if detail.description.is_empty() {
-                                        "No description available.".to_string()
-                                    } else {
-                                        detail.description.clone()
-                                    }),
-                            )
+                            .child({
+                                let desc_text = if detail.description.is_empty() {
+                                    "No description available."
+                                } else {
+                                    detail.description.as_str()
+                                };
+                                render_player_rich_text(
+                                    SharedString::from("watch-description-text"),
+                                    desc_text,
+                                    self.selectable_player_text,
+                                    false,
+                                    cx,
+                                )
+                            })
                             .child(
                                 div().flex().justify_start().child(
                                     Button::new("toggle-description")
@@ -2698,12 +2703,13 @@ impl YouTubeApp {
                                                     },
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(cx.theme().foreground)
-                                                .child(comment.text.clone()),
-                                        )
+                                        .child(render_player_rich_text(
+                                            SharedString::from(format!("comment-text-{c_id}")),
+                                            &comment.text,
+                                            self.selectable_player_text,
+                                            false,
+                                            cx,
+                                        ))
                                         .child(
                                             div()
                                                 .flex()
@@ -3015,12 +3021,15 @@ impl YouTubeApp {
                                                                         },
                                                                     ),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(cx.theme().foreground)
-                                                                    .child(rep.text.clone()),
-                                                            )
+                                                            .child(render_player_rich_text(
+                                                                SharedString::from(format!(
+                                                                    "reply-text-{r_id}"
+                                                                )),
+                                                                &rep.text,
+                                                                self.selectable_player_text,
+                                                                true,
+                                                                cx,
+                                                            ))
                                                             .child(
                                                                 div()
                                                                     .id(SharedString::from(format!(
@@ -3823,9 +3832,100 @@ pub(crate) fn format_compact_views(raw: &str) -> String {
     }
 }
 
+fn trim_url_trailing_punct(raw: &str) -> (&str, &str) {
+    let mut end = raw.len();
+    while end > 0 {
+        let ch = raw[..end].chars().next_back().unwrap();
+        let should_trim = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' => true,
+            ')' => {
+                let slice = &raw[..end];
+                slice.matches('(').count() < slice.matches(')').count()
+            }
+            ']' => {
+                let slice = &raw[..end];
+                slice.matches('[').count() < slice.matches(']').count()
+            }
+            _ => false,
+        };
+        if should_trim {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (&raw[..end], &raw[end..])
+}
+
+/// Converts plain YouTube description/comment text to Markdown with preserved line breaks
+/// and clickable `http://` / `https://` links.
+pub fn format_player_text_markdown(raw: &str) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed_start = line.trim_start();
+        let mut processed = String::with_capacity(line.len() + 16);
+        let line_src = if trimmed_start.starts_with('#') {
+            let lead_len = line.len() - trimmed_start.len();
+            format!("{}\\{}", &line[..lead_len], trimmed_start)
+        } else {
+            line.to_string()
+        };
+
+        let mut rest = line_src.as_str();
+        while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+            // Find earliest scheme occurrence
+            let pos = match (rest.find("https://"), rest.find("http://")) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => pos,
+            };
+            processed.push_str(&rest[..pos]);
+            let after = &rest[pos..];
+            let token_end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
+                .unwrap_or(after.len());
+            let token = &after[..token_end];
+            let (url, trailing) = trim_url_trailing_punct(token);
+            if url.len() > "https://".len() || (url.starts_with("http://") && url.len() > "http://".len()) {
+                processed.push('[');
+                processed.push_str(url);
+                processed.push_str("](");
+                processed.push_str(url);
+                processed.push(')');
+                processed.push_str(trailing);
+            } else {
+                processed.push_str(token);
+            }
+            rest = &after[token_end..];
+        }
+        processed.push_str(rest);
+        out_lines.push(processed);
+    }
+    out_lines.join("  \n")
+}
+
+fn render_player_rich_text(
+    id: SharedString,
+    raw: &str,
+    selectable: bool,
+    is_small: bool,
+    cx: &gpui_kit::App,
+) -> AnyElement {
+    let md = format_player_text_markdown(raw);
+    div()
+        .w_full()
+        .min_w_0()
+        .when(is_small, |d| d.text_xs())
+        .when(!is_small, |d| d.text_sm())
+        .text_color(cx.theme().foreground)
+        .child(TextView::markdown(id, md).selectable(selectable))
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{format_compact_views, parse_video_chapters};
+    use super::{format_compact_views, format_player_text_markdown, parse_video_chapters};
 
     #[test]
     fn formats_compact_view_counts() {
@@ -3849,6 +3949,16 @@ mod tests {
                 (130.0, "Middle".to_string()),
                 (5025.0, "Finale".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn formats_player_text_with_clickable_links_and_breaks() {
+        let raw = "Check https://example.com/docs?a=1.\n#rust (see https://en.wikipedia.org/wiki/Rust_(programming_language))!";
+        let md = format_player_text_markdown(raw);
+        assert_eq!(
+            md,
+            "Check [https://example.com/docs?a=1](https://example.com/docs?a=1).  \n\\#rust (see [https://en.wikipedia.org/wiki/Rust_(programming_language)](https://en.wikipedia.org/wiki/Rust_(programming_language)))!"
         );
     }
 }

@@ -289,6 +289,7 @@ pub struct YouTubeApp {
     pub use_ytdlp_downloads: bool,
     pub ytdlp_status: String,
     pub home_feed_cache_enabled: bool,
+    pub selectable_player_text: bool,
     pub cache_size_bytes: u64,
     hover_prefetch_task: Option<Task<()>>,
     pub video_context_menu: Option<VideoContextMenu>,
@@ -800,6 +801,7 @@ impl YouTubeApp {
             use_ytdlp_downloads: load_saved_bool("use_ytdlp_downloads", false),
             ytdlp_status: "Checking...".to_string(),
             home_feed_cache_enabled: load_saved_bool("home_feed_cache_enabled", true),
+            selectable_player_text: load_saved_bool("selectable_player_text", false),
             cache_size_bytes: 0,
             hover_prefetch_task: None,
             video_context_menu: None,
@@ -9189,6 +9191,29 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value("bottom"),
                                 )
                                 .description("Choose where live subtitles appear on the video player."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Selectable Text (Description & Comments)",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).selectable_player_text
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("selectable_player_text", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.selectable_player_text = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Allow selecting and copying text in video descriptions, comments, and replies."),
                             ),
                     )
                     .group(
@@ -9338,6 +9363,29 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .default_value("bottom"),
                                 )
                                 .description("Choose where live subtitles appear on the video player."),
+                            )
+                            .item(
+                                SettingItem::new(
+                                    "Selectable Text (Description & Comments)",
+                                    SettingField::switch(
+                                        {
+                                            let r = app_entity.clone();
+                                            move |cx| r.read(cx).selectable_player_text
+                                        },
+                                        {
+                                            let w = app_entity.clone();
+                                            move |val, cx| {
+                                                save_bool_setting("selectable_player_text", val);
+                                                w.update(cx, |this, cx| {
+                                                    this.selectable_player_text = val;
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .default_value(false),
+                                )
+                                .description("Allow selecting and copying text in video descriptions, comments, and replies."),
                             ),
                     )
                     .group(
