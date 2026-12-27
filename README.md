@@ -232,6 +232,7 @@ You can support RustyTube development through [buy me a coffee](https://buymeaco
   <img src="https://github.com/user-attachments/assets/f62638ee-9ad9-42c6-b275-a620b4cabe25" width="128" />
 </a>
 
+<!--
 ## Star History
 
 <p align="center">
@@ -243,3 +244,4 @@ You can support RustyTube development through [buy me a coffee](https://buymeaco
     </picture>
   </a>
 </p>
+-->
