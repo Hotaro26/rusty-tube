@@ -22,7 +22,8 @@
   <a href="#core-capabilities">Capabilities</a> &bull;
   <a href="#get-started">Get Started</a> &bull;
   <a href="#keyboard--gesture-shortcuts">Shortcuts</a> &bull;
-  <a href="#technical-specifications">Specifications</a>
+  <a href="#technical-specifications">Specifications</a> &bull;
+  <a href="#acknowledgments">Acknowledgments</a>
 </p>
 
 ---
@@ -221,6 +222,17 @@ src/
 | **Media Playback** | `libmpv` (`libmpv-sys`) | Software BGRA render context, HLS live manifests, `audio-add` synchronization |
 | **Authentication** | WebKit2GTK | In-app cookie capture, multi-account switching, local avatar caching |
 | **Distribution** | GitHub Actions | Automated `.deb`, `.tar.gz`, Windows `.zip`, and macOS `.app` `.zip` releases |
+
+---
+
+## Acknowledgments
+
+* **gpui-kit & GPUI** &mdash; Native GPU UI framework &amp; component library
+* **Sonora (`sonorahq/gpui`)** &mdash; Backdrop blur shader, swipe cue &amp; motion design
+* **innertube-rs** &mdash; YouTube InnerTube API &amp; stream extraction
+* **libmpv &amp; FFmpeg** &mdash; Hardware video/audio decoding &amp; stream muxing
+* **whisper-rs &amp; whisper.cpp** &mdash; Offline on-device voice search transcription
+* **Raihna** &mdash; Testing RustyTube on macOS and reporting bugs
 
 ---
 
