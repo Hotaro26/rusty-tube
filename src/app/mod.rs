@@ -58,10 +58,6 @@ pub fn set_force_quit_requested(force: bool) {
     FORCE_QUIT_REQUESTED.store(force, Ordering::Relaxed);
 }
 
-pub fn minimize_to_tray_enabled() -> bool {
-    MINIMIZE_TO_TRAY_ENABLED.load(Ordering::Relaxed)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
     Home,
@@ -85,6 +81,7 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
     pub release_url: String,
+    #[allow(dead_code)]
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub has_update: bool,
@@ -92,6 +89,7 @@ pub struct UpdateInfo {
 
 #[derive(Clone, Debug)]
 pub struct GitHubProfile {
+    #[allow(dead_code)]
     pub login: String,
     pub name: Option<String>,
     pub avatar_url: Option<String>,
@@ -174,6 +172,7 @@ pub struct YouTubeApp {
     pub search_input: Entity<InputState>,
     pub quick_search_input: Entity<InputState>,
     pub seek_slider: Entity<SliderState>,
+    #[allow(dead_code)]
     pub volume_slider: Entity<SliderState>,
 
     pub show_quick_search: bool,
@@ -288,6 +287,7 @@ pub struct YouTubeApp {
     pub resizing_downloads_split: bool,
     pub use_ytdlp_downloads: bool,
     pub ytdlp_status: String,
+    pub ytdlp_installing: bool,
     pub home_feed_cache_enabled: bool,
     pub selectable_player_text: bool,
     pub cache_size_bytes: u64,
@@ -800,6 +800,7 @@ impl YouTubeApp {
             resizing_downloads_split: false,
             use_ytdlp_downloads: load_saved_bool("use_ytdlp_downloads", false),
             ytdlp_status: "Checking...".to_string(),
+            ytdlp_installing: false,
             home_feed_cache_enabled: load_saved_bool("home_feed_cache_enabled", true),
             selectable_player_text: load_saved_bool("selectable_player_text", false),
             cache_size_bytes: 0,
@@ -2341,6 +2342,7 @@ impl YouTubeApp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn activate_miniplayer(&mut self, cx: &mut Context<Self>) {
         if matches!(self.route, Route::Watch(_)) {
             self.stop_player_if_away();
@@ -2390,13 +2392,29 @@ impl YouTubeApp {
             self.true_miniplayer_window = None;
         }
 
-        let mini_size = gpui_kit::Size::new(px(384.0), px(264.0));
+        let saved_w = load_saved_f32("miniplayer_win_w", 384.0).clamp(280.0, 960.0);
+        let saved_h = load_saved_f32("miniplayer_win_h", 264.0).clamp(200.0, 720.0);
+        let saved_x = load_saved_f32("miniplayer_win_x", -1.0);
+        let saved_y = load_saved_f32("miniplayer_win_y", -1.0);
+        let mini_size = gpui_kit::Size::new(px(saved_w), px(saved_h));
         let bounds = if let Some(display) = window.display(cx) {
             let db = display.bounds();
-            let margin = px(24.0);
-            let x = (db.origin.x + db.size.width - mini_size.width - margin).max(db.origin.x);
-            let y = (db.origin.y + db.size.height - mini_size.height - margin - px(32.0))
-                .max(db.origin.y);
+            let x = if saved_x >= 0.0 {
+                px(saved_x).clamp(
+                    db.origin.x,
+                    (db.origin.x + db.size.width - mini_size.width).max(db.origin.x),
+                )
+            } else {
+                (db.origin.x + db.size.width - mini_size.width - px(24.0)).max(db.origin.x)
+            };
+            let y = if saved_y >= 0.0 {
+                px(saved_y).clamp(
+                    db.origin.y,
+                    (db.origin.y + db.size.height - mini_size.height).max(db.origin.y),
+                )
+            } else {
+                (db.origin.y + db.size.height - mini_size.height - px(56.0)).max(db.origin.y)
+            };
             gpui_kit::Bounds::new(point(x, y), mini_size)
         } else {
             gpui_kit::Bounds::centered(None, mini_size, cx)
@@ -3573,6 +3591,34 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn install_or_update_ytdlp(&mut self, cx: &mut Context<Self>) {
+        if self.ytdlp_installing {
+            return;
+        }
+        self.ytdlp_installing = true;
+        cx.notify();
+        let yt = self.yt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.install_or_update_ytdlp_blocking() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.ytdlp_installing = false;
+                match res {
+                    Ok(status) => {
+                        app.ytdlp_status = status;
+                        app.show_toast("yt-dlp installed / updated", cx);
+                    }
+                    Err(e) => {
+                        app.show_toast(format!("yt-dlp update failed: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn build_diagnostics_report(&self) -> String {
         let logs = crate::captured_logs();
         format!(
@@ -4502,7 +4548,10 @@ impl YouTubeApp {
     pub fn refresh_cache_size(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let bytes = cx
-                .background_spawn(async move { compute_app_cache_size_bytes() })
+                .background_spawn(async move {
+                    trim_disk_cache_if_needed(200 * 1024 * 1024, 160 * 1024 * 1024);
+                    compute_app_cache_size_bytes()
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.cache_size_bytes = bytes;
@@ -10777,19 +10826,49 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                                         .child(status),
                                                 ),
                                         )
-                                        .child(
-                                            Button::new("refresh-ytdlp-status-btn")
-                                                .rounded_full()
-                                                .small()
-                                                .outline()
-                                                .icon(LucideIcon::RefreshCw)
-                                                .label("Recheck")
-                                                .on_click(move |_, _, cx| {
-                                                    refresh_app.update(cx, |this, cx| {
-                                                        this.refresh_ytdlp_status(cx);
-                                                    });
-                                                }),
-                                        )
+                                        .child({
+                                            let install_app = ytdlp_app.clone();
+                                            let installing = ytdlp_app.read(cx).ytdlp_installing;
+                                            let action_label = if installing {
+                                                "Working..."
+                                            } else if installed {
+                                                "Update"
+                                            } else {
+                                                "Install"
+                                            };
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("install-ytdlp-btn")
+                                                        .rounded_full()
+                                                        .small()
+                                                        .primary()
+                                                        .disabled(installing)
+                                                        .icon(LucideIcon::Download)
+                                                        .label(action_label)
+                                                        .on_click(move |_, _, cx| {
+                                                            install_app.update(cx, |this, cx| {
+                                                                this.install_or_update_ytdlp(cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .child(
+                                                    Button::new("refresh-ytdlp-status-btn")
+                                                        .rounded_full()
+                                                        .small()
+                                                        .outline()
+                                                        .icon(LucideIcon::RefreshCw)
+                                                        .label("Recheck")
+                                                        .on_click(move |_, _, cx| {
+                                                            refresh_app.update(cx, |this, cx| {
+                                                                this.refresh_ytdlp_status(cx);
+                                                            });
+                                                        }),
+                                                )
+                                        })
                                 }
                             }))
                             .item(SettingItem::render({
@@ -11771,6 +11850,54 @@ pub(crate) fn save_bool_setting(key: &str, value: bool) {
     obj.insert(key.to_string(), serde_json::Value::Bool(value));
     if let Ok(json) = serde_json::to_string_pretty(&serde_json::Value::Object(obj)) {
         let _ = std::fs::write(path, json);
+    }
+}
+
+pub(crate) fn save_true_miniplayer_bounds(window: &Window) {
+    let b = window.bounds();
+    let x: f32 = b.origin.x.into();
+    let y: f32 = b.origin.y.into();
+    let w: f32 = b.size.width.into();
+    let h: f32 = b.size.height.into();
+    if w >= 200.0 && h >= 150.0 {
+        save_f32_setting("miniplayer_win_x", x);
+        save_f32_setting("miniplayer_win_y", y);
+        save_f32_setting("miniplayer_win_w", w);
+        save_f32_setting("miniplayer_win_h", h);
+    }
+}
+
+fn trim_disk_cache_if_needed(max_bytes: u64, target_bytes: u64) {
+    let Some(base) = settings_file_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) else {
+        return;
+    };
+    let mut entries_list: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for dir_name in ["thumb_cache", "channel_thumbs", "playlist_thumbs"] {
+        if let Ok(entries) = std::fs::read_dir(base.join(dir_name)) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        let len = meta.len();
+                        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        total += len;
+                        entries_list.push((mtime, len, entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    entries_list.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in entries_list {
+        if total <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
     }
 }
 

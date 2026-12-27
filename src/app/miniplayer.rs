@@ -41,6 +41,7 @@ impl TrueMiniplayerView {
                 was_open
             });
             if should_reopen {
+                crate::app::save_true_miniplayer_bounds(mini_win);
                 let mini_handle = mini_win.window_handle();
                 crate::open_or_activate_main_window_then(cx, move |cx| {
                     let _ = mini_handle.update(cx, |_, w, _| {
@@ -96,6 +97,7 @@ impl TrueMiniplayerView {
     }
 
     fn exit_to_main_window(&self, pause: bool, window: &mut Window, cx: &mut Context<Self>) {
+        crate::app::save_true_miniplayer_bounds(window);
         self.app.update(cx, |app, cx| {
             app.prepare_return_from_true_miniplayer(pause, cx);
         });

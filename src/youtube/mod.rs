@@ -60,6 +60,7 @@ pub struct CommentItem {
     pub text: String,
     pub published_time: Option<String>,
     pub like_count: Option<String>,
+    #[allow(dead_code)]
     pub is_pinned: bool,
     pub reply_count: u64,
     pub reply_continuation_token: Option<String>,
@@ -75,6 +76,7 @@ pub struct HomeData {
 
 #[derive(Debug, Clone)]
 pub struct NotificationItem {
+    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub sent_time: Option<String>,
@@ -206,6 +208,7 @@ pub struct YouTubeService {
     skip_comments_fetch: Arc<std::sync::atomic::AtomicBool>,
     skip_up_next_fetch: Arc<std::sync::atomic::AtomicBool>,
     stream_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<StreamOption>, Option<String>)>>>,
+    watch_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, WatchData)>>>,
     last_working_client: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
@@ -257,6 +260,7 @@ impl YouTubeService {
             skip_comments_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             skip_up_next_fetch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            watch_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_working_client: Arc::new(std::sync::Mutex::new(None)),
         })
     }
@@ -265,6 +269,79 @@ impl YouTubeService {
         if let Ok(mut guard) = self.stream_cache.lock() {
             guard.clear();
         }
+        if let Ok(mut guard) = self.watch_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn get_cached_watch(
+        cache: &std::sync::Mutex<HashMap<String, (std::time::Instant, WatchData)>>,
+        video_id: &str,
+    ) -> Option<WatchData> {
+        let mut guard = cache.lock().ok()?;
+        if let Some((ts, data)) = guard.get(video_id) {
+            if ts.elapsed() < std::time::Duration::from_secs(480) {
+                return Some(data.clone());
+            }
+            guard.remove(video_id);
+        }
+        None
+    }
+
+    fn put_cached_watch(
+        cache: &std::sync::Mutex<HashMap<String, (std::time::Instant, WatchData)>>,
+        video_id: String,
+        data: &WatchData,
+    ) {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 16 {
+                guard.retain(|_, (ts, _)| ts.elapsed() < std::time::Duration::from_secs(480));
+            }
+            guard.insert(video_id, (std::time::Instant::now(), data.clone()));
+        }
+    }
+
+    pub fn install_or_update_ytdlp_blocking(&self) -> Result<String> {
+        let http = self.http.clone();
+        self.runtime.block_on(async move {
+            let asset_name = if cfg!(target_os = "windows") {
+                "yt-dlp.exe"
+            } else if cfg!(target_os = "macos") {
+                "yt-dlp_macos"
+            } else {
+                "yt-dlp_linux"
+            };
+            let target_path = if let Some(existing) = find_ytdlp_binary() {
+                let writable = existing
+                    .parent()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .is_some_and(|m| !m.permissions().readonly());
+                if writable && !existing.starts_with("/usr/") {
+                    existing
+                } else {
+                    default_user_ytdlp_path()?
+                }
+            } else {
+                default_user_ytdlp_path()?
+            };
+            if let Some(parent) = target_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let url = format!(
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset_name}"
+            );
+            let resp = http.get(&url).send().await?.error_for_status()?;
+            let bytes = resp.bytes().await?;
+            std::fs::write(&target_path, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&target_path)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&target_path, perms)?;
+            }
+            Ok(ytdlp_status_string())
+        })
     }
 
     fn get_cached_streams(
@@ -859,6 +936,7 @@ impl YouTubeService {
         })
     }
 
+    #[allow(dead_code)]
     pub fn fetch_channel_avatar_blocking(
         &self,
         channel_id: String,
@@ -935,6 +1013,7 @@ impl YouTubeService {
         })
     }
 
+    #[allow(dead_code)]
     pub fn fetch_trending_blocking(&self) -> Result<Vec<VideoSummary>> {
         let client_lock = self.client.clone();
         let cookie_lock = self.cookie.clone();
@@ -1360,20 +1439,26 @@ impl YouTubeService {
     }
 
     pub fn load_watch_blocking(&self, video_id: String) -> Result<WatchData> {
-        let cached_streams = Self::get_cached_streams(&self.stream_cache, &video_id);
-        let client_lock = self.client.clone();
-        let anon_lock = self.anon_client.clone();
-        let cookie_lock = self.cookie.clone();
-        let stream_cache = self.stream_cache.clone();
-        let last_client_lock = self.last_working_client.clone();
-        let sync_history = self
-            .sync_watch_history
-            .load(std::sync::atomic::Ordering::Relaxed);
         let skip_comments = self
             .skip_comments_fetch
             .load(std::sync::atomic::Ordering::Relaxed);
         let skip_up_next = self
             .skip_up_next_fetch
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if !skip_comments && !skip_up_next {
+            if let Some(cached) = Self::get_cached_watch(&self.watch_cache, &video_id) {
+                return Ok(cached);
+            }
+        }
+        let cached_streams = Self::get_cached_streams(&self.stream_cache, &video_id);
+        let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
+        let cookie_lock = self.cookie.clone();
+        let stream_cache = self.stream_cache.clone();
+        let watch_cache = self.watch_cache.clone();
+        let last_client_lock = self.last_working_client.clone();
+        let sync_history = self
+            .sync_watch_history
             .load(std::sync::atomic::Ordering::Relaxed);
         let has_cached_streams = cached_streams.is_some();
         self.runtime.block_on(async move {
@@ -1947,9 +2032,9 @@ impl YouTubeService {
                 }
             }
 
-            Ok(WatchData {
+            let data = WatchData {
                 detail: VideoDetail {
-                    video_id,
+                    video_id: video_id.clone(),
                     title,
                     author,
                     channel_id,
@@ -1972,7 +2057,11 @@ impl YouTubeService {
                 chapters: Vec::new(),
                 watchtime_url,
                 playback_cpn,
-            })
+            };
+            if !skip_comments && !skip_up_next {
+                Self::put_cached_watch(&watch_cache, video_id, &data);
+            }
+            Ok(data)
         })
     }
 
@@ -2523,6 +2612,7 @@ impl YouTubeService {
         })
     }
 
+    #[allow(dead_code)]
     pub fn fetch_image_blocking(&self, url: String) -> Result<Arc<RenderImage>> {
         self.fetch_image_with_color_blocking(url).map(|(img, _)| img)
     }
@@ -3346,6 +3436,23 @@ fn parse_comments_page(
         })
         .collect();
     (items, c.total_comments_text)
+}
+
+fn default_user_ytdlp_path() -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA not set"))?;
+        return Ok(base.join("RustyTube").join("yt-dlp.exe"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("HOME not set"))?;
+        Ok(home.join(".local").join("bin").join("yt-dlp"))
+    }
 }
 
 pub fn find_ytdlp_binary() -> Option<std::path::PathBuf> {

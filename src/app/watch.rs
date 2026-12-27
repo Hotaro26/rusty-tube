@@ -2399,6 +2399,7 @@ impl YouTubeApp {
                                         desc_text,
                                         self.selectable_player_text,
                                         false,
+                                        self.player.clone(),
                                         cx,
                                     )
                                 })
@@ -2760,6 +2761,7 @@ impl YouTubeApp {
                                             &comment.text,
                                             self.selectable_player_text,
                                             false,
+                                            self.player.clone(),
                                             cx,
                                         ))
                                         .child(
@@ -3080,6 +3082,7 @@ impl YouTubeApp {
                                                                 &rep.text,
                                                                 self.selectable_player_text,
                                                                 true,
+                                                                self.player.clone(),
                                                                 cx,
                                                             ))
                                                             .child(
@@ -3909,8 +3912,66 @@ fn trim_url_trailing_punct(raw: &str) -> (&str, &str) {
     (&raw[..end], &raw[end..])
 }
 
-/// Converts plain YouTube description/comment text to Markdown with preserved line breaks
-/// and clickable `http://` / `https://` links.
+fn parse_standalone_timestamp(token: &str) -> Option<(u64, &str, &str)> {
+    let trimmed_end = token.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?' | ')' | ']'));
+    let trailing = &token[trimmed_end.len()..];
+    let core = trimmed_end.trim_start_matches('(').trim_start_matches('[');
+    let leading = &trimmed_end[..trimmed_end.len() - core.len()];
+    let parts: Vec<&str> = core.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    if parts.iter().any(|p| p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let nums: Vec<u64> = parts.iter().filter_map(|p| p.parse::<u64>().ok()).collect();
+    if nums.len() != parts.len() {
+        return None;
+    }
+    let secs = match nums.as_slice() {
+        [m, s] if *s < 60 => m * 60 + s,
+        [h, m, s] if *m < 60 && *s < 60 => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some((secs, leading, trailing))
+}
+
+fn linkify_plain_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut idx = 0usize;
+    let bytes = segment.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            out.push_str(&segment[start..idx]);
+        } else {
+            let start = idx;
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            let token = &segment[start..idx];
+            if let Some((secs, leading, trailing)) = parse_standalone_timestamp(token) {
+                let ts = &token[leading.len()..token.len() - trailing.len()];
+                out.push_str(leading);
+                out.push('[');
+                out.push_str(ts);
+                out.push_str("](rustytube://seek/");
+                out.push_str(&secs.to_string());
+                out.push(')');
+                out.push_str(trailing);
+            } else {
+                out.push_str(token);
+            }
+        }
+    }
+    out
+}
+
+/// Converts plain YouTube description/comment text to Markdown with preserved line breaks,
+/// clickable `http://` / `https://` links, and clickable timestamps (`1:23`).
 pub fn format_player_text_markdown(raw: &str) -> String {
     let mut out_lines: Vec<String> = Vec::new();
     for line in raw.lines() {
@@ -3925,14 +3986,13 @@ pub fn format_player_text_markdown(raw: &str) -> String {
 
         let mut rest = line_src.as_str();
         while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
-            // Find earliest scheme occurrence
             let pos = match (rest.find("https://"), rest.find("http://")) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) => a,
                 (None, Some(b)) => b,
                 (None, None) => pos,
             };
-            processed.push_str(&rest[..pos]);
+            processed.push_str(&linkify_plain_segment(&rest[..pos]));
             let after = &rest[pos..];
             let token_end = after
                 .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>'))
@@ -3951,7 +4011,7 @@ pub fn format_player_text_markdown(raw: &str) -> String {
             }
             rest = &after[token_end..];
         }
-        processed.push_str(rest);
+        processed.push_str(&linkify_plain_segment(rest));
         out_lines.push(processed);
     }
     out_lines.join("  \n")
@@ -3962,6 +4022,7 @@ fn render_player_rich_text(
     raw: &str,
     selectable: bool,
     is_small: bool,
+    player: std::sync::Arc<crate::player::MpvPlayer>,
     cx: &gpui_kit::App,
 ) -> AnyElement {
     let md = format_player_text_markdown(raw);
@@ -3971,7 +4032,19 @@ fn render_player_rich_text(
         .when(is_small, |d| d.text_xs())
         .when(!is_small, |d| d.text_sm())
         .text_color(cx.theme().foreground)
-        .child(TextView::markdown(id, md).selectable(selectable))
+        .child(
+            TextView::markdown(id, md)
+                .selectable(selectable)
+                .on_link_click(move |url, _, _, cx| {
+                    if let Some(secs_str) = url.strip_prefix("rustytube://seek/") {
+                        if let Ok(secs) = secs_str.parse::<f64>() {
+                            player.seek(secs);
+                        }
+                    } else {
+                        cx.open_url(url);
+                    }
+                }),
+        )
         .into_any_element()
 }
 
@@ -4006,11 +4079,11 @@ mod tests {
 
     #[test]
     fn formats_player_text_with_clickable_links_and_breaks() {
-        let raw = "Check https://example.com/docs?a=1.\n#rust (see https://en.wikipedia.org/wiki/Rust_(programming_language))!";
+        let raw = "Check https://example.com/docs?a=1.\n#rust (see https://en.wikipedia.org/wiki/Rust_(programming_language))!\nJump to 1:23 or (1:02:45) and not https://example.com/1:23.";
         let md = format_player_text_markdown(raw);
         assert_eq!(
             md,
-            "Check [https://example.com/docs?a=1](https://example.com/docs?a=1).  \n\\#rust (see [https://en.wikipedia.org/wiki/Rust_(programming_language)](https://en.wikipedia.org/wiki/Rust_(programming_language)))!"
+            "Check [https://example.com/docs?a=1](https://example.com/docs?a=1).  \n\\#rust (see [https://en.wikipedia.org/wiki/Rust_(programming_language)](https://en.wikipedia.org/wiki/Rust_(programming_language)))!  \nJump to [1:23](rustytube://seek/83) or ([1:02:45](rustytube://seek/3765)) and not [https://example.com/1:23](https://example.com/1:23)."
         );
     }
 }

@@ -73,7 +73,6 @@ enum PlayerCommand {
         audio_url: Option<String>,
         seek_secs: Option<f64>,
     },
-    TogglePlay,
     SetPaused(bool),
     Seek(f64),
     SetVolume(f64),
@@ -381,10 +380,6 @@ pub struct MpvPlayer {
 }
 
 impl MpvPlayer {
-    pub fn new() -> Self {
-        Self::new_with_volume(85.0, false)
-    }
-
     pub fn new_with_volume(initial_volume: f64, initial_muted: bool) -> Self {
         let initial_volume = initial_volume.clamp(0.0, 100.0);
         let (tx, rx) = mpsc::channel();
@@ -697,17 +692,6 @@ fn run_mpv_worker(
                         set_prop_flag(mpv, "mute", true);
                         set_prop_flag(mpv, "pause", true);
                         run_cmd(mpv, &["loadfile", &video_url, "replace"]);
-                    }
-                    PlayerCommand::TogglePlay => {
-                        let paused = get_prop_flag(mpv, "pause").unwrap_or(false);
-                        if paused {
-                            let pos = get_prop_double(mpv, "time-pos").unwrap_or(0.0);
-                            let dur = get_prop_double(mpv, "duration").unwrap_or(0.0);
-                            if dur > 1.0 && pos >= dur - 1.0 {
-                                run_cmd(mpv, &["seek", "0", "absolute"]);
-                            }
-                        }
-                        set_prop_flag(mpv, "pause", !paused);
                     }
                     PlayerCommand::SetPaused(paused) => {
                         if !paused {
