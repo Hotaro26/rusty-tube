@@ -8559,7 +8559,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
             .into_any_element()
     }
 
-    fn render_settings_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_page(&mut self, anim_p: f32, cx: &mut Context<Self>) -> AnyElement {
         if self.github_profile.is_none() && !self.github_profile_loading {
             self.fetch_github_profile(cx);
         }
@@ -8601,7 +8601,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         let ytdlp_dl_read = app_entity.clone();
         let ytdlp_dl_write = app_entity.clone();
 
-        Settings::new("rustytube-settings")
+        let settings_el = Settings::new("rustytube-settings")
             .with_group_variant(GroupBoxVariant::Outline)
             .pages([
                 SettingPage::new("Account")
@@ -10872,6 +10872,13 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                             })),
                     ),
             ])
+            .into_any_element();
+        let hidden = (1.0 - anim_p).clamp(0.0, 1.0);
+        div()
+            .size_full()
+            .opacity(anim_p.clamp(0.0, 1.0))
+            .pt(px(14.0 * hidden))
+            .child(settings_el)
             .into_any_element()
     }
 
@@ -10958,13 +10965,24 @@ impl Render for YouTubeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_fullscreen_watch =
             (self.player_fullscreen || window.is_fullscreen()) && matches!(self.route, Route::Watch(_));
+        let settings_p = gpui_kit::base::spring(
+            "settings-page-enter-anim",
+            if matches!(self.route, Route::Settings) {
+                1.0_f32
+            } else {
+                0.0_f32
+            },
+            cx.theme().motion_tokens().spring_control,
+            window,
+            cx,
+        );
         let content = match self.route.clone() {
             Route::Feed(section) => self.render_feed_page(section, window, cx),
             Route::Playlist(_) => self.render_playlists_page(window, cx),
             Route::Channel(cid) => self.render_channel_page(&cid, window, cx),
             Route::Search(q) => self.render_search_page(&q, cx),
             Route::Watch(_) => self.render_watch_page(window, cx),
-            Route::Settings => self.render_settings_page(cx),
+            Route::Settings => self.render_settings_page(settings_p, cx),
         };
 
         div()

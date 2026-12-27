@@ -2235,6 +2235,14 @@ impl YouTubeApp {
             )
             // Collapsible description card (collapsed by default)
             .when(!self.is_zen_description_hidden(), |outer| {
+                let desc_p = gpui_kit::base::spring(
+                    "watch-desc-expand-anim",
+                    if self.description_expanded { 1.0_f32 } else { 0.0_f32 },
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                );
+                let desc_open = desc_p > 0.01;
                 outer.child(
                     div()
                         .id("description-card")
@@ -2244,7 +2252,7 @@ impl YouTubeApp {
                         .p_3()
                         .rounded(px(12.))
                         .bg(cx.theme().secondary.opacity(0.55))
-                        .when(!self.description_expanded, |this| {
+                        .when(!self.description_expanded && !desc_open, |this| {
                             this.cursor_pointer()
                                 .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2296,90 +2304,100 @@ impl YouTubeApp {
                                         ),
                                 )
                         })
-                        .when(self.description_expanded, |this| {
+                        .when(desc_open, |this| {
                             let chapters = parse_video_chapters(&detail.description);
-                            this.when(!chapters.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .pb_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("Chapters"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap_1p5()
-                                                .children(chapters.into_iter().enumerate().map(|(ci, (start_s, title))| {
-                                                    let ts = format_duration(start_s);
-                                                    div()
-                                                        .id(SharedString::from(format!("desc-chapter-{ci}")))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .px_2p5()
-                                                        .py_1()
-                                                        .rounded_full()
-                                                        .bg(cx.theme().secondary)
-                                                        .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.player.seek(start_s);
-                                                            cx.notify();
-                                                        }))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_semibold()
-                                                                .text_color(cx.theme().primary)
-                                                                .child(ts),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(cx.theme().foreground)
-                                                                .child(title),
-                                                        )
-                                                })),
-                                        ),
-                                )
-                            })
-                            .child({
-                                let desc_text = if detail.description.is_empty() {
-                                    "No description available."
-                                } else {
-                                    detail.description.as_str()
-                                };
-                                render_player_rich_text(
-                                    SharedString::from("watch-description-text"),
-                                    desc_text,
-                                    self.selectable_player_text,
-                                    false,
-                                    cx,
-                                )
-                            })
-                            .child(
-                                div().flex().justify_start().child(
-                                    Button::new("toggle-description")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(LucideIcon::ChevronUp)
-                                        .label("Show less")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.description_expanded = false;
-                                            cx.notify();
-                                        })),
-                                ),
-                            )
+                            let desc_body = div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .opacity(desc_p.clamp(0.0, 1.0))
+                                .mt(px(-6.0 + 6.0 * desc_p))
+                                .when(desc_p < 0.99, |d| {
+                                    d.max_h(px(1400.0 * desc_p.clamp(0.0, 1.0))).overflow_hidden()
+                                })
+                                .when(!chapters.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .pb_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Chapters"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap_1p5()
+                                                    .children(chapters.into_iter().enumerate().map(|(ci, (start_s, title))| {
+                                                        let ts = format_duration(start_s);
+                                                        div()
+                                                            .id(SharedString::from(format!("desc-chapter-{ci}")))
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded_full()
+                                                            .bg(cx.theme().secondary)
+                                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.player.seek(start_s);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .text_color(cx.theme().primary)
+                                                                    .child(ts),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().foreground)
+                                                                    .child(title),
+                                                            )
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .child({
+                                    let desc_text = if detail.description.is_empty() {
+                                        "No description available."
+                                    } else {
+                                        detail.description.as_str()
+                                    };
+                                    render_player_rich_text(
+                                        SharedString::from("watch-description-text"),
+                                        desc_text,
+                                        self.selectable_player_text,
+                                        false,
+                                        cx,
+                                    )
+                                })
+                                .child(
+                                    div().flex().justify_start().child(
+                                        Button::new("toggle-description")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(LucideIcon::ChevronUp)
+                                            .label("Show less")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.description_expanded = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                                );
+                            this.child(desc_body)
                         }),
                 )
             })
@@ -2387,12 +2405,23 @@ impl YouTubeApp {
             .when(!self.is_zen_comments_hidden(), |outer| {
                 outer.child({
                 let is_small_view = f32::from(window.viewport_size().width) < 1020.0;
+                let comments_p = gpui_kit::base::spring(
+                    "watch-comments-expand-anim",
+                    if !is_small_view || self.comments_expanded {
+                        1.0_f32
+                    } else {
+                        0.0_f32
+                    },
+                    cx.theme().motion_tokens().spring_control,
+                    window,
+                    cx,
+                );
                 let comments_title = watch
                     .total_comments_text
                     .clone()
                     .unwrap_or_else(|| format!("{} Comments", watch.comments.len()));
 
-                if is_small_view && !self.comments_expanded {
+                if is_small_view && !self.comments_expanded && comments_p <= 0.01 {
                     let preview_comment = watch.comments.first().cloned();
                     div()
                         .id("comments-card")
@@ -2471,6 +2500,11 @@ impl YouTubeApp {
                         .flex_col()
                         .gap_3()
                         .pt_2()
+                        .opacity(comments_p.clamp(0.0, 1.0))
+                        .mt(px(-6.0 + 6.0 * comments_p))
+                        .when(comments_p < 0.99, |d| {
+                            d.max_h(px(1400.0 * comments_p.clamp(0.0, 1.0))).overflow_hidden()
+                        })
                         .child(
                             div()
                                 .flex()
