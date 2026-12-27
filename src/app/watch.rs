@@ -386,13 +386,13 @@ impl YouTubeApp {
                         )
                         .child(
                             div()
-                                .w(px(if self.resizing_up_next { 2. } else { 1. }))
-                                .h_full()
+                                .w(px(if self.resizing_up_next { 3. } else { 2. }))
+                                .h(px(if self.resizing_up_next { 48. } else { 32. }))
                                 .rounded_full()
                                 .bg(if self.resizing_up_next {
-                                    cx.theme().muted_foreground.opacity(0.55)
+                                    cx.theme().primary.opacity(0.75)
                                 } else {
-                                    cx.theme().border.opacity(0.45)
+                                    cx.theme().border.opacity(0.55)
                                 }),
                         ),
                 )
@@ -402,10 +402,15 @@ impl YouTubeApp {
                         .w(px(up_next_col_w))
                         .flex_shrink_0()
                         .h_full()
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.45))
+                        .overflow_hidden()
                         .child(
                             div()
                                 .id("watch-right-scroll")
                                 .size_full()
+                                .p_3()
                                 .overflow_y_scroll()
                                 .track_scroll(&self.watch_right_scroll_handle)
                                 .child(col),
@@ -913,13 +918,26 @@ impl YouTubeApp {
                                             .px_2p5()
                                             .py_1()
                                             .rounded(px(8.))
-                                            .bg(rgb(0x141418).opacity(0.9))
-                                            .border_1()
-                                            .border_color(rgb(0xffffff).opacity(0.14))
-                                            .shadow_md()
+                                            .when(ui_bg == PlayerUiBg::Glass, |d| {
+                                                d.backdrop_blur(px(18.))
+                                                    .backdrop_saturate(1.4)
+                                                    .bg(popup_bg)
+                                                    .border_1()
+                                                    .border_color(rgb(0xffffff).opacity(0.16))
+                                                    .shadow_md()
+                                            })
+                                            .when(ui_bg == PlayerUiBg::Solid, |d| {
+                                                d.bg(cx.theme().popover)
+                                                    .border_1()
+                                                    .border_color(cx.theme().border)
+                                                    .shadow_md()
+                                            })
+                                            .when(ui_bg == PlayerUiBg::None, |d| {
+                                                d.bg(pill_bg)
+                                            })
                                             .text_xs()
                                             .font_semibold()
-                                            .text_color(rgb(0xffffff))
+                                            .text_color(ctrl_fg)
                                             .child(label),
                                     )
                                 },
