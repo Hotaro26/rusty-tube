@@ -6,7 +6,8 @@ use libmpv_sys::{
     mpv_error_string, mpv_event_end_file, mpv_event_id_MPV_EVENT_END_FILE,
     mpv_event_id_MPV_EVENT_FILE_LOADED, mpv_event_id_MPV_EVENT_LOG_MESSAGE,
     mpv_event_id_MPV_EVENT_NONE, mpv_event_log_message, mpv_format_MPV_FORMAT_DOUBLE,
-    mpv_format_MPV_FORMAT_FLAG, mpv_format_MPV_FORMAT_NODE, mpv_format_MPV_FORMAT_NODE_ARRAY,
+    mpv_format_MPV_FORMAT_FLAG, mpv_format_MPV_FORMAT_INT64, mpv_format_MPV_FORMAT_NODE,
+    mpv_format_MPV_FORMAT_NODE_ARRAY,
     mpv_format_MPV_FORMAT_STRING, mpv_get_property, mpv_handle, mpv_initialize, mpv_node,
     mpv_node__bindgen_ty_1, mpv_node_list, mpv_render_context,
     mpv_render_context_create, mpv_render_context_free, mpv_render_context_render,
@@ -129,9 +130,10 @@ impl StreamProxy {
         );
         let http = reqwest::Client::builder()
             .pool_max_idle_per_host(8)
+            .pool_idle_timeout(std::time::Duration::from_secs(20))
             .tcp_nodelay(true)
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .read_timeout(std::time::Duration::from_secs(12))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .read_timeout(std::time::Duration::from_secs(6))
             .build()
             .ok()?;
 
@@ -281,7 +283,7 @@ async fn send_upstream_with_retry(
         let mut req = http
             .get(url)
             .header("User-Agent", ua)
-            .timeout(Duration::from_secs(15));
+            .timeout(Duration::from_secs(7));
         if let Some(r) = range {
             req = req.header("Range", r);
         }
@@ -917,6 +919,7 @@ fn run_mpv_worker(
         let mut user_muted = initial_muted;
         let mut temp_muted_for_frame = false;
         let mut is_live_stream = false;
+        let mut expected_external_audio = false;
         let mut frames_rendered_since_load: u32 = 0;
         let mut frames_since_unbuffer: u32 = 0;
 
@@ -936,6 +939,7 @@ fn run_mpv_worker(
                         is_live_stream = video_url.contains(".m3u8")
                             || video_url.contains("hls_playlist")
                             || video_url.contains("manifest/hls");
+                        expected_external_audio = audio_url.is_some();
                         temp_muted_for_frame = true;
                         frames_rendered_since_load = 0;
                         frames_since_unbuffer = 0;
@@ -989,12 +993,14 @@ fn run_mpv_worker(
                         set_prop_double(mpv, "speed", speed);
                     }
                     PlayerCommand::SetAudioUrl(url) => {
+                        expected_external_audio = true;
                         run_cmd(mpv, &["audio-add", &url, "select"]);
                     }
                     PlayerCommand::Stop => {
                         file_loaded = false;
                         file_loaded_at = None;
                         stall_logged = false;
+                        expected_external_audio = false;
                         temp_muted_for_frame = false;
                         frames_rendered_since_load = 0;
                         frames_since_unbuffer = 0;
@@ -1020,6 +1026,17 @@ fn run_mpv_worker(
                     tracing::info!("mpv file loaded");
                     file_loaded = active_epoch == playback_epoch.load(Ordering::Acquire);
                     if file_loaded {
+                        if expected_external_audio
+                            && get_prop_int64(mpv, "aid").is_none_or(|id| id <= 0)
+                        {
+                            fail_missing_external_audio(
+                                mpv,
+                                &snapshot,
+                                &mut file_loaded,
+                                "External audio stream missing after file load; triggering fallback",
+                            );
+                            continue;
+                        }
                         file_loaded_at = Some(std::time::Instant::now());
                         stall_logged = false;
                         if let Some(audio) = pending_audio_url.take() {
@@ -1077,6 +1094,18 @@ fn run_mpv_worker(
                         CStr::from_ptr(log.text).to_string_lossy().trim().to_string()
                     };
                     tracing::warn!(prefix = %prefix, "mpv: {text}");
+                    if expected_external_audio
+                        && active_epoch == playback_epoch.load(Ordering::Acquire)
+                        && prefix == "cplayer"
+                        && text.contains("Can not open external file")
+                    {
+                        fail_missing_external_audio(
+                            mpv,
+                            &snapshot,
+                            &mut file_loaded,
+                            "External audio stream failed to open; triggering fallback",
+                        );
+                    }
                 }
             }
 
@@ -1354,6 +1383,38 @@ unsafe fn get_prop_double(mpv: *mut mpv_handle, key: &str) -> Option<f64> {
             k.as_ptr(),
             mpv_format_MPV_FORMAT_DOUBLE,
             (&mut val as *mut f64) as *mut c_void,
+        )
+    };
+    if rc >= 0 { Some(val) } else { None }
+}
+
+unsafe fn fail_missing_external_audio(
+    mpv: *mut mpv_handle,
+    snapshot: &Arc<Mutex<PlayerSnapshot>>,
+    file_loaded: &mut bool,
+    reason: &'static str,
+) {
+    tracing::warn!("{reason}");
+    *file_loaded = false;
+    if let Ok(mut g) = snapshot.lock() {
+        g.is_loading = false;
+        g.is_playing = false;
+        g.error = Some("Audio stream failed to load".to_string());
+    }
+    unsafe {
+        run_cmd(mpv, &["stop"]);
+    }
+}
+
+unsafe fn get_prop_int64(mpv: *mut mpv_handle, key: &str) -> Option<i64> {
+    let k = CString::new(key).ok()?;
+    let mut val: i64 = 0;
+    let rc = unsafe {
+        mpv_get_property(
+            mpv,
+            k.as_ptr(),
+            mpv_format_MPV_FORMAT_INT64,
+            (&mut val as *mut i64) as *mut c_void,
         )
     };
     if rc >= 0 { Some(val) } else { None }

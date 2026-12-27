@@ -327,6 +327,9 @@ impl YouTubeService {
         if let Ok(mut guard) = self.stream_cache.lock() {
             guard.remove(video_id);
         }
+        if let Ok(mut guard) = self.watch_cache.lock() {
+            guard.remove(video_id);
+        }
     }
 
     fn get_cached_watch(
@@ -1295,6 +1298,17 @@ impl YouTubeService {
                     Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
                     return Ok((opts, audio));
                 }
+            }
+            if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
+                &anon_lock,
+                &http,
+                &video_id,
+                Some(&last_client_lock),
+            )
+            .await
+            {
+                Self::put_cached_streams(&stream_cache, video_id, &fb_opts, &fb_audio);
+                return Ok((fb_opts, fb_audio));
             }
             let mut player_res = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -2895,10 +2909,14 @@ impl YouTubeService {
         let anon_lock = self.anon_client.clone();
         let http = self.http.clone();
         let last_client_lock = self.last_working_client.clone();
+        let stream_cache = self.stream_cache.clone();
         self.runtime.block_on(async move {
-            resolve_fallback_streams_async(&anon_lock, &http, &video_id, Some(&last_client_lock))
-                .await
-                .ok_or_else(|| anyhow::anyhow!("No playable fallback stream URLs available"))
+            let (opts, audio) =
+                resolve_fallback_streams_async(&anon_lock, &http, &video_id, Some(&last_client_lock))
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("No playable fallback stream URLs available"))?;
+            Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
+            Ok((opts, audio))
         })
     }
 
@@ -2907,10 +2925,13 @@ impl YouTubeService {
         video_id: String,
     ) -> Result<(Vec<StreamOption>, Option<String>)> {
         let http = self.http.clone();
+        let stream_cache = self.stream_cache.clone();
         self.runtime.block_on(async move {
-            resolve_via_ytdlp(&http, &video_id)
+            let (opts, audio) = resolve_via_ytdlp(&http, &video_id)
                 .await
-                .ok_or_else(|| anyhow::anyhow!("yt-dlp could not resolve playable streams"))
+                .ok_or_else(|| anyhow::anyhow!("yt-dlp could not resolve playable streams"))?;
+            Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
+            Ok((opts, audio))
         })
     }
 
@@ -3560,6 +3581,25 @@ async fn resolve_single_client_streams(
     };
     let extra = yt.get_basic_info(&video_id, Some(&opts)).await.ok()?;
     let streaming = extra.player_response.streaming_data.as_ref()?;
+    if extra
+        .player_response
+        .video_details
+        .as_ref()
+        .is_some_and(|d| d.is_live.unwrap_or(false))
+    {
+        if let Some(hls_url) = streaming.hls_manifest_url.clone() {
+            return Some((
+                client_name,
+                vec![StreamOption {
+                    label: "Live (Auto)".to_string(),
+                    url: hls_url,
+                    height: 1080,
+                    is_muxed: true,
+                }],
+                None,
+            ));
+        }
+    }
     let mut adaptive = streaming.adaptive_formats.clone();
     adaptive.sort_by_key(|f| std::cmp::Reverse(f.height.unwrap_or(0)));
     for fmt in &adaptive {
@@ -3788,6 +3828,10 @@ async fn resolve_fallback_streams_inner(
         });
     }
 
+    // Track Wave 1 InnerTube tasks vs yt-dlp so Wave 2 starts immediately if Wave 1 clients fail
+    // instead of blocking behind yt-dlp.
+    let mut wave1_innertube_left = wave1.len();
+    let mut wave2_spawned = false;
     while let Some(joined) = set.join_next().await {
         if let Ok(Some((winner, opts, audio))) = joined {
             set.abort_all();
@@ -3798,28 +3842,21 @@ async fn resolve_fallback_streams_inner(
             }
             return Some((opts, audio));
         }
-    }
-
-    let mut wave2 = tokio::task::JoinSet::new();
-    for client_name in ["ANDROID", "MWEB", "WEB"] {
-        if !wave1.contains(&client_name) {
-            let yt_c = yt.clone();
-            let http_c = http.clone();
-            let vid_c = video_id.to_string();
-            wave2.spawn(async move {
-                resolve_single_client_streams(yt_c, http_c, vid_c, client_name).await
-            });
-        }
-    }
-    while let Some(joined) = wave2.join_next().await {
-        if let Ok(Some((winner, opts, audio))) = joined {
-            wave2.abort_all();
-            if let Some(lock) = last_working_client {
-                if let Ok(mut g) = lock.lock() {
-                    *g = Some(winner);
+        if wave1_innertube_left > 0 {
+            wave1_innertube_left -= 1;
+            if wave1_innertube_left == 0 && !wave2_spawned {
+                wave2_spawned = true;
+                for client_name in ["ANDROID", "MWEB"] {
+                    if !wave1.contains(&client_name) {
+                        let yt_c = yt.clone();
+                        let http_c = http.clone();
+                        let vid_c = video_id.to_string();
+                        set.spawn(async move {
+                            resolve_single_client_streams(yt_c, http_c, vid_c, client_name).await
+                        });
+                    }
                 }
             }
-            return Some((opts, audio));
         }
     }
 
@@ -3838,13 +3875,35 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
     } else {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     };
-    http.get(url)
+    // Probe past the 512 KB head boundary first: some YouTube clients (e.g. WEB without po_token)
+    // allow bytes=0-8191 cleanly and return HTTP 403 once StreamProxy fetches past 512 KB.
+    let Ok(resp) = http
+        .get(url)
         .header("User-Agent", ua)
-        .header("Range", "bytes=0-8191")
+        .header("Range", "bytes=524288-532479")
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
-        .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
+    else {
+        return false;
+    };
+    let status = resp.status();
+    if status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return true;
+    }
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        return http
+            .get(url)
+            .header("User-Agent", ua)
+            .header("Range", "bytes=0-65535")
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .is_ok_and(|r| {
+                r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            });
+    }
+    false
 }
 
 fn parse_comments_page(
