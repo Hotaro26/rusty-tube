@@ -1253,62 +1253,15 @@ impl YouTubeApp {
                             app.yt.report_innertube_playback_success();
                         }
 
-                        // If fast-stream hit an error while full watch metadata is still loading,
-                        // invalidate the stale stream cache so watch doesn't replay the same dead URL.
-                        if snap.error.is_some() && app.watch_loading && app.fast_stream_started {
-                            app.fast_stream_started = false;
-                            if let Route::Watch(vid) = &app.route {
-                                app.yt.report_innertube_playback_failure(vid);
-                            }
-                            if app.yt.is_ytdlp_primary() {
-                                app.stream_fallback_attempted = true;
-                            }
-                            app.player.clear_error_for_retry();
-                        }
-
-                        // If mpv hit a playback error (e.g. HTTP 403 or expired mid-playback URL),
-                        // recover automatically via fallback InnerTube clients or yt-dlp.
-                        if snap.error.is_some() && !app.watch_loading {
+                        // If mpv hit a playback error (e.g. HTTP 403 or stale prefetched/fast stream),
+                        // recover immediately via fallback InnerTube clients or yt-dlp without waiting
+                        // for comments/captions metadata fetches.
+                        if snap.error.is_some() {
                             if let Route::Watch(vid) = app.route.clone() {
-                                if app.stream_fallback_attempted
-                                    && app.ytdlp_fallback_attempted
-                                    && snap.position_secs > 1.0
-                                    && app
-                                        .mid_playback_recovery_at
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-                                {
-                                    app.mid_playback_recovery_at = Some(std::time::Instant::now());
-                                    app.stream_fallback_attempted = false;
-                                    app.ytdlp_fallback_attempted = false;
+                                if app.fast_stream_started {
+                                    app.fast_stream_started = false;
                                 }
-                                if !app.stream_fallback_attempted {
-                                    app.stream_fallback_attempted = true;
-                                    match app.yt.stream_resolver_mode() {
-                                        StreamResolverMode::InnertubeOnly => {
-                                            app.yt.report_innertube_playback_failure(&vid);
-                                            app.ytdlp_fallback_attempted = true;
-                                            app.retry_with_fallback_streams(vid, cx);
-                                        }
-                                        StreamResolverMode::YtdlpOnly => {
-                                            app.ytdlp_fallback_attempted = true;
-                                            app.retry_with_ytdlp_streams(vid, cx);
-                                        }
-                                        StreamResolverMode::Hybrid => {
-                                            app.yt.report_innertube_playback_failure(&vid);
-                                            if app.yt.is_ytdlp_primary() {
-                                                app.ytdlp_fallback_attempted = true;
-                                                app.retry_with_ytdlp_streams(vid, cx);
-                                            } else {
-                                                app.retry_with_fallback_streams(vid, cx);
-                                            }
-                                        }
-                                    }
-                                } else if !app.ytdlp_fallback_attempted {
-                                    app.ytdlp_fallback_attempted = true;
-                                    if app.yt.stream_resolver_mode() != StreamResolverMode::InnertubeOnly {
-                                        app.retry_with_ytdlp_streams(vid, cx);
-                                    }
-                                }
+                                app.trigger_watch_stream_recovery(vid, &snap, cx);
                             }
                         }
 
@@ -3710,7 +3663,10 @@ impl YouTubeApp {
                             }
                         }
 
-                        if !app.fast_stream_started {
+                        if !app.fast_stream_started
+                            && !app.stream_fallback_attempted
+                            && !app.ytdlp_fallback_attempted
+                        {
                             let resume = if watch.detail.is_live {
                                 None
                             } else {
@@ -3738,9 +3694,15 @@ impl YouTubeApp {
                             &app_lang,
                         )
                         .cloned();
-                        if app.fast_stream_started && watch.audio_tracks.len() > 1 {
+                        if app.fast_stream_started
+                            && !app.stream_fallback_attempted
+                            && !app.ytdlp_fallback_attempted
+                            && watch.audio_tracks.len() > 1
+                        {
                             if let Some(pref) = &preferred_audio {
-                                app.player.set_audio_url(pref.url.clone());
+                                if watch.audio_url.as_ref() == Some(&pref.url) {
+                                    app.player.set_audio_url(pref.url.clone());
+                                }
                             }
                         }
                         app.selected_audio_label = preferred_audio
@@ -4594,6 +4556,54 @@ impl YouTubeApp {
                 self.player
                     .set_error("Playback failed: stream unavailable or timed out".to_string());
                 cx.notify();
+            }
+        }
+    }
+
+    /// Advances automatic playback recovery (InnerTube fallback -> yt-dlp fallback) after a stream error.
+    fn trigger_watch_stream_recovery(
+        &mut self,
+        vid: String,
+        snap: &crate::player::PlayerSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stream_fallback_attempted
+            && self.ytdlp_fallback_attempted
+            && snap.position_secs > 1.0
+            && self
+                .mid_playback_recovery_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+        {
+            self.mid_playback_recovery_at = Some(std::time::Instant::now());
+            self.stream_fallback_attempted = false;
+            self.ytdlp_fallback_attempted = false;
+        }
+        if !self.stream_fallback_attempted {
+            self.stream_fallback_attempted = true;
+            match self.yt.stream_resolver_mode() {
+                StreamResolverMode::InnertubeOnly => {
+                    self.yt.report_innertube_playback_failure(&vid);
+                    self.ytdlp_fallback_attempted = true;
+                    self.retry_with_fallback_streams(vid, cx);
+                }
+                StreamResolverMode::YtdlpOnly => {
+                    self.ytdlp_fallback_attempted = true;
+                    self.retry_with_ytdlp_streams(vid, cx);
+                }
+                StreamResolverMode::Hybrid => {
+                    self.yt.report_innertube_playback_failure(&vid);
+                    if self.yt.is_ytdlp_primary() {
+                        self.ytdlp_fallback_attempted = true;
+                        self.retry_with_ytdlp_streams(vid, cx);
+                    } else {
+                        self.retry_with_fallback_streams(vid, cx);
+                    }
+                }
+            }
+        } else if !self.ytdlp_fallback_attempted {
+            self.ytdlp_fallback_attempted = true;
+            if self.yt.stream_resolver_mode() != StreamResolverMode::InnertubeOnly {
+                self.retry_with_ytdlp_streams(vid, cx);
             }
         }
     }

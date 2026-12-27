@@ -365,6 +365,14 @@ async fn stream_pipelined_chunks(
     }
 }
 
+fn parse_total_from_content_range(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit('/').next())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
 async fn handle_proxy_conn(
     stream: tokio::net::TcpStream,
     urls: Arc<RwLock<HashMap<u64, String>>>,
@@ -565,8 +573,51 @@ async fn handle_proxy_conn(
     }
 
     let ua = user_agent_for_stream_url(&real_url);
+    if is_head {
+        let Some(resp) = send_upstream_with_retry(&http, &real_url, ua, Some("bytes=0-8191")).await
+        else {
+            let _ = write_half
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        };
+        let status = resp.status();
+        let reason = status.canonical_reason().unwrap_or("OK");
+        let mut hdrs = format!(
+            "HTTP/1.1 {} {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                200
+            } else {
+                status.as_u16()
+            },
+            if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                "OK"
+            } else {
+                reason
+            }
+        );
+        if let Some(total) = parse_total_from_content_range(&resp) {
+            hdrs.push_str(&format!("content-length: {total}\r\n"));
+        } else if let Some(cl) = resp.headers().get("content-length").and_then(|v| v.to_str().ok()) {
+            hdrs.push_str(&format!("content-length: {cl}\r\n"));
+        }
+        if let Some(ct) = resp.headers().get("content-type").and_then(|v| v.to_str().ok()) {
+            hdrs.push_str(&format!("content-type: {ct}\r\n"));
+        }
+        hdrs.push_str("\r\n");
+        let _ = write_half.write_all(hdrs.as_bytes()).await;
+        return;
+    }
+
+    // Never send unbounded `Range: bytes=0-` or no Range upstream (googlevideo returns 403).
+    // Always fetch bounded chunks and stream pipelined continuations.
+    let (req_start, req_end_opt) = parsed_range.unwrap_or((0, None));
+    let chunk_end = req_end_opt
+        .map(|e| e.min(req_start + STREAM_CHUNK_BYTES - 1))
+        .unwrap_or(req_start + STREAM_CHUNK_BYTES - 1);
+    let bounded_range = format!("bytes={req_start}-{chunk_end}");
     let Some(mut resp) =
-        send_upstream_with_retry(&http, &real_url, ua, range_hdr.as_deref()).await
+        send_upstream_with_retry(&http, &real_url, ua, Some(&bounded_range)).await
     else {
         let _ = write_half
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -575,6 +626,51 @@ async fn handle_proxy_conn(
     };
 
     let status = resp.status();
+    if !(status.is_success() || status == reqwest::StatusCode::PARTIAL_CONTENT) {
+        let reason = status.canonical_reason().unwrap_or("Forbidden");
+        let err_hdr = format!(
+            "HTTP/1.1 {} {}\r\nConnection: close\r\n\r\n",
+            status.as_u16(),
+            reason
+        );
+        let _ = write_half.write_all(err_hdr.as_bytes()).await;
+        return;
+    }
+
+    if let Some(total) = parse_total_from_content_range(&resp) {
+        let target_limit = req_end_opt.map_or(total, |e| (e + 1).min(total));
+        let reply_len = target_limit.saturating_sub(req_start);
+        let mut hdrs = if parsed_range.is_none() {
+            format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {reply_len}\r\nConnection: close\r\n"
+            )
+        } else {
+            let reply_end = target_limit.saturating_sub(1);
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {req_start}-{reply_end}/{total}\r\nContent-Length: {reply_len}\r\nConnection: close\r\n"
+            )
+        };
+        if let Some(ct) = resp.headers().get("content-type").and_then(|v| v.to_str().ok()) {
+            hdrs.push_str(&format!("content-type: {ct}\r\n"));
+        }
+        hdrs.push_str("\r\n");
+        if write_half.write_all(hdrs.as_bytes()).await.is_err() {
+            return;
+        }
+        let first_end = chunk_end.min(target_limit.saturating_sub(1));
+        stream_pipelined_chunks(
+            &mut write_half,
+            &http,
+            &real_url,
+            ua,
+            resp,
+            first_end,
+            target_limit,
+        )
+        .await;
+        return;
+    }
+
     let reason = status.canonical_reason().unwrap_or("OK");
     let mut hdrs = format!(
         "HTTP/1.1 {} {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
@@ -590,10 +686,6 @@ async fn handle_proxy_conn(
     if write_half.write_all(hdrs.as_bytes()).await.is_err() {
         return;
     }
-    if is_head {
-        return;
-    }
-
     while let Ok(Some(chunk)) = resp.chunk().await {
         if write_half.write_all(&chunk).await.is_err() {
             break;
@@ -1460,7 +1552,7 @@ unsafe fn run_cmd(mpv: *mut mpv_handle, args: &[&str]) {
     }
 }
 
-fn user_agent_for_stream_url(url: &str) -> &'static str {
+pub(crate) fn user_agent_for_stream_url(url: &str) -> &'static str {
     use innertube_rs::constants::clients;
     if url.contains("c=VISIONOS") {
         clients::VISIONOS_USER_AGENT
@@ -1637,6 +1729,82 @@ mod tests {
         s2.read_to_end(&mut raw2).unwrap();
         let hdr2 = String::from_utf8_lossy(&raw2);
         assert!(hdr2.starts_with("HTTP/1.1 403 Forbidden"), "unexpected 403 hdr: {hdr2}");
+
+        running.store(false, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn stream_proxy_forces_bounded_ranges_without_prewarm() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let payload_len = (STREAM_CHUNK_BYTES as usize) + 32_768;
+        let payload: Arc<Vec<u8>> = Arc::new((0..payload_len).map(|i| (i % 199) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_c = running.clone();
+        let payload_c = payload.clone();
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while running_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let data = payload_c.clone();
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let spec = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| l.split_once(':'))
+                                .map(|(_, v)| v.trim());
+                            let Some((s, Some(e))) = parse_byte_range(spec) else {
+                                // Simulate googlevideo rejecting unbounded Range / no Range with 403.
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            };
+                            let total = data.len();
+                            let end = e.min((total - 1) as u64);
+                            let slice = &data[s as usize..=end as usize];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(slice);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let proxy = StreamProxy::start().expect("proxy start");
+        let id = 42u64;
+        proxy
+            .urls
+            .write()
+            .unwrap()
+            .insert(id, format!("http://127.0.0.1:{port}/video.mp4"));
+
+        // Issue a request with no Range header (mirrors mpv fallback / initial GET when un-prewarmed).
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", proxy.port)).unwrap();
+        s.write_all(format!("GET /{id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr = String::from_utf8_lossy(&raw[..split]);
+        assert!(hdr.starts_with("HTTP/1.1 200 OK"), "unexpected hdr: {hdr}");
+        assert_eq!(&raw[split + 4..], payload.as_slice());
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();

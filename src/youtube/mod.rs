@@ -1818,7 +1818,7 @@ impl YouTubeService {
                 return Ok(cached);
             }
         }
-        let cached_streams = Self::get_cached_streams(&self.stream_cache, &video_id);
+        let initial_cached_streams = Self::get_cached_streams(&self.stream_cache, &video_id);
         let client_lock = self.client.clone();
         let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
@@ -1828,7 +1828,7 @@ impl YouTubeService {
         let sync_history = self
             .sync_watch_history
             .load(std::sync::atomic::Ordering::Relaxed);
-        let has_cached_streams = cached_streams.is_some();
+        let has_cached_streams = initial_cached_streams.is_some();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
             let anon_yt_opt = if has_cached_streams {
@@ -2210,10 +2210,19 @@ impl YouTubeService {
             }
 
             let app_lang = detect_app_language();
-            if let Some((cached_opts, cached_audio)) = cached_streams {
+            // Re-check stream_cache after metadata fetches so we never hand back URLs invalidated
+            // by fast_stream during the metadata wait.
+            let still_cached = if has_cached_streams {
+                Self::get_cached_streams(&stream_cache, &video_id)
+            } else {
+                None
+            };
+            let mut audio_from_verified_source = false;
+            if let Some((cached_opts, cached_audio)) = still_cached {
                 stream_options = cached_opts;
                 if cached_audio.is_some() {
                     audio_url = cached_audio.clone();
+                    audio_from_verified_source = true;
                     if audio_tracks.is_empty() {
                         if let Some(au) = cached_audio {
                             audio_tracks.push(AudioTrackOption {
@@ -2222,10 +2231,6 @@ impl YouTubeService {
                                 is_default: true,
                             });
                         }
-                    } else if let Some(preferred) =
-                        pick_preferred_audio_track(&audio_tracks, &app_lang)
-                    {
-                        audio_url = Some(preferred.url.clone());
                     }
                 }
             } else if let Some((cached_opts, cached_audio)) =
@@ -2234,6 +2239,7 @@ impl YouTubeService {
                 stream_options = cached_opts;
                 if cached_audio.is_some() {
                     audio_url = cached_audio.clone();
+                    audio_from_verified_source = true;
                     if audio_tracks.is_empty() {
                         if let Some(au) = cached_audio {
                             audio_tracks.push(AudioTrackOption {
@@ -2242,10 +2248,6 @@ impl YouTubeService {
                                 is_default: true,
                             });
                         }
-                    } else if let Some(preferred) =
-                        pick_preferred_audio_track(&audio_tracks, &app_lang)
-                    {
-                        audio_url = Some(preferred.url.clone());
                     }
                 }
             } else if self.is_ytdlp_primary() {
@@ -2254,6 +2256,7 @@ impl YouTubeService {
                     stream_options = fb_opts;
                     audio_tracks.clear();
                     audio_url = fb_audio.clone();
+                    audio_from_verified_source = fb_audio.is_some();
                     if let Some(au) = fb_audio {
                         audio_tracks.push(AudioTrackOption {
                             label: "Original".to_string(),
@@ -2275,6 +2278,7 @@ impl YouTubeService {
                         stream_options = fb_opts;
                         audio_tracks.clear();
                         audio_url = fb_audio.clone();
+                        audio_from_verified_source = fb_audio.is_some();
                         if let Some(au) = fb_audio {
                             audio_tracks.push(AudioTrackOption {
                                 label: "Original".to_string(),
@@ -2323,6 +2327,7 @@ impl YouTubeService {
                         stream_options = fb_opts;
                         audio_tracks.clear();
                         audio_url = fb_audio.clone();
+                        audio_from_verified_source = fb_audio.is_some();
                         if let Some(au) = fb_audio {
                             audio_tracks.push(AudioTrackOption {
                                 label: "Original".to_string(),
@@ -2334,6 +2339,7 @@ impl YouTubeService {
                     }
                 }
                 if verified {
+                    audio_from_verified_source = audio_url.is_some();
                     Self::put_cached_streams(&stream_cache, video_id.clone(), &stream_options, &audio_url);
                 }
             }
@@ -2369,8 +2375,10 @@ impl YouTubeService {
                 audio_url = yt.get_stream_url(&video_id, &audio_filter).await.ok();
             }
 
-            if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
-                audio_url = Some(preferred.url.clone());
+            if !audio_from_verified_source {
+                if let Some(preferred) = pick_preferred_audio_track(&audio_tracks, &app_lang) {
+                    audio_url = Some(preferred.url.clone());
+                }
             }
 
             // Prefer muxed AudioVideo if no separate audio_url could be resolved,
@@ -2427,7 +2435,12 @@ impl YouTubeService {
             }
             if caption_tracks.is_empty() {
                 if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
-                    if let Ok(tracks) = anon_yt.get_transcript_tracks(&video_id).await {
+                    if let Ok(Ok(tracks)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        anon_yt.get_transcript_tracks(&video_id),
+                    )
+                    .await
+                    {
                         caption_tracks = tracks
                             .into_iter()
                             .map(|t| CaptionTrackOption {
@@ -2473,7 +2486,12 @@ impl YouTubeService {
                             format!("{url}?fmt=json3")
                         };
                     }
-                    if let Ok(resp) = yt.session.http_client.get(&url).send().await {
+                    if let Ok(Ok(resp)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        yt.session.http_client.get(&url).send(),
+                    )
+                    .await
+                    {
                         if let Ok(body) = resp.text().await {
                             if let Ok(tr) =
                                 innertube_rs::endpoints::transcript::parse_transcript_response(
@@ -2498,7 +2516,12 @@ impl YouTubeService {
             }
             if captions.is_empty() && !caption_tracks.is_empty() {
                 if let Ok(anon_yt) = Self::innertube_anon(&anon_lock).await {
-                    if let Ok(anon_tracks) = anon_yt.get_transcript_tracks(&video_id).await {
+                    if let Ok(Ok(anon_tracks)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        anon_yt.get_transcript_tracks(&video_id),
+                    )
+                    .await
+                    {
                         let mapped: Vec<CaptionTrackOption> = anon_tracks
                             .into_iter()
                             .map(|t| CaptionTrackOption {
@@ -4248,19 +4271,10 @@ async fn resolve_fallback_streams_inner(
 }
 
 async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
-    let ua = if url.contains("c=VISIONOS") {
-        innertube_rs::constants::clients::VISIONOS_USER_AGENT
-    } else if url.contains("c=ANDROID_VR") {
-        innertube_rs::constants::clients::ANDROID_VR_USER_AGENT
-    } else if url.contains("c=IOS") {
-        innertube_rs::constants::clients::IOS_USER_AGENT
-    } else if url.contains("c=ANDROID") {
-        innertube_rs::constants::clients::ANDROID_USER_AGENT
-    } else {
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    };
-    // Probe both head (0..8KB) and past the 512 KB boundary concurrently so streams that
-    // block either range with HTTP 403 are rejected before reaching mpv.
+    let ua = crate::player::user_agent_for_stream_url(url);
+    // Probe both head (0..8KB) and the full first pipelined StreamProxy chunk boundary
+    // (512KB..2MB, reading status/headers only) so CDN 403s on >512KB ranges are caught
+    // before reaching mpv.
     let (r0, r512) = tokio::join!(
         http.get(url)
             .header("User-Agent", ua)
@@ -4269,7 +4283,7 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
             .send(),
         http.get(url)
             .header("User-Agent", ua)
-            .header("Range", "bytes=524288-532479")
+            .header("Range", "bytes=524288-2097151")
             .timeout(std::time::Duration::from_secs(4))
             .send(),
     );
@@ -4645,7 +4659,9 @@ fn parse_ytdlp_formats_json(json: &serde_json::Value) -> Option<YtdlpParsedCandi
                     format!("{height}p")
                 }
             });
-            if !video_opts.iter().any(|o| o.label == label) {
+            // Keep up to 3 codec variants per height so verification can skip blocked formats.
+            let same_label_count = video_opts.iter().filter(|o| o.label == label).count();
+            if same_label_count < 3 {
                 video_opts.push(StreamOption {
                     label,
                     url: url.to_string(),
@@ -4697,17 +4713,21 @@ fn parse_ytdlp_formats_json(json: &serde_json::Value) -> Option<YtdlpParsedCandi
 async fn verify_ytdlp_candidates(
     http: &reqwest::Client,
     parsed_cands: YtdlpParsedCandidates,
+    allow_muxed_only_fallback: bool,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
     let (video_opts, audio_cands, muxed_opts) = parsed_cands;
     let top_audio = select_diverse_audio_candidates(&audio_cands);
-    let mut seen_heights: Vec<u32> = Vec::new();
+    let mut per_label_count: HashMap<String, usize> = HashMap::new();
     let mut top_videos: Vec<(usize, StreamOption)> = Vec::new();
     for (i, v) in video_opts.iter().enumerate() {
-        if v.height <= 1080 && !seen_heights.contains(&v.height) {
-            seen_heights.push(v.height);
-            top_videos.push((i, v.clone()));
-            if top_videos.len() >= 6 {
-                break;
+        if v.height <= 1080 {
+            let count = per_label_count.entry(v.label.clone()).or_insert(0);
+            if *count < 2 {
+                *count += 1;
+                top_videos.push((i, v.clone()));
+                if top_videos.len() >= 10 {
+                    break;
+                }
             }
         }
     }
@@ -4723,6 +4743,12 @@ async fn verify_ytdlp_candidates(
         let vurl = v.url.clone();
         let i = *idx;
         video_set.spawn(async move { (i, verify_stream_url(&http_c, &vurl).await) });
+    }
+    let mut muxed_set = tokio::task::JoinSet::new();
+    for (idx, m) in muxed_opts.iter().enumerate().take(2) {
+        let http_c = http.clone();
+        let murl = m.url.clone();
+        muxed_set.spawn(async move { (idx, verify_stream_url(&http_c, &murl).await) });
     }
 
     let mut audio_ok_indices = Vec::new();
@@ -4744,19 +4770,40 @@ async fn verify_ytdlp_candidates(
     }
     video_ok_indices.sort_unstable();
 
+    let mut muxed_ok_indices = Vec::new();
+    while let Some(res) = muxed_set.join_next().await {
+        if let Ok((idx, true)) = res {
+            muxed_ok_indices.push(idx);
+        }
+    }
+    muxed_ok_indices.sort_unstable();
+    let ok_muxed: Vec<StreamOption> = muxed_ok_indices
+        .into_iter()
+        .filter_map(|idx| muxed_opts.get(idx).cloned())
+        .collect();
+
     if verified_audio.is_some() && !video_ok_indices.is_empty() {
-        let ok_videos: Vec<StreamOption> = video_ok_indices
-            .into_iter()
-            .filter_map(|idx| video_opts.get(idx).cloned())
-            .collect();
+        let mut ok_videos: Vec<StreamOption> = Vec::new();
+        for idx in video_ok_indices {
+            if let Some(opt) = video_opts.get(idx) {
+                if !ok_videos.iter().any(|o| o.label == opt.label) {
+                    ok_videos.push(opt.clone());
+                }
+            }
+        }
+        // Merge verified muxed options for any missing quality tier (e.g. itag 18 360p).
+        for m in &ok_muxed {
+            if !ok_videos.iter().any(|o| o.height == m.height) {
+                ok_videos.push(m.clone());
+            }
+        }
+        ok_videos.sort_by_key(|o| std::cmp::Reverse(o.height));
         if !ok_videos.is_empty() {
             return Some((ok_videos, verified_audio));
         }
     }
-    for m in &muxed_opts {
-        if verify_stream_url(http, &m.url).await {
-            return Some((vec![m.clone()], None));
-        }
+    if allow_muxed_only_fallback && !ok_muxed.is_empty() {
+        return Some((ok_muxed, None));
     }
     None
 }
@@ -4793,9 +4840,14 @@ async fn resolve_via_ytdlp(
     .ok()
     .flatten();
 
+    let mut pass1_muxed_backup = None;
     if let Some(cands) = fast_cands {
-        if let Some(verified) = verify_ytdlp_candidates(http, cands).await {
+        let muxed_only = (Vec::new(), Vec::new(), cands.2.clone());
+        if let Some(verified) = verify_ytdlp_candidates(http, cands, false).await {
             return Some(verified);
+        }
+        if !muxed_only.2.is_empty() {
+            pass1_muxed_backup = Some(muxed_only);
         }
     }
 
@@ -4874,9 +4926,17 @@ async fn resolve_via_ytdlp(
     })
     .await
     .ok()
-    .flatten()?;
+    .flatten();
 
-    verify_ytdlp_candidates(http, parsed_cands).await
+    if let Some(cands) = parsed_cands {
+        if let Some(verified) = verify_ytdlp_candidates(http, cands, true).await {
+            return Some(verified);
+        }
+    }
+    if let Some(backup) = pass1_muxed_backup {
+        return verify_ytdlp_candidates(http, backup, true).await;
+    }
+    None
 }
 
 async fn fetch_json3_captions(
