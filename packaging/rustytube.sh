@@ -354,8 +354,10 @@ do_install_or_update() {
 
   if [[ "${OS}" == "Linux" ]]; then
     url="$(extract_asset_url "${rel_json}" 'rustytube-linux-x86_64\.tar\.gz$')"
-  else
+  elif [[ "${ARCH}" == "arm64" || "${ARCH}" == "aarch64" ]]; then
     url="$(extract_asset_url "${rel_json}" 'rustytube-macos-arm64\.zip$')"
+  else
+    url="$(extract_asset_url "${rel_json}" 'rustytube-macos-x86_64\.zip$')"
   fi
 
   if [[ -z "${url}" ]]; then

@@ -95,13 +95,13 @@ Or download the latest prebuilt binary manually for **Linux**, **Windows**, or *
 </details>
 
 <details>
-<summary><b>macOS (<code>arm64</code> Apple Silicon <code>.zip</code>)</b></summary>
+<summary><b>macOS (<code>arm64</code> Apple Silicon &amp; <code>x86_64</code> Intel <code>.zip</code>)</b></summary>
 <br />
 
-1. Download `rustytube-macos-arm64.zip` from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest) and unzip it.
-2. Run `./install.sh` inside the extracted folder (verifies `libmpv`, clears macOS Gatekeeper quarantine, and installs `RustyTube.app` to `/Applications`):
+1. Download `rustytube-macos-arm64.zip` (Apple Silicon) or `rustytube-macos-x86_64.zip` (Intel) from the [latest release](https://github.com/Hotaro26/rusty-tube/releases/latest) and unzip it.
+2. Run `./install.sh` inside the extracted folder (verifies `libmpv` &amp; `yt-dlp`, clears macOS Gatekeeper quarantine, and installs `RustyTube.app` to `/Applications`):
    ```bash
-   cd rustytube-macos-arm64
+   cd rustytube-macos-*
    ./install.sh
    ```
 3. To uninstall later, run `./uninstall.sh` from the extracted folder.
