@@ -94,7 +94,7 @@ struct PrefetchedHead {
 
 #[derive(Clone)]
 enum HeadEntry {
-    Pending(Arc<tokio::sync::Notify>),
+    Pending(tokio::sync::watch::Receiver<bool>),
     Ready(PrefetchedHead),
 }
 
@@ -131,6 +131,7 @@ impl StreamProxy {
             .pool_max_idle_per_host(8)
             .tcp_nodelay(true)
             .connect_timeout(std::time::Duration::from_secs(12))
+            .read_timeout(std::time::Duration::from_secs(12))
             .build()
             .ok()?;
 
@@ -167,7 +168,7 @@ impl StreamProxy {
         if (!url.starts_with("http://") && !url.starts_with("https://")) || url.contains(".m3u8") {
             return;
         }
-        let notify = {
+        let tx = {
             let Ok(mut hmap) = self.heads.write() else {
                 return;
             };
@@ -180,9 +181,9 @@ impl StreamProxy {
                     hmap.remove(&k);
                 }
             }
-            let notify = Arc::new(tokio::sync::Notify::new());
-            hmap.insert(url.to_string(), HeadEntry::Pending(notify.clone()));
-            notify
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            hmap.insert(url.to_string(), HeadEntry::Pending(rx));
+            tx
         };
 
         let url_owned = url.to_string();
@@ -195,6 +196,7 @@ impl StreamProxy {
                 .get(&url_owned)
                 .header("User-Agent", ua)
                 .header("Range", format!("bytes=0-{}", STREAM_HEAD_BYTES - 1))
+                .timeout(Duration::from_secs(8))
                 .send()
                 .await
             {
@@ -236,7 +238,7 @@ impl StreamProxy {
                     }
                 }
             }
-            notify.notify_waiters();
+            let _ = tx.send(true);
         });
     }
 
@@ -276,7 +278,10 @@ async fn send_upstream_with_retry(
     range: Option<&str>,
 ) -> Option<reqwest::Response> {
     for attempt in 0..2 {
-        let mut req = http.get(url).header("User-Agent", ua);
+        let mut req = http
+            .get(url)
+            .header("User-Agent", ua)
+            .timeout(Duration::from_secs(15));
         if let Some(r) = range {
             req = req.header("Range", r);
         }
@@ -391,13 +396,14 @@ async fn handle_proxy_conn(
     };
 
     let parsed_range = parse_byte_range(range_hdr.as_deref());
-    let pending_notify = match heads.read().ok().and_then(|m| m.get(&real_url).cloned()) {
-        Some(HeadEntry::Pending(n)) => Some(n),
+    let pending_rx = match heads.read().ok().and_then(|m| m.get(&real_url).cloned()) {
+        Some(HeadEntry::Pending(rx)) => Some(rx),
         _ => None,
     };
-    if let Some(notify) = pending_notify {
+    if let Some(mut rx) = pending_rx {
         if !is_head && matches!(parsed_range.or(Some((0, None))), Some((0, _))) {
-            let _ = tokio::time::timeout(Duration::from_millis(400), notify.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(400), rx.wait_for(|&done| done))
+                .await;
         }
     }
     let cached_head = match heads.read().ok().and_then(|m| m.get(&real_url).cloned()) {
@@ -936,6 +942,12 @@ fn run_mpv_worker(
                         pending_audio_url = None;
                         pending_seek_secs = seek_secs;
                         active_seek_target = None;
+                        tracing::info!(
+                            epoch,
+                            has_audio = audio_url.is_some(),
+                            is_live = is_live_stream,
+                            "mpv load requested"
+                        );
                         let ua = user_agent_for_stream_url(&video_url);
                         set_opt(mpv, "user-agent", ua);
                         set_prop_str(mpv, "user-agent", ua);
@@ -1455,5 +1467,93 @@ mod tests {
 
             mpv_destroy(mpv);
         }
+    }
+
+    #[test]
+    fn stream_proxy_serves_pipelined_chunks_and_403_cleanly() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let payload_len = (STREAM_HEAD_BYTES as usize) + (STREAM_CHUNK_BYTES as usize) + 65_536;
+        let payload: Arc<Vec<u8>> = Arc::new((0..payload_len).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_c = running.clone();
+        let payload_c = payload.clone();
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while running_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let data = payload_c.clone();
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.contains("forbidden") {
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+                            let total = data.len();
+                            let spec = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| l.split_once(':'))
+                                .map(|(_, v)| v.trim());
+                            let (s, e) = parse_byte_range(spec).unwrap_or((0, None));
+                            let end = e.unwrap_or((total - 1) as u64).min((total - 1) as u64);
+                            let slice = &data[s as usize..=end as usize];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(slice);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let proxy = StreamProxy::start().expect("proxy start");
+        let ok_url = proxy.register(format!("http://127.0.0.1:{port}/video.mp4"));
+        let bad_url = proxy.register(format!("http://127.0.0.1:{port}/forbidden.mp4"));
+
+        // Allow prewarm to finish, then read full stream via proxy
+        thread::sleep(Duration::from_millis(120));
+        let ok_path = ok_url.rsplit('/').next().unwrap();
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", proxy.port)).unwrap();
+        s.write_all(format!("GET /{ok_path} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr = String::from_utf8_lossy(&raw[..split]);
+        assert!(hdr.contains("206 Partial Content"), "unexpected hdr: {hdr}");
+        assert_eq!(&raw[split + 4..], payload.as_slice());
+
+        let bad_path = bad_url.rsplit('/').next().unwrap();
+        let mut s2 = TcpStream::connect(format!("127.0.0.1:{}", proxy.port)).unwrap();
+        s2.write_all(format!("GET /{bad_path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut raw2 = Vec::new();
+        s2.read_to_end(&mut raw2).unwrap();
+        let hdr2 = String::from_utf8_lossy(&raw2);
+        assert!(hdr2.starts_with("HTTP/1.1 403 Forbidden"), "unexpected 403 hdr: {hdr2}");
+
+        running.store(false, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }

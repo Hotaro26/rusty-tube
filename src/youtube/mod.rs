@@ -242,6 +242,7 @@ pub struct YouTubeService {
     stream_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<StreamOption>, Option<String>)>>>,
     watch_cache: Arc<std::sync::Mutex<HashMap<String, (std::time::Instant, WatchData)>>>,
     last_working_client: Arc<std::sync::Mutex<Option<&'static str>>>,
+    prefetch_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn decode_cached_image_file(
@@ -277,6 +278,8 @@ impl YouTubeService {
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36")
             .pool_max_idle_per_host(16)
             .tcp_nodelay(true)
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .read_timeout(std::time::Duration::from_secs(15))
             .build()
             .context("Failed to create HTTP client")?;
 
@@ -294,7 +297,21 @@ impl YouTubeService {
             stream_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             watch_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_working_client: Arc::new(std::sync::Mutex::new(load_saved_working_client())),
+            prefetch_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    pub fn spawn_prefetch<F>(&self, task: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let sem = self.prefetch_semaphore.clone();
+        self.runtime.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(task).await;
+        });
     }
 
     pub fn clear_stream_cache(&self) {
@@ -1269,15 +1286,22 @@ impl YouTubeService {
                 Err(_) => Self::innertube(&client_lock, &cookie_lock).await?,
             };
             if let Some(cname) = preferred_client {
-                if let Some((_, opts, audio)) =
-                    resolve_single_client_streams(yt.clone(), http.clone(), video_id.clone(), cname)
-                        .await
+                if let Ok(Some((_, opts, audio))) = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    resolve_single_client_streams(yt.clone(), http.clone(), video_id.clone(), cname),
+                )
+                .await
                 {
                     Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
                     return Ok((opts, audio));
                 }
             }
-            let mut player_res = yt.get_video_info(&video_id).await;
+            let mut player_res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                yt.get_video_info(&video_id),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out fetching fast video info"))?;
             if player_res
                 .as_ref()
                 .ok()
@@ -1285,7 +1309,12 @@ impl YouTubeService {
                 .is_none()
             {
                 if let Ok(auth_yt) = Self::innertube(&client_lock, &cookie_lock).await {
-                    if let Ok(auth_p) = auth_yt.get_video_info(&video_id).await {
+                    if let Ok(Ok(auth_p)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        auth_yt.get_video_info(&video_id),
+                    )
+                    .await
+                    {
                         player_res = Ok(auth_p);
                     }
                 }
@@ -1512,22 +1541,54 @@ impl YouTubeService {
             };
 
             let (info_res, anon_info_res, next_res, comments_res) = tokio::join!(
-                yt.get_video_info(&video_id),
+                async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        yt.get_video_info(&video_id),
+                    )
+                    .await
+                    {
+                        Ok(res) => res.map_err(|e| anyhow::anyhow!("{e}")),
+                        Err(_) => Err(anyhow::anyhow!("Timed out fetching video info")),
+                    }
+                },
                 async {
                     if let Some(ay) = &anon_yt_opt {
-                        ay.get_video_info(&video_id).await.ok()
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            ay.get_video_info(&video_id),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
                     } else {
                         None
                     }
                 },
-                yt.get_watch_next(&video_id),
+                async {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        yt.get_watch_next(&video_id),
+                    )
+                    .await
+                    {
+                        Ok(res) => res.map_err(|e| anyhow::anyhow!("{e}")),
+                        Err(_) => Err(anyhow::anyhow!("Timed out fetching watch next")),
+                    }
+                },
                 async {
                     if skip_comments {
                         Err(anyhow::anyhow!("Skipped in Zen Mode"))
                     } else {
-                        yt.get_comments(&video_id)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{e}"))
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            yt.get_comments(&video_id),
+                        )
+                        .await
+                        {
+                            Ok(res) => res.map_err(|e| anyhow::anyhow!("{e}")),
+                            Err(_) => Err(anyhow::anyhow!("Timed out fetching comments")),
+                        }
                     }
                 }
             );
@@ -3676,6 +3737,26 @@ async fn resolve_fallback_streams_async(
     video_id: &str,
     last_working_client: Option<&std::sync::Mutex<Option<&'static str>>>,
 ) -> Option<(Vec<StreamOption>, Option<String>)> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(18),
+        resolve_fallback_streams_inner(anon_lock, http, video_id, last_working_client),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::warn!(video_id = %video_id, "Fallback stream resolution timed out");
+            None
+        }
+    }
+}
+
+async fn resolve_fallback_streams_inner(
+    anon_lock: &RwLock<Option<Arc<Innertube>>>,
+    http: &reqwest::Client,
+    video_id: &str,
+    last_working_client: Option<&std::sync::Mutex<Option<&'static str>>>,
+) -> Option<(Vec<StreamOption>, Option<String>)> {
     let yt = YouTubeService::innertube_anon(anon_lock).await.ok()?;
 
     let preferred_first = last_working_client.and_then(|l| l.lock().ok().and_then(|g| *g));
@@ -3760,6 +3841,7 @@ async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
     http.get(url)
         .header("User-Agent", ua)
         .header("Range", "bytes=0-8191")
+        .timeout(std::time::Duration::from_secs(5))
         .send()
         .await
         .is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT)
@@ -3941,6 +4023,63 @@ pub fn write_temp_ytdlp_cookies() -> TempYtdlpCookies {
     }
 }
 
+fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return None;
+            }
+        }
+    }
+}
+
 async fn resolve_via_ytdlp(
     http: &reqwest::Client,
     video_id: &str,
@@ -3964,7 +4103,9 @@ async fn resolve_via_ytdlp(
                 cmd_j.arg("--cookies").arg(cpath);
             }
             cmd_j.arg(&watch_url);
-            if let Ok(out) = cmd_j.output() {
+            if let Ok(out) = run_command_with_timeout(cmd_j, std::time::Duration::from_secs(12))
+                .ok_or(())
+            {
                 if out.status.success() {
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                         if let Some(formats) = json.get("formats").and_then(|f| f.as_array()) {
@@ -4063,7 +4204,7 @@ async fn resolve_via_ytdlp(
             "-g",
             &watch_url,
         ]);
-        let out = cmd_g.output().ok()?;
+        let out = run_command_with_timeout(cmd_g, std::time::Duration::from_secs(12))?;
         if !out.status.success() {
             return None;
         }

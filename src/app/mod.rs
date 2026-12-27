@@ -3428,7 +3428,6 @@ impl YouTubeApp {
         cx: &mut Context<Self>,
     ) {
         self.record_current_playback_progress(true);
-        self.player.stop();
         self.set_route(Route::Watch(summary.video_id.clone()));
         self.open_video_without_history_push(summary, window, cx);
     }
@@ -3584,12 +3583,12 @@ impl YouTubeApp {
                                 .map(|v| v.video_id.clone())
                             {
                                 let yt_pre = app.yt.clone();
+                                let yt_spawn = app.yt.clone();
                                 let player_pre = app.player.clone();
                                 let pref = app.default_quality_pref.clone();
-                                cx.background_spawn(async move {
+                                yt_spawn.spawn_prefetch(move || {
                                     prefetch_and_prewarm_video(yt_pre, player_pre, pref, next_vid);
-                                })
-                                .detach();
+                                });
                             }
                         }
                         if watch.detail.author_avatar.is_none() {
@@ -3672,6 +3671,7 @@ impl YouTubeApp {
                         }
                     }
                     Err(e) => {
+                        tracing::warn!(video_id = %expected_id, error = %e, "Failed to load watch data");
                         app.watch_error = Some(e.to_string());
                     }
                 }
@@ -4882,14 +4882,14 @@ impl YouTubeApp {
         let yt = self.yt.clone();
         let player = self.player.clone();
         let pref = self.default_quality_pref.clone();
-        self.hover_prefetch_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor()
+        self.hover_prefetch_task = Some(cx.spawn(async move |_, _cx| {
+            _cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
-            cx.background_spawn(async move {
+            let yt_spawn = yt.clone();
+            yt_spawn.spawn_prefetch(move || {
                 prefetch_and_prewarm_video(yt, player, pref, video_id);
-            })
-            .await;
+            });
         }));
     }
 
