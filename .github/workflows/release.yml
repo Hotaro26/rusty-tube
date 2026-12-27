@@ -203,6 +203,13 @@ jobs:
           chmod +x "$STAGE_MAC/install.sh" "$STAGE_MAC/uninstall.sh"
           ditto -c -k --sequesterRsrc --keepParent "$STAGE_MAC" "rustytube-${{ matrix.platform }}.zip"
 
+          DMG_STAGE="dmg-${{ matrix.platform }}"
+          rm -rf "$DMG_STAGE"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$STAGE_MAC/RustyTube.app" "$DMG_STAGE/RustyTube.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "RustyTube" -srcfolder "$DMG_STAGE" -ov -format UDZO "rustytube-${{ matrix.platform }}.dmg"
+
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
@@ -210,6 +217,7 @@ jobs:
           files: |
             rustytube-*.tar.gz
             rustytube-*.zip
+            rustytube-*.dmg
             rustytube_*.deb
           generate_release_notes: true
 
@@ -221,4 +229,5 @@ jobs:
           path: |
             rustytube-*.tar.gz
             rustytube-*.zip
+            rustytube-*.dmg
             rustytube_*.deb
