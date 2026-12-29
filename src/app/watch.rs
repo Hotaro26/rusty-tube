@@ -1756,6 +1756,32 @@ impl YouTubeApp {
                                     cx.notify();
                                 })),
                             )
+                            .child(
+                                settings_toggle_row("ps-loop", "Loop video", self.loop_video, ctrl_fg, ctrl_hover, popup_bg, cx.listener(|this, _, _, cx| {
+                                    let next = !this.loop_video;
+                                    this.loop_video = next;
+                                    save_bool_setting("loop_video", next);
+                                    this.player.set_loop(next);
+                                    if next && this.autoplay_next {
+                                        this.autoplay_next = false;
+                                        save_bool_setting("autoplay_next", false);
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                settings_toggle_row("ps-autoplay", "Autoplay next", self.autoplay_next, ctrl_fg, ctrl_hover, popup_bg, cx.listener(|this, _, _, cx| {
+                                    let next = !this.autoplay_next;
+                                    this.autoplay_next = next;
+                                    save_bool_setting("autoplay_next", next);
+                                    if next && this.loop_video {
+                                        this.loop_video = false;
+                                        save_bool_setting("loop_video", false);
+                                        this.player.set_loop(false);
+                                    }
+                                    cx.notify();
+                                })),
+                            )
                         })
                         .when(tab == PlayerSettingsTab::Quality, |menu| {
                             menu.child(settings_back("Quality", ctrl_fg, ctrl_hover, cx.listener(|this, _, _, cx| {
@@ -4134,6 +4160,59 @@ where
                     Icon::new(LucideIcon::ChevronRight)
                         .size(px(14.))
                         .text_color(muted),
+                ),
+        )
+        .into_any_element()
+}
+
+fn settings_toggle_row<F>(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    fg: Hsla,
+    hover_bg: Hsla,
+    surface_bg: Hsla,
+    on_click: F,
+) -> AnyElement
+where
+    F: Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+{
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_2p5()
+        .py_2()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(on_click)
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(fg)
+                .child(label),
+        )
+        .child(
+            div()
+                .w(px(30.))
+                .h(px(16.))
+                .p(px(2.))
+                .rounded_full()
+                .bg(if enabled { fg } else { fg.opacity(0.24) })
+                .flex()
+                .items_center()
+                .justify_end()
+                .when(!enabled, |s| s.justify_start())
+                .child(
+                    div()
+                        .w(px(12.))
+                        .h(px(12.))
+                        .rounded_full()
+                        .bg(if enabled { surface_bg.opacity(1.0) } else { fg }),
                 ),
         )
         .into_any_element()

@@ -240,6 +240,9 @@ pub struct YouTubeApp {
     pub show_speed_menu: bool,
     pub show_player_settings: bool,
     pub player_settings_tab: PlayerSettingsTab,
+    pub loop_video: bool,
+    pub autoplay_next: bool,
+    last_eof_seq: u64,
     pub selected_quality: String,
     pub default_quality_pref: String,
     pub stream_resolver_mode: StreamResolverMode,
@@ -463,6 +466,12 @@ impl YouTubeApp {
         );
         let saved_volume = load_saved_f32("player_volume", 85.0).clamp(0.0, 100.0);
         let saved_muted = load_saved_bool("player_muted", false);
+        let saved_loop_video = load_saved_bool("loop_video", false);
+        let mut saved_autoplay_next = load_saved_bool("autoplay_next", true);
+        if saved_loop_video && saved_autoplay_next {
+            saved_autoplay_next = false;
+            save_bool_setting("autoplay_next", false);
+        }
         let saved_auto_hide = load_saved_bool("auto_hide_controls", true);
         let saved_auto_hide_delay = load_saved_f32("auto_hide_delay_secs", 2.0).clamp(1.0, 10.0);
         let saved_sub_size = load_saved_f32("subtitle_font_size", 15.0).clamp(12.0, 36.0);
@@ -483,6 +492,7 @@ impl YouTubeApp {
         });
         Self::register_window_close_handler(window, cx);
         let player = Arc::new(MpvPlayer::new_with_volume(saved_volume as f64, saved_muted));
+        player.set_loop(saved_loop_video);
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search RustyTube"));
         let quick_search_input =
@@ -797,6 +807,9 @@ impl YouTubeApp {
             show_speed_menu: false,
             show_player_settings: false,
             player_settings_tab: PlayerSettingsTab::Root,
+            loop_video: saved_loop_video,
+            autoplay_next: saved_autoplay_next,
+            last_eof_seq: 0,
             selected_quality: "Auto".to_string(),
             default_quality_pref: load_saved_string("default_quality_pref", "auto"),
             stream_resolver_mode: StreamResolverMode::from_setting(&load_saved_string(
@@ -1274,6 +1287,27 @@ impl YouTubeApp {
                                     app.fast_stream_started = false;
                                 }
                                 app.trigger_watch_stream_recovery(vid, &snap, cx);
+                            }
+                        }
+
+                        if snap.eof_seq != app.last_eof_seq {
+                            app.last_eof_seq = snap.eof_seq;
+                            if app.autoplay_next
+                                && !app.loop_video
+                                && !app.watch_loading
+                                && snap.error.is_none()
+                            {
+                                let next = if !app.play_next_queue.is_empty() {
+                                    Some(app.play_next_queue.remove(0))
+                                } else {
+                                    app.watch_data
+                                        .as_ref()
+                                        .and_then(|d| d.related_videos.first().cloned())
+                                };
+                                if let Some(next_video) = next {
+                                    app.open_video(next_video, window, cx);
+                                    return;
+                                }
                             }
                         }
 

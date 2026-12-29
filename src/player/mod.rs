@@ -2,7 +2,8 @@ use gpui_kit::RenderImage;
 use smallvec::smallvec;
 use image::{Frame, RgbaImage};
 use libmpv_sys::{
-    mpv_command, mpv_create, mpv_destroy, mpv_end_file_reason_MPV_END_FILE_REASON_ERROR,
+    mpv_command, mpv_create, mpv_destroy, mpv_end_file_reason_MPV_END_FILE_REASON_EOF,
+    mpv_end_file_reason_MPV_END_FILE_REASON_ERROR,
     mpv_error_string, mpv_event_end_file, mpv_event_id_MPV_EVENT_END_FILE,
     mpv_event_id_MPV_EVENT_FILE_LOADED, mpv_event_id_MPV_EVENT_LOG_MESSAGE,
     mpv_event_id_MPV_EVENT_NONE, mpv_event_log_message, mpv_format_MPV_FORMAT_DOUBLE,
@@ -48,6 +49,7 @@ pub struct PlayerSnapshot {
     pub muted: bool,
     pub speed: f64,
     pub error: Option<String>,
+    pub eof_seq: u64,
 }
 
 impl Default for PlayerSnapshot {
@@ -65,6 +67,7 @@ impl Default for PlayerSnapshot {
             muted: false,
             speed: 1.0,
             error: None,
+            eof_seq: 0,
         }
     }
 }
@@ -81,6 +84,7 @@ enum PlayerCommand {
     SetVolume(f64),
     SetMute(bool),
     SetSpeed(f64),
+    SetLoop(bool),
     SetAudioUrl(String),
     Stop,
     Shutdown,
@@ -915,6 +919,10 @@ impl MpvPlayer {
         let _ = self.tx.send(PlayerCommand::SetSpeed(clamped));
     }
 
+    pub fn set_loop(&self, enabled: bool) {
+        let _ = self.tx.send(PlayerCommand::SetLoop(enabled));
+    }
+
     pub fn set_audio_url(&self, url: String) {
         let proxied = self
             .proxy
@@ -1162,6 +1170,9 @@ fn run_mpv_worker(
                     PlayerCommand::SetSpeed(speed) => {
                         set_prop_double(mpv, "speed", speed);
                     }
+                    PlayerCommand::SetLoop(enabled) => {
+                        set_prop_str(mpv, "loop-file", if enabled { "inf" } else { "no" });
+                    }
                     PlayerCommand::SetAudioUrl(url) => {
                         expected_external_audio = true;
                         run_cmd(mpv, &["audio-add", &url, "select"]);
@@ -1231,8 +1242,10 @@ fn run_mpv_worker(
                 } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_END_FILE {
                     file_loaded = false;
                     let mut err_msg: Option<String> = None;
+                    let mut end_reason: Option<i32> = None;
                     if !ev_ref.data.is_null() {
                         let end = &*(ev_ref.data as *const mpv_event_end_file);
+                        end_reason = Some(end.reason);
                         let err_c = mpv_error_string(end.error);
                         let err_str = if err_c.is_null() {
                             "unknown".to_string()
@@ -1250,6 +1263,8 @@ fn run_mpv_worker(
                             g.is_playing = false;
                             if let Some(e) = err_msg {
                                 g.error = Some(e);
+                            } else if end_reason == Some(mpv_end_file_reason_MPV_END_FILE_REASON_EOF as i32) {
+                                g.eof_seq = g.eof_seq.wrapping_add(1);
                             }
                         }
                     }
