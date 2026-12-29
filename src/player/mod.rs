@@ -320,37 +320,86 @@ async fn stream_pipelined_chunks(
     real_url: &str,
     ua: &str,
     first_resp: reqwest::Response,
+    first_start: u64,
     first_end_inclusive: u64,
     total_len: u64,
 ) {
     let mut current_resp = first_resp;
+    let mut current_start = first_start;
+    let mut current_end = first_end_inclusive;
     let mut next_offset = first_end_inclusive.saturating_add(1);
 
     loop {
         let mut next_task = if next_offset < total_len {
-            let chunk_end = (next_offset + STREAM_CHUNK_BYTES - 1).min(total_len - 1);
-            let next_range = format!("bytes={next_offset}-{chunk_end}");
+            let n_start = next_offset;
+            let n_end = (n_start + STREAM_CHUNK_BYTES - 1).min(total_len - 1);
+            let next_range = format!("bytes={n_start}-{n_end}");
             let http_c = http.clone();
             let url_c = real_url.to_string();
             let ua_c = ua.to_string();
-            next_offset = chunk_end + 1;
-            Some(tokio::spawn(async move {
-                send_upstream_with_retry(&http_c, &url_c, &ua_c, Some(&next_range)).await
-            }))
+            next_offset = n_end + 1;
+            Some((
+                n_start,
+                n_end,
+                tokio::spawn(async move {
+                    send_upstream_with_retry(&http_c, &url_c, &ua_c, Some(&next_range)).await
+                }),
+            ))
         } else {
             None
         };
 
-        while let Ok(Some(chunk)) = current_resp.chunk().await {
-            if write_half.write_all(&chunk).await.is_err() {
-                if let Some(t) = next_task.take() {
+        let expected = current_end.saturating_sub(current_start).saturating_add(1);
+        let mut written: u64 = 0;
+
+        'drain: loop {
+            while let Some(chunk_res) = current_resp.chunk().await.transpose() {
+                let Ok(chunk) = chunk_res else {
+                    break;
+                };
+                let remaining = (expected - written) as usize;
+                if remaining == 0 {
+                    break 'drain;
+                }
+                let slice = &chunk[..chunk.len().min(remaining)];
+                if write_half.write_all(slice).await.is_err() {
+                    if let Some((_, _, t)) = next_task.take() {
+                        t.abort();
+                    }
+                    return;
+                }
+                written += slice.len() as u64;
+                if written >= expected {
+                    break 'drain;
+                }
+            }
+            if written >= expected {
+                break;
+            }
+            // Recover exact remaining bytes of the current chunk instead of skipping ahead
+            // to `next_offset`, which would misalign MP4/H.264 NAL framing.
+            let resume_start = current_start + written;
+            let retry_range = format!("bytes={resume_start}-{current_end}");
+            let Some(retry_resp) =
+                send_upstream_with_retry(http, real_url, ua, Some(&retry_range)).await
+            else {
+                if let Some((_, _, t)) = next_task.take() {
+                    t.abort();
+                }
+                return;
+            };
+            if !(retry_resp.status().is_success()
+                || retry_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT)
+            {
+                if let Some((_, _, t)) = next_task.take() {
                     t.abort();
                 }
                 return;
             }
+            current_resp = retry_resp;
         }
 
-        let Some(task) = next_task else {
+        let Some((n_start, n_end, task)) = next_task else {
             break;
         };
         let Ok(Some(next_resp)) = task.await else {
@@ -362,6 +411,8 @@ async fn stream_pipelined_chunks(
             break;
         }
         current_resp = next_resp;
+        current_start = n_start;
+        current_end = n_end;
     }
 }
 
@@ -495,6 +546,7 @@ async fn handle_proxy_conn(
                                     &real_url,
                                     ua,
                                     resp,
+                                    head_len,
                                     first_end,
                                     total,
                                 )
@@ -549,6 +601,7 @@ async fn handle_proxy_conn(
                                     &real_url,
                                     ua,
                                     resp,
+                                    start,
                                     first_end,
                                     total,
                                 )
@@ -664,6 +717,7 @@ async fn handle_proxy_conn(
             &real_url,
             ua,
             resp,
+            req_start,
             first_end,
             target_limit,
         )
@@ -1190,11 +1244,13 @@ fn run_mpv_worker(
                             err_msg = Some(format!("Playback error: {err_str}"));
                         }
                     }
-                    if let Ok(mut g) = snapshot.lock() {
-                        g.is_loading = false;
-                        g.is_playing = false;
-                        if let Some(e) = err_msg {
-                            g.error = Some(e);
+                    if active_epoch == playback_epoch.load(Ordering::Acquire) {
+                        if let Ok(mut g) = snapshot.lock() {
+                            g.is_loading = false;
+                            g.is_playing = false;
+                            if let Some(e) = err_msg {
+                                g.error = Some(e);
+                            }
                         }
                     }
                 } else if ev_ref.event_id == mpv_event_id_MPV_EVENT_LOG_MESSAGE && !ev_ref.data.is_null() {
@@ -1729,6 +1785,82 @@ mod tests {
         s2.read_to_end(&mut raw2).unwrap();
         let hdr2 = String::from_utf8_lossy(&raw2);
         assert!(hdr2.starts_with("HTTP/1.1 403 Forbidden"), "unexpected 403 hdr: {hdr2}");
+
+        running.store(false, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn stream_proxy_recovers_truncated_chunk_without_offset_drift() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let payload_len = (STREAM_CHUNK_BYTES as usize) + 128_000;
+        let payload: Arc<Vec<u8>> = Arc::new((0..payload_len).map(|i| ((i * 7 + 3) % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_c = running.clone();
+        let payload_c = payload.clone();
+        let first_chunk_served = Arc::new(AtomicBool::new(false));
+        let first_chunk_c = first_chunk_served.clone();
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while running_c.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let data = payload_c.clone();
+                        let fc = first_chunk_c.clone();
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 2048];
+                            let n = sock.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let spec = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| l.split_once(':'))
+                                .map(|(_, v)| v.trim());
+                            let (s, e) = parse_byte_range(spec).unwrap_or((0, None));
+                            let total = data.len();
+                            let end = e.unwrap_or((total - 1) as u64).min((total - 1) as u64);
+                            let full_slice = &data[s as usize..=end as usize];
+                            // Truncate body mid-chunk on the very first 0.. request to verify exact resume!
+                            let body_slice = if s == 0 && !fc.swap(true, Ordering::AcqRel) {
+                                &full_slice[..full_slice.len() / 2]
+                            } else {
+                                full_slice
+                            };
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\n",
+                                full_slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(body_slice);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let proxy = StreamProxy::start().expect("proxy start");
+        let id = 77u64;
+        proxy
+            .urls
+            .write()
+            .unwrap()
+            .insert(id, format!("http://127.0.0.1:{port}/video.mp4"));
+
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", proxy.port)).unwrap();
+        s.write_all(format!("GET /{id} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert_eq!(&raw[split + 4..], payload.as_slice());
 
         running.store(false, Ordering::Relaxed);
         let _ = srv.join();

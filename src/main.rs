@@ -124,6 +124,8 @@ impl AssetSource for AppAssets {
             "history-filled.svg" => Some(include_bytes!("../assets/history-filled.svg")),
             "settings-outline.svg" => Some(include_bytes!("../assets/settings-outline.svg")),
             "settings-filled.svg" => Some(include_bytes!("../assets/settings-filled.svg")),
+            "thumbs-up-filled.svg" => Some(include_bytes!("../assets/thumbs-up-filled.svg")),
+            "thumbs-down-filled.svg" => Some(include_bytes!("../assets/thumbs-down-filled.svg")),
             _ => None,
         };
         if let Some(bytes) = embedded {

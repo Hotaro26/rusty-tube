@@ -84,6 +84,12 @@ impl YouTubeApp {
                         .miniplayer_video
                         .as_ref()
                         .and_then(|v| v.view_count.clone()),
+                    published_date: self
+                        .miniplayer_video
+                        .as_ref()
+                        .and_then(|v| v.published_time.clone()),
+                    like_count: None,
+                    like_count_text: None,
                     description: String::new(),
                     duration_seconds: 0,
                     is_live: self
@@ -1980,6 +1986,19 @@ impl YouTubeApp {
             .unwrap_or_else(|| "C".to_string());
         let is_subscribed = self.subscribed_channels.contains(&detail.channel_id);
         let is_liked = self.liked_videos.contains(&detail.video_id);
+        let is_disliked = self.disliked_videos.contains(&detail.video_id);
+        let initial_liked = self
+            .watch_like_baseline
+            .get(&detail.video_id)
+            .copied()
+            .unwrap_or(false);
+        let like_delta = (if is_liked { 1_i64 } else { 0 }) - (if initial_liked { 1_i64 } else { 0 });
+        let displayed_like_count = adjust_compact_like_count(
+            detail.like_count_text.as_deref(),
+            detail.like_count,
+            like_delta,
+            true,
+        );
         let is_saved = self
             .saved_video_playlists
             .get(&detail.video_id)
@@ -2102,43 +2121,111 @@ impl YouTubeApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .id("watch-like")
+                                    .id("watch-like-dislike-pill")
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_1p5()
-                                    .px_4()
                                     .h(px(36.))
                                     .rounded_full()
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .font_medium()
-                                    .when(is_liked, |s| {
-                                        s.bg(cx.theme().foreground)
-                                            .text_color(cx.theme().background)
-                                    })
-                                    .when(!is_liked, |s| {
-                                        s.bg(cx.theme().secondary)
-                                            .text_color(cx.theme().foreground)
-                                            .hover(|h| h.bg(cx.theme().secondary.opacity(0.75)))
-                                    })
-                                    .on_click({
-                                        let vid = video_id.clone();
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.toggle_watch_like(vid.clone(), cx);
-                                        })
-                                    })
-                                    .child({
-                                        let like_pop = pop_icon_scale("watch-like-pop", is_liked, window, cx);
-                                        Icon::new(LucideIcon::ThumbsUp)
-                                            .size(px(16.0 * like_pop))
-                                            .text_color(if is_liked {
-                                                cx.theme().background
-                                            } else {
-                                                cx.theme().foreground
+                                    .bg(cx.theme().secondary)
+                                    .child(
+                                        div()
+                                            .id("watch-like")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .pl_3p5()
+                                            .pr_3()
+                                            .h_full()
+                                            .rounded_l_full()
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .font_medium()
+                                            .when(is_liked, |s| {
+                                                s.bg(cx.theme().foreground.opacity(0.14))
+                                                    .text_color(cx.theme().foreground)
                                             })
-                                    })
-                                    .child(if is_liked { "Liked" } else { "Like" }),
+                                            .when(!is_liked, |s| {
+                                                s.text_color(cx.theme().foreground)
+                                                    .hover(|h| h.bg(cx.theme().foreground.opacity(0.08)))
+                                            })
+                                            .on_click({
+                                                let vid = video_id.clone();
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_watch_like(vid.clone(), cx);
+                                                })
+                                            })
+                                            .child({
+                                                let like_pop =
+                                                    pop_icon_scale("watch-like-pop", is_liked, window, cx);
+                                                let icon_color = if is_liked {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().foreground
+                                                };
+                                                render_thumb_icon(false, is_liked, 16.0 * like_pop, icon_color)
+                                            })
+                                            .when_some(displayed_like_count.clone(), |d, count| {
+                                                d.child(
+                                                    div()
+                                                        .font_semibold()
+                                                        .text_color(if is_liked {
+                                                            cx.theme().primary
+                                                        } else {
+                                                            cx.theme().foreground
+                                                        })
+                                                        .child(count),
+                                                )
+                                            })
+                                            .when(displayed_like_count.is_none(), |d| {
+                                                d.child(if is_liked { "1" } else { "Like" })
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(1.))
+                                            .h(px(18.))
+                                            .bg(cx.theme().border.opacity(0.75)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("watch-dislike")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .pl_3()
+                                            .pr_3p5()
+                                            .h_full()
+                                            .rounded_r_full()
+                                            .cursor_pointer()
+                                            .when(is_disliked, |s| {
+                                                s.bg(cx.theme().foreground.opacity(0.14))
+                                            })
+                                            .when(!is_disliked, |s| {
+                                                s.hover(|h| h.bg(cx.theme().foreground.opacity(0.08)))
+                                            })
+                                            .on_click({
+                                                let vid = video_id.clone();
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_watch_dislike(vid.clone(), cx);
+                                                })
+                                            })
+                                            .child({
+                                                let dislike_pop = pop_icon_scale(
+                                                    "watch-dislike-pop",
+                                                    is_disliked,
+                                                    window,
+                                                    cx,
+                                                );
+                                                let icon_color = if is_disliked {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().foreground
+                                                };
+                                                render_thumb_icon(true, is_disliked, 16.0 * dislike_pop, icon_color)
+                                            }),
+                                    ),
                             )
                             .child({
                                 let save_video_id = detail.video_id.clone();
@@ -2306,6 +2393,15 @@ impl YouTubeApp {
                                                         )
                                                     })
                                                 })
+                                                .when_some(detail.published_date.clone(), |s, date| {
+                                                    s.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(date),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .text_xs()
@@ -2329,6 +2425,9 @@ impl YouTubeApp {
                         })
                         .when(desc_open, |this| {
                             let chapters = parse_video_chapters(&detail.description);
+                            let has_desc_header = (!self.is_zen_views_hidden()
+                                && detail.view_count.is_some())
+                                || detail.published_date.is_some();
                             let desc_body = div()
                                 .flex()
                                 .flex_col()
@@ -2337,6 +2436,37 @@ impl YouTubeApp {
                                 .mt(px(-6.0 + 6.0 * desc_p))
                                 .when(desc_p < 0.99, |d| {
                                     d.max_h(px(1400.0 * desc_p.clamp(0.0, 1.0))).overflow_hidden()
+                                })
+                                .when(has_desc_header, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(!self.is_zen_views_hidden(), |row| {
+                                                row.when_some(detail.view_count.clone(), |row, views| {
+                                                    let formatted = format_compact_views(&views);
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(format!("{formatted} views")),
+                                                    )
+                                                })
+                                            })
+                                            .when_some(detail.published_date.clone(), |row, date| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(cx.theme().foreground)
+                                                        .child(date),
+                                                )
+                                            }),
+                                    )
                                 })
                                 .when(!chapters.is_empty(), |d| {
                                     d.child(
@@ -2808,10 +2938,16 @@ impl YouTubeApp {
                                                                 );
                                                             },
                                                         ))
-                                                        .child(
-                                                            Icon::new(LucideIcon::ThumbsUp)
-                                                                .size(px(13.0 * c_like_pop)),
-                                                        )
+                                                        .child(render_thumb_icon(
+                                                            false,
+                                                            c_liked,
+                                                            13.0 * c_like_pop,
+                                                            if c_liked {
+                                                                cx.theme().primary
+                                                            } else {
+                                                                cx.theme().muted_foreground
+                                                            },
+                                                        ))
                                                         .when_some(
                                                             comment.like_count.clone(),
                                                             |d, likes| d.child(likes),
@@ -3117,10 +3253,16 @@ impl YouTubeApp {
                                                                             );
                                                                         },
                                                                     ))
-                                                                    .child(
-                                                                        Icon::new(LucideIcon::ThumbsUp)
-                                                                            .size(px(12.0 * r_pop)),
-                                                                    )
+                                                                    .child(render_thumb_icon(
+                                                                        false,
+                                                                        r_liked,
+                                                                        12.0 * r_pop,
+                                                                        if r_liked {
+                                                                            cx.theme().primary
+                                                                        } else {
+                                                                            cx.theme().muted_foreground
+                                                                        },
+                                                                    ))
                                                                     .when_some(
                                                                         rep.like_count.clone(),
                                                                         |d, likes| d.child(likes),
@@ -4155,20 +4297,32 @@ pub(crate) fn sponsor_category_meta(category: &str) -> (&'static str, u32) {
     }
 }
 
-pub(crate) fn format_compact_views(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let num_part = lower
-        .strip_suffix("views")
-        .or_else(|| lower.strip_suffix("view"))
-        .unwrap_or(&lower)
-        .trim()
-        .replace([',', ' '], "");
+/// Renders either an outline or solid filled thumb-up/down icon matching Lucide proportions.
+fn render_thumb_icon(is_down: bool, filled: bool, size: f32, color: gpui_kit::Hsla) -> AnyElement {
+    if filled {
+        gpui_kit::svg()
+            .path(if is_down {
+                "thumbs-down-filled.svg"
+            } else {
+                "thumbs-up-filled.svg"
+            })
+            .size(px(size))
+            .text_color(color)
+            .into_any_element()
+    } else {
+        Icon::new(if is_down {
+            LucideIcon::ThumbsDown
+        } else {
+            LucideIcon::ThumbsUp
+        })
+        .size(px(size))
+        .text_color(color)
+        .into_any_element()
+    }
+}
 
-    let Ok(count) = num_part.parse::<u64>() else {
-        return trimmed.to_string();
-    };
-
+/// Formats an unsigned integer count into YouTube-style compact form (e.g. `1.3K`, `28K`, `2.4M`).
+pub(crate) fn format_compact_count(count: u64) -> String {
     let format_unit = |val: f64, suffix: &str| -> String {
         if val >= 10.0 {
             format!("{}{suffix}", val.round() as u64)
@@ -4191,6 +4345,82 @@ pub(crate) fn format_compact_views(raw: &str) -> String {
     } else {
         count.to_string()
     }
+}
+
+/// Adjusts a like count display string by `delta` (`+1` / `-1`) using exact integers when known.
+pub(crate) fn adjust_compact_like_count(
+    raw: Option<&str>,
+    exact: Option<u64>,
+    delta: i64,
+    hide_zero: bool,
+) -> Option<String> {
+    if let Some(n) = exact {
+        let adjusted = (n as i64 + delta).max(0) as u64;
+        return if adjusted == 0 && hide_zero {
+            None
+        } else {
+            Some(format_compact_count(adjusted))
+        };
+    }
+
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        let adjusted = delta.max(0) as u64;
+        return if adjusted == 0 && hide_zero {
+            None
+        } else {
+            Some(format_compact_count(adjusted))
+        };
+    }
+
+    let cleaned = trimmed.replace([',', ' '], "");
+    if cleaned.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(n) = cleaned.parse::<u64>() {
+            let adjusted = (n as i64 + delta).max(0) as u64;
+            return if adjusted == 0 && hide_zero {
+                None
+            } else {
+                Some(format_compact_count(adjusted))
+            };
+        }
+    }
+
+    let upper = cleaned.to_ascii_uppercase();
+    if let Some((num_s, mult)) = upper
+        .strip_suffix('B')
+        .map(|n| (n, 1_000_000_000.0_f64))
+        .or_else(|| upper.strip_suffix('M').map(|n| (n, 1_000_000.0_f64)))
+        .or_else(|| upper.strip_suffix('K').map(|n| (n, 1_000.0_f64)))
+    {
+        if let Ok(val) = num_s.parse::<f64>() {
+            let approx = (val * mult).round() as i64;
+            let adjusted = (approx + delta).max(0) as u64;
+            return if adjusted == 0 && hide_zero {
+                None
+            } else {
+                Some(format_compact_count(adjusted))
+            };
+        }
+    }
+
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn format_compact_views(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let num_part = lower
+        .strip_suffix("views")
+        .or_else(|| lower.strip_suffix("view"))
+        .unwrap_or(&lower)
+        .trim()
+        .replace([',', ' '], "");
+
+    let Ok(count) = num_part.parse::<u64>() else {
+        return trimmed.to_string();
+    };
+
+    format_compact_count(count)
 }
 
 fn trim_url_trailing_punct(raw: &str) -> (&str, &str) {
@@ -4356,7 +4586,10 @@ fn render_player_rich_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_compact_views, format_player_text_markdown, parse_video_chapters};
+    use super::{
+        adjust_compact_like_count, format_compact_views, format_player_text_markdown,
+        parse_video_chapters,
+    };
 
     #[test]
     fn formats_compact_view_counts() {
@@ -4367,6 +4600,17 @@ mod tests {
         assert_eq!(format_compact_views("15400000"), "15M");
         assert_eq!(format_compact_views("2500000000"), "2.5B");
         assert_eq!(format_compact_views("1.4M"), "1.4M");
+    }
+
+    #[test]
+    fn adjusts_like_counts_in_real_time() {
+        assert_eq!(adjust_compact_like_count(None, None, 1, true).as_deref(), Some("1"));
+        assert_eq!(adjust_compact_like_count(Some("1"), None, -1, true), None);
+        assert_eq!(adjust_compact_like_count(Some("14"), None, 1, true).as_deref(), Some("15"));
+        assert_eq!(adjust_compact_like_count(Some("999"), None, 1, true).as_deref(), Some("1K"));
+        assert_eq!(adjust_compact_like_count(Some("28K"), Some(28400), 1, true).as_deref(), Some("28K"));
+        assert_eq!(adjust_compact_like_count(Some("3.6K"), Some(3602), -1, true).as_deref(), Some("3.6K"));
+        assert_eq!(adjust_compact_like_count(Some("1K"), None, -1, true).as_deref(), Some("999"));
     }
 
     #[test]

@@ -213,6 +213,7 @@ pub struct YouTubeApp {
 
     pub watch_data: Option<WatchData>,
     pub watch_loading: bool,
+    watch_request_seq: u64,
     pub watch_error: Option<String>,
     pub up_next_continuation: Option<String>,
     pub up_next_loading_more: bool,
@@ -354,6 +355,8 @@ pub struct YouTubeApp {
     pub show_notifications_menu: bool,
     pub show_logs_sidebar: bool,
     logs_sidebar_last_seq: u64,
+    logs_sidebar_open_settle_frames: u8,
+    logs_sidebar_stick_to_bottom: bool,
     logs_sidebar_poll_task: Option<Task<()>>,
     pub notifications_loading: bool,
     pub unseen_notifications_count: u64,
@@ -365,8 +368,11 @@ pub struct YouTubeApp {
     pub refresh_seen_ids: HashSet<String>,
     pub subscribed_channels: HashSet<String>,
     pub liked_videos: HashSet<String>,
+    pub disliked_videos: HashSet<String>,
+    pub watch_like_baseline: HashMap<String, bool>,
     pub saved_video_playlists: HashMap<String, HashSet<String>>,
     pub pending_watch_sub_status: HashMap<String, bool>,
+    pub pending_watch_status: HashMap<String, crate::youtube::WatchAccountStatus>,
     pub thumbnails: HashMap<String, Arc<RenderImage>>,
     pub thumbnail_colors: HashMap<String, Hsla>,
     pub channel_avatars: HashMap<String, Arc<RenderImage>>,
@@ -764,6 +770,7 @@ impl YouTubeApp {
             search_error: None,
             watch_data: None,
             watch_loading: false,
+            watch_request_seq: 0,
             watch_error: None,
             up_next_continuation: None,
             up_next_loading_more: false,
@@ -925,6 +932,8 @@ impl YouTubeApp {
             show_notifications_menu: false,
             show_logs_sidebar: false,
             logs_sidebar_last_seq: crate::log_sequence(),
+            logs_sidebar_open_settle_frames: 0,
+            logs_sidebar_stick_to_bottom: true,
             logs_sidebar_poll_task: None,
             notifications_loading: false,
             unseen_notifications_count: 0,
@@ -935,8 +944,11 @@ impl YouTubeApp {
             refresh_seen_ids: HashSet::new(),
             subscribed_channels: HashSet::new(),
             liked_videos: HashSet::new(),
+            disliked_videos: HashSet::new(),
+            watch_like_baseline: HashMap::new(),
             saved_video_playlists: HashMap::new(),
             pending_watch_sub_status: HashMap::new(),
+            pending_watch_status: HashMap::new(),
             thumbnails: HashMap::new(),
             thumbnail_colors: HashMap::new(),
             channel_avatars: HashMap::new(),
@@ -1255,9 +1267,9 @@ impl YouTubeApp {
 
                         // If mpv hit a playback error (e.g. HTTP 403 or stale prefetched/fast stream),
                         // recover immediately via fallback InnerTube clients or yt-dlp without waiting
-                        // for comments/captions metadata fetches.
+                        // for comments/captions metadata fetches (both in Watch and active miniplayer).
                         if snap.error.is_some() {
-                            if let Route::Watch(vid) = app.route.clone() {
+                            if let Some(vid) = app.active_watch_video_id().map(str::to_string) {
                                 if app.fast_stream_started {
                                     app.fast_stream_started = false;
                                 }
@@ -1818,6 +1830,8 @@ impl YouTubeApp {
         self.saved_video_playlists.clear();
         self.subscribed_channels.clear();
         self.liked_videos.clear();
+        self.disliked_videos.clear();
+        self.watch_like_baseline.clear();
         self.liked_comments.clear();
         self.login_error = None;
         cx.notify();
@@ -2018,6 +2032,8 @@ impl YouTubeApp {
         self.saved_video_playlists.clear();
         self.subscribed_channels.clear();
         self.liked_videos.clear();
+        self.disliked_videos.clear();
+        self.watch_like_baseline.clear();
         self.liked_comments.clear();
         self.login_error = None;
         cx.notify();
@@ -2398,11 +2414,16 @@ impl YouTubeApp {
                 cx.notify();
             }
             Route::Watch(video_id) => {
-                let already_loaded = self
+                let already_loaded_or_loading = self
                     .watch_data
                     .as_ref()
-                    .is_some_and(|w| w.detail.video_id == video_id);
-                if already_loaded {
+                    .is_some_and(|w| w.detail.video_id == video_id)
+                    || (self.watch_loading
+                        && self
+                            .miniplayer_video
+                            .as_ref()
+                            .is_some_and(|v| v.video_id == video_id));
+                if already_loaded_or_loading {
                     self.miniplayer_active = false;
                     self.miniplayer_drag_offset = None;
                     self.route = Route::Watch(video_id);
@@ -3461,14 +3482,27 @@ impl YouTubeApp {
         .detach();
     }
 
+    pub fn active_watch_video_id(&self) -> Option<&str> {
+        match &self.route {
+            Route::Watch(vid) => Some(vid.as_str()),
+            _ if self.miniplayer_active => {
+                self.miniplayer_video.as_ref().map(|v| v.video_id.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    fn is_active_watch_request(&self, expected_id: &str, expected_seq: u64) -> bool {
+        self.watch_request_seq == expected_seq
+            && self.active_watch_video_id() == Some(expected_id)
+    }
+
     pub fn open_video(
         &mut self,
         summary: VideoSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.record_current_playback_progress(true);
-        self.player.stop();
         self.set_route(Route::Watch(summary.video_id.clone()));
         self.open_video_without_history_push(summary, window, cx);
     }
@@ -3482,6 +3516,8 @@ impl YouTubeApp {
         let video_id = summary.video_id.clone();
         self.record_current_playback_progress(true);
         self.player.stop();
+        self.watch_request_seq = self.watch_request_seq.wrapping_add(1);
+        let req_seq = self.watch_request_seq;
         self.play_next_queue.retain(|v| v.video_id != video_id);
         self.miniplayer_active = false;
         self.miniplayer_drag_offset = None;
@@ -3545,9 +3581,7 @@ impl YouTubeApp {
             .update(cx, |s, cx| s.set_value(SliderValue::Single(0.0), window, cx));
         cx.notify();
 
-        if self.account.is_some() {
-            self.fetch_watch_account_status(video_id.clone(), cx);
-        }
+        self.fetch_watch_account_status(video_id.clone(), cx);
 
         {
             let yt_sb = self.yt.clone();
@@ -3558,7 +3592,7 @@ impl YouTubeApp {
                     .background_spawn(async move { yt_sb.fetch_sponsorblock_segments_blocking(sb_vid) })
                     .await;
                 let _ = this.update(cx, |app, cx| {
-                    if matches!(&app.route, Route::Watch(cur) if *cur == sb_expected) {
+                    if app.is_active_watch_request(&sb_expected, req_seq) {
                         app.sponsor_segments = segments;
                         cx.notify();
                     }
@@ -3576,7 +3610,7 @@ impl YouTubeApp {
                 .background_spawn(async move { yt_fast.load_fast_streams_blocking(fast_vid) })
                 .await;
             this.update(cx, |app, cx| {
-                if !matches!(&app.route, Route::Watch(cur) if *cur == fast_expected)
+                if !app.is_active_watch_request(&fast_expected, req_seq)
                     || app.fast_stream_started
                     || app.watch_data.is_some()
                 {
@@ -3609,7 +3643,7 @@ impl YouTubeApp {
                 .await;
 
             this.update(cx, |app, cx| {
-                if !matches!(&app.route, Route::Watch(cur) if *cur == expected_id) {
+                if !app.is_active_watch_request(&expected_id, req_seq) {
                     return;
                 }
                 app.watch_loading = false;
@@ -3721,6 +3755,9 @@ impl YouTubeApp {
                                     app.subscribed_channels.remove(&watch.detail.channel_id);
                                 }
                             }
+                        }
+                        if let Some(pending_status) = app.pending_watch_status.remove(&watch.detail.video_id) {
+                            Self::apply_watch_status_to_detail(&mut watch, &pending_status);
                         }
                         app.up_next_continuation = watch.up_next_continuation.clone();
                         let is_live = watch.detail.is_live;
@@ -3843,62 +3880,101 @@ impl YouTubeApp {
         save_bool_setting("player_muted", muted);
     }
 
+    fn apply_watch_status_to_detail(
+        watch: &mut crate::youtube::WatchData,
+        status: &crate::youtube::WatchAccountStatus,
+    ) {
+        if status.like_count.is_some() {
+            watch.detail.like_count = status.like_count;
+        }
+        if status.like_count_text.is_some() {
+            watch.detail.like_count_text = status.like_count_text.clone();
+        }
+        if watch.detail.view_count.is_none() && status.view_count_text.is_some() {
+            watch.detail.view_count = status.view_count_text.clone();
+        }
+        if watch.detail.published_date.is_none() && status.published_date.is_some() {
+            watch.detail.published_date = status.published_date.clone();
+        }
+        if !status.chapters.is_empty() {
+            watch.chapters = status.chapters.clone();
+        }
+    }
+
     pub fn fetch_watch_account_status(&mut self, video_id: String, cx: &mut Context<Self>) {
-        if self.account.is_none() || video_id.is_empty() {
+        if video_id.is_empty() {
             return;
         }
         let yt = self.yt.clone();
         let expected_vid = video_id.clone();
+        let is_signed_in = self.account.is_some();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move { yt.fetch_watch_account_status_blocking(video_id) })
                 .await;
             this.update(cx, |app, cx| {
                 if let Ok(status) = res {
-                    if status.is_liked {
-                        app.liked_videos.insert(expected_vid.clone());
-                    } else {
-                        app.liked_videos.remove(&expected_vid);
-                    }
-                    if let Some(watch) = &app.watch_data {
-                        if watch.detail.video_id == expected_vid && !watch.detail.channel_id.is_empty() {
-                            if status.is_subscribed {
-                                app.subscribed_channels.insert(watch.detail.channel_id.clone());
+                    if is_signed_in {
+                        app.watch_like_baseline
+                            .insert(expected_vid.clone(), status.is_liked);
+                        if status.is_liked {
+                            app.liked_videos.insert(expected_vid.clone());
+                        } else {
+                            app.liked_videos.remove(&expected_vid);
+                        }
+                        if status.is_disliked {
+                            app.disliked_videos.insert(expected_vid.clone());
+                        } else {
+                            app.disliked_videos.remove(&expected_vid);
+                        }
+                        if let Some(watch) = &app.watch_data {
+                            if watch.detail.video_id == expected_vid && !watch.detail.channel_id.is_empty() {
+                                if status.is_subscribed {
+                                    app.subscribed_channels.insert(watch.detail.channel_id.clone());
+                                } else {
+                                    app.subscribed_channels.remove(&watch.detail.channel_id);
+                                }
                             } else {
-                                app.subscribed_channels.remove(&watch.detail.channel_id);
+                                app.pending_watch_sub_status
+                                    .insert(expected_vid.clone(), status.is_subscribed);
                             }
                         } else {
                             app.pending_watch_sub_status
                                 .insert(expected_vid.clone(), status.is_subscribed);
-                        }
-                    } else {
-                        app.pending_watch_sub_status
-                            .insert(expected_vid.clone(), status.is_subscribed);
-                        if let Some(h) = app.history.iter().find(|v| v.video_id == expected_vid) {
-                            if let Some(cid) = &h.channel_id {
-                                if status.is_subscribed {
-                                    app.subscribed_channels.insert(cid.clone());
-                                } else {
-                                    app.subscribed_channels.remove(cid);
+                            if let Some(h) = app.history.iter().find(|v| v.video_id == expected_vid) {
+                                if let Some(cid) = &h.channel_id {
+                                    if status.is_subscribed {
+                                        app.subscribed_channels.insert(cid.clone());
+                                    } else {
+                                        app.subscribed_channels.remove(cid);
+                                    }
                                 }
                             }
                         }
+                        let set: HashSet<String> = status.saved_playlist_ids.iter().cloned().collect();
+                        app.saved_video_playlists.insert(expected_vid.clone(), set);
                     }
                     let chapter_thumbs: Vec<String> = status
                         .chapters
                         .iter()
                         .filter_map(|c| c.thumbnail_url.clone())
                         .collect();
-                    if let Some(watch) = &mut app.watch_data {
-                        if watch.detail.video_id == expected_vid && !status.chapters.is_empty() {
-                            watch.chapters = status.chapters;
+                    let applied_to_watch = if let Some(watch) = &mut app.watch_data {
+                        if watch.detail.video_id == expected_vid {
+                            Self::apply_watch_status_to_detail(watch, &status);
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if !applied_to_watch {
+                        app.pending_watch_status.insert(expected_vid, status);
                     }
                     for thumb in chapter_thumbs {
                         app.enqueue_image(thumb, cx);
                     }
-                    let set: HashSet<String> = status.saved_playlist_ids.into_iter().collect();
-                    app.saved_video_playlists.insert(expected_vid, set);
                     cx.notify();
                 }
             })
@@ -4282,6 +4358,32 @@ impl YouTubeApp {
         .detach();
     }
 
+    fn adjust_comment_like_count_in_watch(&mut self, comment_id: &str, delta: i64) {
+        let Some(watch) = &mut self.watch_data else {
+            return;
+        };
+        for c in &mut watch.comments {
+            if c.id == comment_id {
+                c.like_count = watch::adjust_compact_like_count(
+                    c.like_count.as_deref(),
+                    None,
+                    delta,
+                    true,
+                );
+            }
+            for r in &mut c.replies {
+                if r.id == comment_id {
+                    r.like_count = watch::adjust_compact_like_count(
+                        r.like_count.as_deref(),
+                        None,
+                        delta,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn toggle_comment_like(
         &mut self,
         video_id: String,
@@ -4294,11 +4396,13 @@ impl YouTubeApp {
         }
         let was_liked = self.liked_comments.contains(&comment_id);
         let next = !was_liked;
+        let delta = if next { 1 } else { -1 };
         if next {
             self.liked_comments.insert(comment_id.clone());
         } else {
             self.liked_comments.remove(&comment_id);
         }
+        self.adjust_comment_like_count_in_watch(&comment_id, delta);
         cx.notify();
 
         let yt = self.yt.clone();
@@ -4312,8 +4416,9 @@ impl YouTubeApp {
                     if next {
                         app.liked_comments.remove(&cid_err);
                     } else {
-                        app.liked_comments.insert(cid_err);
+                        app.liked_comments.insert(cid_err.clone());
                     }
+                    app.adjust_comment_like_count_in_watch(&cid_err, -delta);
                     app.show_toast(format!("Comment like failed: {e}"), cx);
                     cx.notify();
                 });
@@ -4482,9 +4587,11 @@ impl YouTubeApp {
 
     pub fn toggle_watch_like(&mut self, video_id: String, cx: &mut Context<Self>) {
         let was_liked = self.liked_videos.contains(&video_id);
+        let was_disliked = self.disliked_videos.contains(&video_id);
         let next = !was_liked;
         if next {
             self.liked_videos.insert(video_id.clone());
+            self.disliked_videos.remove(&video_id);
         } else {
             self.liked_videos.remove(&video_id);
         }
@@ -4493,13 +4600,61 @@ impl YouTubeApp {
             return;
         }
         let yt = self.yt.clone();
+        let vid_err = video_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_spawn(async move { yt.set_video_like_blocking(video_id, next) })
                 .await;
             if let Err(e) = res {
                 let _ = this.update(cx, |app, cx| {
+                    if next {
+                        app.liked_videos.remove(&vid_err);
+                    } else {
+                        app.liked_videos.insert(vid_err.clone());
+                    }
+                    if was_disliked {
+                        app.disliked_videos.insert(vid_err);
+                    }
                     app.show_toast(format!("Like sync failed: {e}"), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_watch_dislike(&mut self, video_id: String, cx: &mut Context<Self>) {
+        let was_disliked = self.disliked_videos.contains(&video_id);
+        let was_liked = self.liked_videos.contains(&video_id);
+        let next = !was_disliked;
+        if next {
+            self.disliked_videos.insert(video_id.clone());
+            self.liked_videos.remove(&video_id);
+        } else {
+            self.disliked_videos.remove(&video_id);
+        }
+        cx.notify();
+        if self.account.is_none() || video_id.is_empty() {
+            return;
+        }
+        let yt = self.yt.clone();
+        let vid_err = video_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move { yt.set_video_dislike_blocking(video_id, next) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |app, cx| {
+                    if next {
+                        app.disliked_videos.remove(&vid_err);
+                    } else {
+                        app.disliked_videos.insert(vid_err.clone());
+                    }
+                    if was_liked {
+                        app.liked_videos.insert(vid_err);
+                    }
+                    app.show_toast(format!("Dislike sync failed: {e}"), cx);
+                    cx.notify();
                 });
             }
         })
@@ -4513,7 +4668,7 @@ impl YouTubeApp {
         res: anyhow::Result<(Vec<crate::youtube::StreamOption>, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(&self.route, Route::Watch(cur) if cur == expected_id) {
+        if self.active_watch_video_id() != Some(expected_id) {
             return;
         }
         match res {
@@ -7946,11 +8101,14 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
         self.show_logs_sidebar = next;
         if next {
             self.logs_sidebar_last_seq = crate::log_sequence();
+            // Keep pinning to bottom across the width spring settle frames so opening always starts at latest logs.
+            self.logs_sidebar_open_settle_frames = 2;
+            self.logs_sidebar_stick_to_bottom = true;
             self.logs_sidebar_scroll_handle.scroll_to_bottom();
             self.logs_sidebar_poll_task = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(250))
+                        .timer(Duration::from_millis(120))
                         .await;
                     let keep_going = this
                         .update(cx, |app, cx| {
@@ -7964,7 +8122,11 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     (-app.logs_sidebar_scroll_handle.offset().y).into();
                                 let max_y: f32 =
                                     app.logs_sidebar_scroll_handle.max_offset().y.into();
-                                if offset_y >= (max_y - 48.0).max(0.0) {
+                                if app.logs_sidebar_stick_to_bottom
+                                    || max_y <= 1.0
+                                    || offset_y >= (max_y - 48.0).max(0.0)
+                                {
+                                    app.logs_sidebar_stick_to_bottom = true;
                                     app.logs_sidebar_scroll_handle.scroll_to_bottom();
                                 }
                                 cx.notify();
@@ -7979,13 +8141,14 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
             }));
         } else {
             self.logs_sidebar_poll_task = None;
+            self.logs_sidebar_open_settle_frames = 0;
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
     }
 
     /// Renders the global `Ctrl+L` live logs sidebar drawer with Copy, Save, and Clear controls.
-    fn render_logs_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_logs_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         const LIVE_LOGS_VIEW_LIMIT: usize = 500;
         let win_w: f32 = window.bounds().size.width.into();
         let expanded_w = (win_w - 32.0).clamp(320.0, 500.0);
@@ -8004,6 +8167,17 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
 
         if anim_w < 2.0 {
             return div().into_any_element();
+        }
+
+        if self.show_logs_sidebar && self.logs_sidebar_open_settle_frames > 0 {
+            self.logs_sidebar_scroll_handle.scroll_to_bottom();
+            if (expanded_w - anim_w).abs() < 0.5 {
+                self.logs_sidebar_open_settle_frames =
+                    self.logs_sidebar_open_settle_frames.saturating_sub(1);
+                if self.logs_sidebar_open_settle_frames > 0 {
+                    window.request_animation_frame();
+                }
+            }
         }
 
         let lines = crate::captured_log_lines();
@@ -8188,6 +8362,7 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     .ghost()
                                     .icon(LucideIcon::ChevronDown)
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logs_sidebar_stick_to_bottom = true;
                                         this.logs_sidebar_scroll_handle.scroll_to_bottom();
                                         cx.notify();
                                     })),
@@ -8210,7 +8385,22 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                             .overflow_y_scroll()
                             .p_3()
                             .track_scroll(&self.logs_sidebar_scroll_handle)
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                cx.stop_propagation();
+                                let dy: f32 = ev.delta.pixel_delta(px(16.0)).y.into();
+                                if dy > 0.5 {
+                                    this.logs_sidebar_open_settle_frames = 0;
+                                    this.logs_sidebar_stick_to_bottom = false;
+                                } else if dy < -0.5 {
+                                    let offset_y: f32 =
+                                        (-this.logs_sidebar_scroll_handle.offset().y).into();
+                                    let max_y: f32 =
+                                        this.logs_sidebar_scroll_handle.max_offset().y.into();
+                                    if offset_y >= (max_y - 48.0).max(0.0) {
+                                        this.logs_sidebar_stick_to_bottom = true;
+                                    }
+                                }
+                            }))
                             .when(visible_lines.is_empty(), |list| {
                                 list.child(
                                     div()

@@ -47,6 +47,9 @@ pub struct VideoDetail {
     pub channel_id: String,
     pub author_avatar: Option<String>,
     pub view_count: Option<String>,
+    pub published_date: Option<String>,
+    pub like_count: Option<u64>,
+    pub like_count_text: Option<String>,
     pub description: String,
     pub duration_seconds: u64,
     pub is_live: bool,
@@ -188,6 +191,11 @@ pub struct AccountProfile {
 pub struct WatchAccountStatus {
     pub is_subscribed: bool,
     pub is_liked: bool,
+    pub is_disliked: bool,
+    pub like_count: Option<u64>,
+    pub like_count_text: Option<String>,
+    pub view_count_text: Option<String>,
+    pub published_date: Option<String>,
     pub saved_playlist_ids: Vec<String>,
     pub chapters: Vec<ChapterItem>,
 }
@@ -2547,6 +2555,9 @@ impl YouTubeService {
                     channel_id,
                     author_avatar,
                     view_count,
+                    published_date: None,
+                    like_count: None,
+                    like_count_text: None,
                     description,
                     duration_seconds,
                     is_live,
@@ -3669,30 +3680,35 @@ impl YouTubeService {
         video_id: String,
     ) -> Result<WatchAccountStatus> {
         let client_lock = self.client.clone();
+        let anon_lock = self.anon_client.clone();
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
-            let has_cookie = cookie_lock.read().await.is_some();
-            if !has_cookie {
-                tracing::info!(video_id = %video_id, "fetch_watch_account_status skipped: no cookie");
-                return Err(anyhow::anyhow!("Not signed in"));
-            }
-            let client = Self::innertube(&client_lock, &cookie_lock).await?;
+            let signed_in = cookie_lock.read().await.is_some();
+            let client = if signed_in {
+                Self::innertube(&client_lock, &cookie_lock).await?
+            } else {
+                Self::innertube_anon(&anon_lock).await?
+            };
 
             let next_payload = serde_json::json!({
                 "videoId": video_id,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             });
-            let pl_payload = serde_json::json!({
-                "videoIds": [&video_id],
-            });
-
-            let (next_res, pl_res) = tokio::join!(
-                client.session.post_innertube("/next", next_payload),
-                client
-                    .session
-                    .post_innertube("/playlist/get_add_to_playlist", pl_payload)
-            );
+            let (next_res, pl_res) = if signed_in {
+                let pl_payload = serde_json::json!({
+                    "videoIds": [&video_id],
+                });
+                let (n, p) = tokio::join!(
+                    client.session.post_innertube("/next", next_payload),
+                    client
+                        .session
+                        .post_innertube("/playlist/get_add_to_playlist", pl_payload)
+                );
+                (n, Some(p))
+            } else {
+                (client.session.post_innertube("/next", next_payload).await, None)
+            };
 
             let mut status = WatchAccountStatus::default();
             match next_res {
@@ -3714,6 +3730,7 @@ impl YouTubeService {
                                 http_status = %http_status,
                                 is_liked = status.is_liked,
                                 is_subscribed = status.is_subscribed,
+                                like_count_text = ?status.like_count_text,
                                 has_framework_updates = val.get("frameworkUpdates").is_some(),
                                 "fetch_watch_account_status /next parsed"
                             );
@@ -3723,23 +3740,25 @@ impl YouTubeService {
                 }
                 Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /next request error: {e}"),
             }
-            match pl_res {
-                Ok(resp) => {
-                    let http_status = resp.status();
-                    match resp.json::<serde_json::Value>().await {
-                        Ok(val) => {
-                            extract_saved_playlists(&val, &mut status.saved_playlist_ids);
-                            tracing::info!(
-                                video_id = %video_id,
-                                http_status = %http_status,
-                                saved_count = status.saved_playlist_ids.len(),
-                                "fetch_watch_account_status /playlist/get_add_to_playlist parsed"
-                            );
+            if let Some(pl_res) = pl_res {
+                match pl_res {
+                    Ok(resp) => {
+                        let http_status = resp.status();
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(val) => {
+                                extract_saved_playlists(&val, &mut status.saved_playlist_ids);
+                                tracing::info!(
+                                    video_id = %video_id,
+                                    http_status = %http_status,
+                                    saved_count = status.saved_playlist_ids.len(),
+                                    "fetch_watch_account_status /playlist/get_add_to_playlist parsed"
+                                );
+                            }
+                            Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /playlist json error: {e}"),
                         }
-                        Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /playlist json error: {e}"),
                     }
+                    Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /playlist request error: {e}"),
                 }
-                Err(e) => tracing::warn!(video_id = %video_id, "fetch_watch_account_status /playlist request error: {e}"),
             }
             Ok(status)
         })
@@ -3788,6 +3807,65 @@ impl YouTubeService {
             Ok::<(), anyhow::Error>(())
         })
     }
+
+    pub fn set_video_dislike_blocking(&self, video_id: String, dislike: bool) -> Result<()> {
+        let client_lock = self.client.clone();
+        self.runtime.block_on(async move {
+            let client = client_lock
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Sign in required"))?;
+            if dislike {
+                client.dislike(&video_id).await?;
+            } else {
+                client
+                    .session
+                    .post_innertube(
+                        "/like/removelike",
+                        serde_json::json!({ "target": { "videoId": video_id } }),
+                    )
+                    .await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+    }
+}
+
+fn extract_exact_like_count_from_a11y(a11y: &str) -> Option<u64> {
+    let lower = a11y.to_ascii_lowercase();
+    if lower.contains("no likes") {
+        return Some(0);
+    }
+    let slice = if let Some(rest) = lower.split("along with").nth(1) {
+        rest
+    } else {
+        lower.as_str()
+    };
+    let mut best: Option<String> = None;
+    let mut cur = String::new();
+    for ch in slice.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if ch == ',' && !cur.is_empty() {
+            continue;
+        } else if !cur.is_empty() {
+            best = Some(cur.clone());
+            break;
+        }
+    }
+    if best.is_none() && !cur.is_empty() {
+        best = Some(cur);
+    }
+    best.and_then(|s| s.parse::<u64>().ok())
+}
+
+fn parse_exact_unsigned_digits(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim().replace([',', ' '], "");
+    if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<u64>().ok()
 }
 
 fn extract_watch_account_flags(v: &serde_json::Value, out: &mut WatchAccountStatus) {
@@ -3812,14 +3890,82 @@ fn extract_watch_account_flags(v: &serde_json::Value, out: &mut WatchAccountStat
                     out.is_subscribed = b;
                 }
             }
+            if let Some(vpi) = map.get("videoPrimaryInfoRenderer") {
+                if out.view_count_text.is_none() {
+                    out.view_count_text = vpi
+                        .pointer("/viewCount/videoViewCountRenderer/viewCount/simpleText")
+                        .or_else(|| {
+                            vpi.pointer("/viewCount/videoViewCountRenderer/shortViewCount/simpleText")
+                        })
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+                if out.published_date.is_none() {
+                    out.published_date = vpi
+                        .pointer("/relativeDateText/simpleText")
+                        .or_else(|| vpi.pointer("/dateText/simpleText"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+            if let Some(dh) = map.get("videoDescriptionHeaderRenderer") {
+                if out.published_date.is_none() {
+                    out.published_date = dh
+                        .pointer("/publishDate/simpleText")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+            }
+            if let Some(fr) = map.get("factoidRenderer") {
+                if fr.pointer("/label/simpleText").and_then(|s| s.as_str()) == Some("Likes") {
+                    if let Some(val_txt) = fr
+                        .pointer("/value/simpleText")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Like"))
+                    {
+                        if out.like_count_text.is_none() {
+                            out.like_count_text = Some(val_txt.to_string());
+                        }
+                        if out.like_count.is_none() {
+                            out.like_count = parse_exact_unsigned_digits(val_txt);
+                        }
+                    }
+                }
+            }
             if let Some(like_entity) = map.get("likeStatusEntity") {
-                if like_entity.get("likeStatus").and_then(|s| s.as_str()) == Some("LIKE") {
-                    out.is_liked = true;
+                match like_entity.get("likeStatus").and_then(|s| s.as_str()) {
+                    Some("LIKE") => out.is_liked = true,
+                    Some("DISLIKE") => out.is_disliked = true,
+                    _ => {}
                 }
             }
             if let Some(like_btn) = map.get("likeButtonRenderer") {
-                if like_btn.get("likeStatus").and_then(|s| s.as_str()) == Some("LIKE") {
-                    out.is_liked = true;
+                match like_btn.get("likeStatus").and_then(|s| s.as_str()) {
+                    Some("LIKE") => out.is_liked = true,
+                    Some("DISLIKE") => out.is_disliked = true,
+                    _ => {}
+                }
+                if out.like_count_text.is_none() {
+                    out.like_count_text = like_btn
+                        .pointer("/likeCountText/simpleText")
+                        .or_else(|| like_btn.pointer("/defaultText/simpleText"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Like"));
+                }
+            }
+            if let Some(dislike_vm) = map.get("dislikeButtonViewModel") {
+                if dislike_vm
+                    .pointer("/toggleButtonViewModel/toggleButtonViewModel/isToggled")
+                    .or_else(|| dislike_vm.pointer("/toggleButtonViewModel/isToggled"))
+                    .and_then(|b| b.as_bool())
+                    == Some(true)
+                {
+                    out.is_disliked = true;
                 }
             }
             if let Some(like_vm) = map.get("likeButtonViewModel") {
@@ -3830,15 +3976,45 @@ fn extract_watch_account_flags(v: &serde_json::Value, out: &mut WatchAccountStat
                 {
                     if ls == "LIKE" {
                         out.is_liked = true;
+                    } else if ls == "DISLIKE" {
+                        out.is_disliked = true;
                     }
                 }
                 if like_vm
-                    .get("toggleButtonViewModel")
-                    .and_then(|t| t.get("isToggled"))
+                    .pointer("/toggleButtonViewModel/toggleButtonViewModel/isToggled")
+                    .or_else(|| like_vm.pointer("/toggleButtonViewModel/isToggled"))
                     .and_then(|b| b.as_bool())
                     == Some(true)
                 {
                     out.is_liked = true;
+                }
+                let btn_vm = like_vm
+                    .pointer("/toggleButtonViewModel/toggleButtonViewModel/defaultButtonViewModel/buttonViewModel")
+                    .or_else(|| {
+                        like_vm.pointer("/toggleButtonViewModel/defaultButtonViewModel/buttonViewModel")
+                    })
+                    .or_else(|| {
+                        like_vm.pointer("/toggleButtonViewModel/toggleButtonViewModel/toggledButtonViewModel/buttonViewModel")
+                    });
+                if let Some(btn) = btn_vm {
+                    if let Some(title) = btn
+                        .get("title")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Like"))
+                    {
+                        if out.like_count_text.is_none() {
+                            out.like_count_text = Some(title.to_string());
+                        }
+                        if out.like_count.is_none() {
+                            out.like_count = parse_exact_unsigned_digits(title);
+                        }
+                    }
+                    if out.like_count.is_none() {
+                        if let Some(a11y) = btn.get("accessibilityText").and_then(|s| s.as_str()) {
+                            out.like_count = extract_exact_like_count_from_a11y(a11y);
+                        }
+                    }
                 }
             }
             if let Some(cr) = map.get("chapterRenderer") {
@@ -6014,6 +6190,60 @@ mod tests {
 
         svc.set_stream_resolver_mode(super::StreamResolverMode::YtdlpOnly);
         assert!(svc.is_ytdlp_primary());
+    }
+
+    #[test]
+    fn extracts_watch_like_count_views_and_dislike_state() {
+        let sample = serde_json::json!({
+            "videoPrimaryInfoRenderer": {
+                "viewCount": {
+                    "videoViewCountRenderer": {
+                        "viewCount": { "simpleText": "2,412,000 views" },
+                        "shortViewCount": { "simpleText": "2.4M views" }
+                    }
+                },
+                "relativeDateText": { "simpleText": "10 days ago" },
+                "videoActions": {
+                    "menuRenderer": {
+                        "topLevelButtons": [{
+                            "segmentedLikeDislikeButtonViewModel": {
+                                "likeButtonViewModel": {
+                                    "likeButtonViewModel": {
+                                        "toggleButtonViewModel": {
+                                            "toggleButtonViewModel": {
+                                                "isToggled": false,
+                                                "defaultButtonViewModel": {
+                                                    "buttonViewModel": {
+                                                        "title": "28K",
+                                                        "accessibilityText": "like this video along with 28,402 other people"
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        "likeStatusEntity": { "likeStatus": "DISLIKE" }
+                                    }
+                                },
+                                "dislikeButtonViewModel": {
+                                    "dislikeButtonViewModel": {
+                                        "toggleButtonViewModel": {
+                                            "toggleButtonViewModel": { "isToggled": true }
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let mut status = super::WatchAccountStatus::default();
+        super::extract_watch_account_flags(&sample, &mut status);
+        assert!(!status.is_liked);
+        assert!(status.is_disliked);
+        assert_eq!(status.like_count, Some(28402));
+        assert_eq!(status.like_count_text.as_deref(), Some("28K"));
+        assert_eq!(status.view_count_text.as_deref(), Some("2,412,000 views"));
+        assert_eq!(status.published_date.as_deref(), Some("10 days ago"));
     }
 
     #[test]
