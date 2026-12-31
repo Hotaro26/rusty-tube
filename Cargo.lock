@@ -9674,7 +9674,7 @@ dependencies = [
 
 [[package]]
 name = "youtube-gpui"
-version = "0.1.43"
+version = "0.1.44"
 dependencies = [
  "anyhow",
  "gpui-kit",

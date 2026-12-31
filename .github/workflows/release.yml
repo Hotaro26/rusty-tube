@@ -277,6 +277,7 @@ jobs:
             rustytube-*.dmg
             rustytube-*-setup.exe
             rustytube_*.deb
+          body_path: .github/RELEASE_NOTES.md
           generate_release_notes: true
 
       - name: Upload workflow artifacts (manual dispatch)

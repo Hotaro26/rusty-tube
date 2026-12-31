@@ -412,6 +412,9 @@ pub struct YouTubeApp {
     pub update_error: Option<String>,
     pub show_update_modal: bool,
     pub updating_app: bool,
+    pub update_progress: Option<f32>,
+    pub update_stage_text: Option<String>,
+    pub show_restart_modal: bool,
     pub video_progress: HashMap<String, f64>,
     last_progress_save: std::time::Instant,
     pub sponsorblock_enabled: bool,
@@ -996,6 +999,9 @@ impl YouTubeApp {
             update_error: None,
             show_update_modal: false,
             updating_app: false,
+            update_progress: None,
+            update_stage_text: None,
+            show_restart_modal: false,
             video_progress: load_video_progress(),
             last_progress_save: std::time::Instant::now(),
             sponsorblock_enabled: load_saved_bool("sponsorblock_enabled", true),
@@ -1583,87 +1589,290 @@ impl YouTubeApp {
         #[cfg(not(target_os = "windows"))]
         {
             self.updating_app = true;
-            self.show_toast("Updating RustyTube via update.sh…", cx);
+            self.update_progress = Some(0.05);
+            self.update_stage_text = Some("Preparing update…".to_string());
             cx.notify();
-            let yt = self.yt.clone();
-            cx.spawn(async move |this, cx| {
-                let res: Result<String, String> = cx
-                    .background_spawn(async move {
-                        let script_path = find_local_update_script();
-                        if let Some(path) = script_path {
-                            let out = std::process::Command::new("bash")
-                                .arg(&path)
-                                .output()
-                                .map_err(|e| format!("Failed to run update.sh: {e}"))?;
-                            if out.status.success() {
-                                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-                            }
-                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            return Err(if err.is_empty() {
-                                "update.sh failed".to_string()
-                            } else {
-                                err
-                            });
-                        }
 
-                        // Fallback: download update.sh from main branch and run it
-                        let script_bytes = yt
-                            .runtime()
-                            .block_on(async {
+            let yt = self.yt.clone();
+            let info = self.update_info.clone();
+            let shared_state = std::sync::Arc::new(std::sync::Mutex::new((
+                0.05f32,
+                "Preparing update…".to_string(),
+                None::<Result<(), String>>,
+            )));
+            let bg_state = shared_state.clone();
+
+            cx.background_spawn(async move {
+                let set_progress = |p: f32, msg: String| {
+                    if let Ok(mut g) = bg_state.lock() {
+                        g.0 = p.clamp(0.0, 1.0);
+                        g.1 = msg;
+                    }
+                };
+                let res: Result<(), String> = (|| {
+                    if let Some(ref u) = info {
+                        if let Some(ref dl_url) = u.download_url {
+                            let ver = if u.latest_version.is_empty() {
+                                "latest".to_string()
+                            } else {
+                                format!("v{}", u.latest_version)
+                            };
+                            let asset_name = u
+                                .asset_name
+                                .as_deref()
+                                .unwrap_or(expected_platform_asset_suffix());
+                            let tmp_dir = std::env::temp_dir().join(format!(
+                                "rustytube-update-{}",
+                                std::process::id()
+                            ));
+                            let _ = std::fs::remove_dir_all(&tmp_dir);
+                            std::fs::create_dir_all(&tmp_dir)
+                                .map_err(|e| format!("Failed to create temp dir: {e}"))?;
+                            let archive_path = tmp_dir.join(asset_name);
+
+                            set_progress(0.08, format!("Downloading {ver}…"));
+                            let dl_url_owned = dl_url.clone();
+                            let archive_clone = archive_path.clone();
+                            let ver_clone = ver.clone();
+                            let dl_res: Result<(), String> = yt.runtime().block_on(async {
                                 let client = reqwest::Client::builder()
                                     .user_agent("RustyTube-Updater")
-                                    .timeout(std::time::Duration::from_secs(15))
+                                    .timeout(std::time::Duration::from_secs(180))
                                     .build()
-                                    .map_err(|e| e.to_string())?;
-                                let resp = client
-                                    .get("https://raw.githubusercontent.com/Hotaro26/rusty-tube/main/packaging/linux/update.sh")
+                                    .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+                                let mut resp = client
+                                    .get(&dl_url_owned)
                                     .send()
                                     .await
-                                    .map_err(|e| e.to_string())?;
+                                    .map_err(|e| format!("Download failed: {e}"))?;
                                 if !resp.status().is_success() {
-                                    return Err(format!("HTTP {} fetching update.sh", resp.status()));
+                                    return Err(format!("Download returned HTTP {}", resp.status()));
                                 }
-                                resp.bytes().await.map_err(|e| e.to_string())
-                            })?;
-                        let tmp = std::env::temp_dir().join("rustytube-update.sh");
-                        std::fs::write(&tmp, &script_bytes)
-                            .map_err(|e| format!("Failed to write temp update.sh: {e}"))?;
-                        let out = std::process::Command::new("bash")
-                            .arg(&tmp)
-                            .output()
-                            .map_err(|e| format!("Failed to run update.sh: {e}"))?;
-                        let _ = std::fs::remove_file(&tmp);
-                        if out.status.success() {
-                            Ok(String::from_utf8_lossy(&out.stdout).to_string())
-                        } else {
-                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                            Err(if err.is_empty() {
-                                "update.sh failed".to_string()
-                            } else {
-                                err
-                            })
-                        }
-                    })
-                    .await;
+                                let total = resp.content_length().unwrap_or(0);
+                                let mut file = std::fs::File::create(&archive_clone)
+                                    .map_err(|e| format!("Failed to create archive: {e}"))?;
+                                let mut downloaded: u64 = 0;
+                                while let Some(chunk) = resp
+                                    .chunk()
+                                    .await
+                                    .map_err(|e| format!("Download stream error: {e}"))?
+                                {
+                                    use std::io::Write as _;
+                                    file.write_all(&chunk)
+                                        .map_err(|e| format!("Failed to write archive: {e}"))?;
+                                    downloaded += chunk.len() as u64;
+                                    if total > 0 {
+                                        let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                                        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                                        let tot_mb = total as f64 / (1024.0 * 1024.0);
+                                        set_progress(
+                                            0.10 + frac * 0.75,
+                                            format!("Downloading {ver_clone} ({dl_mb:.1} / {tot_mb:.1} MB)…"),
+                                        );
+                                    } else {
+                                        let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+                                        set_progress(
+                                            0.45,
+                                            format!("Downloading {ver_clone} ({dl_mb:.1} MB)…"),
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            });
+                            if let Err(e) = dl_res {
+                                let _ = std::fs::remove_dir_all(&tmp_dir);
+                                return Err(e);
+                            }
 
-                let _ = this.update(cx, |app, cx| {
-                    app.updating_app = false;
-                    match res {
-                        Ok(_) => {
-                            app.show_update_modal = false;
-                            app.show_toast(
-                                "Updated! Restart RustyTube to launch the new version.",
-                                cx,
-                            );
-                        }
-                        Err(e) => {
-                            app.show_toast(format!("Update failed: {e}"), cx);
+                            set_progress(0.90, format!("Installing {ver}…"));
+                            #[cfg(target_os = "linux")]
+                            {
+                                let tar_out = std::process::Command::new("tar")
+                                    .arg("-xzf")
+                                    .arg(&archive_path)
+                                    .arg("-C")
+                                    .arg(&tmp_dir)
+                                    .output()
+                                    .map_err(|e| format!("Failed to extract archive: {e}"))?;
+                                if !tar_out.status.success() {
+                                    let err = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    return Err(if err.is_empty() {
+                                        "Failed to extract update archive".to_string()
+                                    } else {
+                                        err
+                                    });
+                                }
+                                let stage_dir = std::fs::read_dir(&tmp_dir)
+                                    .ok()
+                                    .and_then(|rd| {
+                                        rd.filter_map(Result::ok)
+                                            .map(|e| e.path())
+                                            .find(|p| {
+                                                p.is_dir()
+                                                    && p.file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .is_some_and(|n| n.starts_with("rustytube-"))
+                                            })
+                                    });
+                                let Some(stage) = stage_dir else {
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    return Err("Extracted archive missing rustytube directory".to_string());
+                                };
+                                let install_sh = stage.join("install.sh");
+                                if !install_sh.exists() {
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    return Err("Extracted archive missing install.sh".to_string());
+                                }
+                                let inst_out = std::process::Command::new("bash")
+                                    .arg(&install_sh)
+                                    .output()
+                                    .map_err(|e| format!("Failed to run install.sh: {e}"))?;
+                                let _ = std::fs::remove_dir_all(&tmp_dir);
+                                if !inst_out.status.success() {
+                                    let err = String::from_utf8_lossy(&inst_out.stderr).trim().to_string();
+                                    return Err(if err.is_empty() {
+                                        "install.sh failed".to_string()
+                                    } else {
+                                        err
+                                    });
+                                }
+                                return Ok(());
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let extract_dir = tmp_dir.join("extracted");
+                                let _ = std::fs::create_dir_all(&extract_dir);
+                                let ditto_out = std::process::Command::new("ditto")
+                                    .args(["-xk"])
+                                    .arg(&archive_path)
+                                    .arg(&extract_dir)
+                                    .output()
+                                    .map_err(|e| format!("Failed to extract archive: {e}"))?;
+                                if !ditto_out.status.success() {
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    return Err("Failed to extract macOS update archive".to_string());
+                                }
+                                let app_src = std::fs::read_dir(&extract_dir)
+                                    .ok()
+                                    .and_then(|rd| {
+                                        rd.filter_map(Result::ok)
+                                            .map(|e| e.path())
+                                            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("RustyTube.app"))
+                                    });
+                                let Some(src_app) = app_src else {
+                                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                                    return Err("Extracted archive missing RustyTube.app".to_string());
+                                };
+                                let target_app = std::path::Path::new("/Applications/RustyTube.app");
+                                let _ = std::fs::remove_dir_all(target_app);
+                                let cp_out = std::process::Command::new("cp")
+                                    .arg("-R")
+                                    .arg(&src_app)
+                                    .arg(target_app)
+                                    .output()
+                                    .map_err(|e| format!("Failed to install RustyTube.app: {e}"))?;
+                                let _ = std::fs::remove_dir_all(&tmp_dir);
+                                if !cp_out.status.success() {
+                                    return Err("Failed to copy RustyTube.app to /Applications".to_string());
+                                }
+                                return Ok(());
+                            }
                         }
                     }
-                    cx.notify();
-                });
+
+                    set_progress(0.45, "Updating via update.sh…".to_string());
+                    if let Some(path) = find_local_update_script() {
+                        let out = std::process::Command::new("bash")
+                            .arg(&path)
+                            .output()
+                            .map_err(|e| format!("Failed to run update.sh: {e}"))?;
+                        if out.status.success() {
+                            return Ok(());
+                        }
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(if err.is_empty() {
+                            "update.sh failed".to_string()
+                        } else {
+                            err
+                        });
+                    }
+                    Err("No download URL or local update.sh available".to_string())
+                })();
+
+                if let Ok(mut g) = bg_state.lock() {
+                    if res.is_ok() {
+                        g.0 = 1.0;
+                        g.1 = "Update installed!".to_string();
+                    }
+                    g.2 = Some(res);
+                }
             })
             .detach();
+
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(80))
+                        .await;
+                    let snapshot = shared_state
+                        .lock()
+                        .map(|g| (g.0, g.1.clone(), g.2.clone()))
+                        .unwrap_or((0.5, "Updating…".to_string(), None));
+                    let finished = snapshot.2.is_some();
+                    let ok = this.update(cx, |app, cx| {
+                        app.update_progress = Some(snapshot.0);
+                        app.update_stage_text = Some(snapshot.1.clone());
+                        if let Some(done) = snapshot.2 {
+                            app.updating_app = false;
+                            match done {
+                                Ok(()) => {
+                                    app.show_update_modal = false;
+                                    app.show_restart_modal = true;
+                                }
+                                Err(e) => {
+                                    app.update_progress = None;
+                                    app.update_stage_text = None;
+                                    app.show_toast(format!("Update failed: {e}"), cx);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if finished || ok.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn restart_app(&mut self, cx: &mut Context<Self>) {
+        self.record_current_playback_progress(true);
+        #[cfg(target_os = "macos")]
+        {
+            let app_bundle = std::path::Path::new("/Applications/RustyTube.app");
+            if app_bundle.exists() {
+                if let Err(e) = std::process::Command::new("open")
+                    .args(["-n", "/Applications/RustyTube.app"])
+                    .spawn()
+                {
+                    self.show_toast(format!("Failed to relaunch RustyTube: {e}"), cx);
+                    return;
+                }
+                cx.quit();
+                return;
+            }
+        }
+        if let Some(exe) = resolve_restart_executable() {
+            if let Err(e) = std::process::Command::new(&exe).spawn() {
+                self.show_toast(format!("Failed to relaunch RustyTube: {e}"), cx);
+                return;
+            }
+            cx.quit();
+        } else {
+            self.show_toast("Could not locate RustyTube executable to restart", cx);
         }
     }
 
@@ -11872,9 +12081,13 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     let app = upd_app.read(cx);
                                     let checking = app.update_checking;
                                     let updating = app.updating_app;
+                                    let progress = app.update_progress.unwrap_or(0.0);
+                                    let stage_text = app.update_stage_text.clone();
                                     let info = app.update_info.clone();
                                     let err = app.update_error.clone();
-                                    let status_text = if checking {
+                                    let status_text = if updating {
+                                        stage_text.unwrap_or_else(|| "Updating RustyTube…".to_string())
+                                    } else if checking {
                                         "Checking GitHub Releases…".to_string()
                                     } else if let Some(ref u) = info {
                                         if u.has_update {
@@ -11900,70 +12113,96 @@ fn sidebar_icon_path(id: &str, active: bool) -> Option<&'static str> {
                                     let run_app = upd_app.clone();
                                     div()
                                         .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
+                                        .flex_col()
+                                        .gap_2()
                                         .w_full()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_medium()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child("Software Update"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(if has_update {
-                                                            cx.theme().primary
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        })
-                                                        .child(status_text),
-                                                ),
-                                        )
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_2()
+                                                .justify_between()
+                                                .gap_3()
+                                                .w_full()
                                                 .child(
-                                                    Button::new("settings-check-update-btn")
-                                                        .rounded_full()
-                                                        .small()
-                                                        .outline()
-                                                        .loading(checking)
-                                                        .label("Check for Updates")
-                                                        .on_click(move |_, _, cx| {
-                                                            check_app.update(cx, |this, cx| {
-                                                                this.check_for_updates(true, cx);
-                                                            });
-                                                        }),
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .text_color(cx.theme().foreground)
+                                                                .child("Software Update"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(if has_update || updating {
+                                                                    cx.theme().primary
+                                                                } else {
+                                                                    cx.theme().muted_foreground
+                                                                })
+                                                                .child(status_text),
+                                                        ),
                                                 )
-                                                .when(has_update, |row| {
-                                                    row.child(
-                                                        Button::new("settings-install-update-btn")
-                                                            .rounded_full()
-                                                            .small()
-                                                            .primary()
-                                                            .loading(updating)
-                                                            .icon(LucideIcon::Download)
-                                                            .label("Update")
-                                                            .on_click(move |_, _, cx| {
-                                                                run_app.update(cx, |this, cx| {
-                                                                    this.run_app_update(cx);
-                                                                });
-                                                            }),
-                                                    )
-                                                }),
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            Button::new("settings-check-update-btn")
+                                                                .rounded_full()
+                                                                .small()
+                                                                .outline()
+                                                                .loading(checking)
+                                                                .label("Check for Updates")
+                                                                .on_click(move |_, _, cx| {
+                                                                    check_app.update(cx, |this, cx| {
+                                                                        if !this.updating_app {
+                                                                            this.check_for_updates(true, cx);
+                                                                        }
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .when(has_update, |row| {
+                                                            row.child(
+                                                                Button::new("settings-install-update-btn")
+                                                                    .rounded_full()
+                                                                    .small()
+                                                                    .primary()
+                                                                    .loading(updating)
+                                                                    .icon(LucideIcon::Download)
+                                                                    .label(if updating { "Updating…" } else { "Update" })
+                                                                    .on_click(move |_, _, cx| {
+                                                                        run_app.update(cx, |this, cx| {
+                                                                            this.run_app_update(cx);
+                                                                        });
+                                                                    }),
+                                                            )
+                                                        }),
+                                                ),
                                         )
+                                        .when(updating, |col| {
+                                            col.child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(6.))
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(cx.theme().muted)
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .rounded_full()
+                                                            .w(gpui_kit::relative(progress.clamp(0.02, 1.0)))
+                                                            .bg(cx.theme().primary),
+                                                    ),
+                                            )
+                                        })
                                 }
                             })),
                     )
@@ -12892,6 +13131,11 @@ impl Render for YouTubeApp {
             .when(self.show_update_modal, |this| {
                 let info = self.update_info.clone();
                 let updating = self.updating_app;
+                let progress = self.update_progress.unwrap_or(0.0);
+                let stage_text = self
+                    .update_stage_text
+                    .clone()
+                    .unwrap_or_else(|| "Updating RustyTube…".to_string());
                 let latest = info
                     .as_ref()
                     .map(|u| u.latest_version.clone())
@@ -12962,9 +13206,53 @@ impl Render for YouTubeApp {
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
-                                            "You are running v{current}. Ready to update {asset} via update.sh."
+                                            "You are running v{current}. Ready to update {asset}."
                                         )),
                                 )
+                                .when(updating, |card| {
+                                    let pct = (progress * 100.0).round() as u32;
+                                    card.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .pt_1()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .text_color(cx.theme().foreground)
+                                                            .font_medium()
+                                                            .child(stage_text.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(format!("{pct}%")),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(7.))
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(cx.theme().muted)
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .rounded_full()
+                                                            .w(gpui_kit::relative(progress.clamp(0.02, 1.0)))
+                                                            .bg(cx.theme().primary),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -12972,17 +13260,19 @@ impl Render for YouTubeApp {
                                         .justify_end()
                                         .gap_2()
                                         .pt_1()
-                                        .child(
-                                            Button::new("update-later-btn")
-                                                .rounded_full()
-                                                .ghost()
-                                                .small()
-                                                .label("Later")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.show_update_modal = false;
-                                                    cx.notify();
-                                                })),
-                                        )
+                                        .when(!updating, |row| {
+                                            row.child(
+                                                Button::new("update-later-btn")
+                                                    .rounded_full()
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Later")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_update_modal = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             Button::new("update-release-btn")
                                                 .rounded_full()
@@ -13003,6 +13293,102 @@ impl Render for YouTubeApp {
                                                 .label(if updating { "Updating…" } else { "Update" })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.run_app_update(cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .when(self.show_restart_modal, |this| {
+                let latest = self
+                    .update_info
+                    .as_ref()
+                    .map(|u| u.latest_version.clone())
+                    .filter(|v| !v.is_empty());
+                let title = match latest {
+                    Some(v) => format!("RustyTube v{v} Installed"),
+                    None => "Update Installed".to_string(),
+                };
+                this.child(
+                    div()
+                        .id("restart-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(0x000000).opacity(0.55))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_restart_modal = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("restart-modal-card")
+                                .w(px(380.))
+                                .p_5()
+                                .rounded(px(16.))
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .shadow_xl()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            Icon::new(LucideIcon::RefreshCw)
+                                                .size(px(18.))
+                                                .text_color(cx.theme().primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_semibold()
+                                                .text_color(cx.theme().foreground)
+                                                .child(title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("The update is complete. Restart RustyTube now to launch the new version?"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_end()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            Button::new("restart-later-btn")
+                                                .rounded_full()
+                                                .ghost()
+                                                .small()
+                                                .label("Later")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_restart_modal = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("restart-now-btn")
+                                                .rounded_full()
+                                                .primary()
+                                                .small()
+                                                .icon(LucideIcon::RefreshCw)
+                                                .label("Restart Now")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.restart_app(cx);
                                                 })),
                                         ),
                                 ),
@@ -14023,6 +14409,29 @@ fn find_local_update_script() -> Option<std::path::PathBuf> {
     let repo_script = std::path::PathBuf::from("packaging/linux/update.sh");
     if repo_script.is_file() {
         return Some(repo_script);
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_restart_executable() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy();
+        if let Some(clean) = s.strip_suffix(" (deleted)") {
+            let p = std::path::PathBuf::from(clean);
+            if p.exists() {
+                return Some(p);
+            }
+        } else if exe.exists() {
+            return Some(exe);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = std::path::PathBuf::from(home).join(".local/bin/youtube-gpui");
+        if local_bin.exists() {
+            return Some(local_bin);
+        }
     }
     None
 }

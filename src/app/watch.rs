@@ -931,20 +931,22 @@ impl YouTubeApp {
                                             .rounded(px(8.))
                                             .when(ui_bg == PlayerUiBg::Glass, |d| {
                                                 d.backdrop_blur(px(18.))
-                                                    .backdrop_saturate(1.4)
-                                                    .bg(popup_bg)
+                                                    .backdrop_saturate(1.35)
+                                                    .bg(Hsla::from(rgb(0x16161a)).opacity(0.28))
                                                     .border_1()
                                                     .border_color(rgb(0xffffff).opacity(0.16))
                                                     .shadow_md()
                                             })
                                             .when(ui_bg == PlayerUiBg::Solid, |d| {
-                                                d.bg(cx.theme().popover)
+                                                d.backdrop_blur(px(14.))
+                                                    .bg(cx.theme().popover.opacity(0.75))
                                                     .border_1()
                                                     .border_color(cx.theme().border)
                                                     .shadow_md()
                                             })
                                             .when(ui_bg == PlayerUiBg::None, |d| {
-                                                d.bg(pill_bg)
+                                                d.backdrop_blur(px(14.))
+                                                    .bg(Hsla::from(rgb(0x16161a)).opacity(0.32))
                                             })
                                             .text_xs()
                                             .font_semibold()
@@ -992,7 +994,9 @@ impl YouTubeApp {
                                     .h(px(if self.is_seeking { 9.0 } else { seek_h }))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .bg(rgb(0xffffff).opacity(0.24))
+                                    .backdrop_blur(px(16.))
+                                    .backdrop_saturate(1.35)
+                                    .bg(rgb(0xffffff).opacity(0.16))
                                     .child(
                                         div()
                                             .absolute()
@@ -1001,7 +1005,7 @@ impl YouTubeApp {
                                             .h_full()
                                             .rounded_full()
                                             .w(gpui_kit::relative(buffered_progress))
-                                            .bg(rgb(0xffffff).opacity(0.32)),
+                                            .bg(rgb(0xffffff).opacity(0.26)),
                                     )
                                     .child(
                                         div()
