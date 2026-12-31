@@ -3179,17 +3179,21 @@ impl YouTubeService {
         let cookie_lock = self.cookie.clone();
         self.runtime.block_on(async move {
             let yt = Self::innertube(&client_lock, &cookie_lock).await?;
-            let next = innertube_rs::endpoints::next::get_watch_next(
-                &yt.session,
-                &video_id,
-                None,
-                None,
-                Some(token.as_str()),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to fetch more Up Next videos: {e}"))?;
-            let videos = map_and_dedupe_related_videos(next.related_videos, &video_id);
-            Ok((videos, next.continuation_token))
+            let payload = serde_json::json!({
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "continuation": token,
+            });
+            let resp = yt
+                .session
+                .post_innertube("/next", payload)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to fetch more Up Next videos: {e}"))?;
+            let raw: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to parse Up Next continuation JSON: {e}"))?;
+            Ok(parse_up_next_continuation_json(&video_id, &raw))
         })
     }
 
@@ -5938,6 +5942,113 @@ pub(crate) fn extract_reply_continuation_from_next_json(
     first_token
 }
 
+fn parse_up_next_continuation_json(
+    video_id: &str,
+    raw: &serde_json::Value,
+) -> (Vec<VideoSummary>, Option<String>) {
+    use innertube_rs::NodeListExt as _;
+    if raw.get("contents").is_some() {
+        if let Ok(next) = innertube_rs::endpoints::next::parse_watch_next_response(video_id, raw) {
+            let videos = map_and_dedupe_related_videos(next.related_videos, video_id);
+            return (videos, next.continuation_token);
+        }
+    }
+
+    let mut videos = Vec::new();
+    let mut seen = HashSet::new();
+    let mut next_token = None;
+    if let Some(endpoints) = raw
+        .get("onResponseReceivedEndpoints")
+        .and_then(|e| e.as_array())
+    {
+        for ep in endpoints {
+            let items_val = ep
+                .pointer("/appendContinuationItemsAction/continuationItems")
+                .or_else(|| ep.pointer("/reloadContinuationItemsCommand/continuationItems"));
+            let Some(items_val) = items_val else {
+                continue;
+            };
+            let parsed_tree = innertube_rs::parser::Parser::parse_tree(items_val);
+            for node in &parsed_tree {
+                match node {
+                    innertube_rs::parser::YTNode::Video(v) => {
+                        if v.id.is_empty() || v.id == video_id || !seen.insert(v.id.clone()) {
+                            continue;
+                        }
+                        videos.push(VideoSummary {
+                            video_id: v.id.clone(),
+                            title: v.title.clone(),
+                            author: v.author.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                            channel_id: v.author.as_ref().and_then(|a| a.id.clone()),
+                            duration: v.duration.clone(),
+                            view_count: v.view_count.clone(),
+                            published_time: v.published_time.clone(),
+                            thumbnail_url: v
+                                .thumbnails
+                                .thumbnails
+                                .last()
+                                .or_else(|| v.thumbnails.thumbnails.first())
+                                .map(|t| normalize_url(&t.url)),
+                            avatar_url: v
+                                .author
+                                .as_ref()
+                                .and_then(|a| a.avatar_url().map(normalize_url)),
+                            is_live: v.is_live,
+                        });
+                    }
+                    innertube_rs::parser::YTNode::CompactVideo(cv) => {
+                        let Some(vid) = cv.video_id.as_ref().filter(|id| !id.is_empty()) else {
+                            continue;
+                        };
+                        if vid == video_id || !seen.insert(vid.clone()) {
+                            continue;
+                        }
+                        let author = cv
+                            .short_byline_text
+                            .clone()
+                            .or_else(|| cv.long_byline_text.clone())
+                            .unwrap_or_default();
+                        let channel_id = cv
+                            .author
+                            .as_ref()
+                            .and_then(|a| {
+                                a.pointer("/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                            })
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string);
+                        let thumbnail_url = cv.thumbnails.as_ref().and_then(|ts| {
+                            ts.thumbnails
+                                .last()
+                                .or_else(|| ts.thumbnails.first())
+                                .map(|t| normalize_url(&t.url))
+                        });
+                        videos.push(VideoSummary {
+                            video_id: vid.clone(),
+                            title: cv.title.clone().unwrap_or_default(),
+                            author,
+                            channel_id,
+                            duration: cv.length_text.clone(),
+                            view_count: cv
+                                .short_view_count
+                                .clone()
+                                .or_else(|| cv.view_count.clone()),
+                            published_time: cv.published.clone(),
+                            thumbnail_url,
+                            avatar_url: None,
+                            is_live: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if next_token.is_none() {
+                next_token = parsed_tree.find_continuation_token();
+            }
+        }
+    }
+    (videos, next_token)
+}
+
 fn map_and_dedupe_related_videos(
     related: Vec<innertube_rs::models::next::RelatedVideo>,
     current_video_id: &str,
@@ -6295,6 +6406,52 @@ mod tests {
             sd_only[0].clone(),
         ];
         assert!(super::has_hd_streams(&with_hd));
+    }
+
+    #[test]
+    fn parses_up_next_continuation_append_items() {
+        let sample = serde_json::json!({
+            "onResponseReceivedEndpoints": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {
+                            "compactVideoRenderer": {
+                                "videoId": "next_vid_123",
+                                "title": { "simpleText": "Next Up Video" },
+                                "shortBylineText": {
+                                    "runs": [{
+                                        "text": "Test Channel",
+                                        "navigationEndpoint": {
+                                            "browseEndpoint": { "browseId": "UC123" }
+                                        }
+                                    }]
+                                },
+                                "lengthText": { "simpleText": "5:10" },
+                                "shortViewCountText": { "simpleText": "12K views" },
+                                "publishedTimeText": { "simpleText": "2 days ago" },
+                                "thumbnail": {
+                                    "thumbnails": [{ "url": "https://i.ytimg.com/vi/next_vid_123/hqdefault.jpg", "width": 480, "height": 360 }]
+                                }
+                            }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": {
+                                        "token": "NEXT_CONT_TOKEN_2"
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let (videos, token) = super::parse_up_next_continuation_json("curr_vid", &sample);
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].video_id, "next_vid_123");
+        assert_eq!(videos[0].title, "Next Up Video");
+        assert_eq!(token.as_deref(), Some("NEXT_CONT_TOKEN_2"));
     }
 
     #[test]

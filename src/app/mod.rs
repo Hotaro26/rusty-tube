@@ -3535,11 +3535,18 @@ impl YouTubeApp {
         if self.watch_loading || self.up_next_loading_more || self.is_zen_up_next_hidden() {
             return;
         }
+        let Some(token) = self
+            .up_next_continuation
+            .as_ref()
+            .filter(|t| !t.trim().is_empty())
+            .cloned()
+        else {
+            return;
+        };
         let Some(watch) = &self.watch_data else {
             return;
         };
         let vid = watch.detail.video_id.clone();
-        let token = self.up_next_continuation.clone();
         self.up_next_loading_more = true;
         cx.notify();
 
@@ -3547,7 +3554,7 @@ impl YouTubeApp {
         let expected_vid = vid.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
-                .background_spawn(async move { yt.fetch_up_next_more_blocking(vid, token) })
+                .background_spawn(async move { yt.fetch_up_next_more_blocking(vid, Some(token)) })
                 .await;
 
             this.update(cx, |app, cx| {

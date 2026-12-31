@@ -273,7 +273,11 @@ impl YouTubeApp {
 
         let (stacked, up_next_col_w, player_w, player_height) = self.watch_layout_metrics(window);
 
-        if !self.watch_loading && !self.up_next_loading_more && !self.is_zen_up_next_hidden() {
+        if !self.watch_loading
+            && !self.up_next_loading_more
+            && self.up_next_continuation.is_some()
+            && !self.is_zen_up_next_hidden()
+        {
             let handle = if stacked {
                 &self.watch_left_scroll_handle
             } else {
