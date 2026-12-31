@@ -1581,8 +1581,10 @@ impl YouTubeService {
                 )
                 .await
                 {
-                    Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
-                    return Ok((opts, audio));
+                    if has_hd_streams(&opts) {
+                        Self::put_cached_streams(&stream_cache, video_id, &opts, &audio);
+                        return Ok((opts, audio));
+                    }
                 }
             }
             if let Some((fb_opts, fb_audio)) = resolve_fallback_streams_async(
@@ -4324,9 +4326,17 @@ fn working_client_cache_path() -> std::path::PathBuf {
     crate::auth::config_dir().join("working_client.txt")
 }
 
+fn has_hd_streams(opts: &[StreamOption]) -> bool {
+    opts.iter().any(|o| o.height > 360)
+}
+
 fn load_saved_working_client() -> Option<&'static str> {
     let raw = std::fs::read_to_string(working_client_cache_path()).ok()?;
-    client_name_to_static(&raw)
+    let client = client_name_to_static(&raw)?;
+    if client == "MWEB" {
+        return None;
+    }
+    Some(client)
 }
 
 fn save_working_client(lock: &std::sync::Mutex<Option<&'static str>>, winner: &'static str) {
@@ -4412,38 +4422,57 @@ async fn resolve_fallback_streams_inner(
     }
 
     // Track Wave 1 InnerTube tasks vs yt-dlp so Wave 2 starts immediately if Wave 1 clients fail
-    // instead of blocking behind yt-dlp.
+    // instead of blocking behind yt-dlp. Never abort HD-capable clients/yt-dlp for an SD-only
+    // (<=360p) result such as MWEB muxed fallback.
     let mut wave1_innertube_left = wave1.len();
     let mut wave2_spawned = false;
-    while let Some(joined) = set.join_next().await {
-        if let Ok(Some((winner, opts, audio))) = joined {
-            set.abort_all();
-            if winner != "YTDLP" {
-                if let Some(lock) = last_working_client {
-                    save_working_client(lock, winner);
-                }
+    let mut sd_backup: Option<(Vec<StreamOption>, Option<String>)> = None;
+    let deadline = tokio::time::sleep(std::time::Duration::from_millis(14_500));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                set.abort_all();
+                return sd_backup;
             }
-            return Some((opts, audio));
-        }
-        if wave1_innertube_left > 0 {
-            wave1_innertube_left -= 1;
-            if wave1_innertube_left == 0 && !wave2_spawned {
-                wave2_spawned = true;
-                for client_name in ["ANDROID", "MWEB"] {
-                    if !wave1.contains(&client_name) {
-                        let yt_c = yt.clone();
-                        let http_c = http.clone();
-                        let vid_c = video_id.to_string();
-                        set.spawn(async move {
-                            resolve_single_client_streams(yt_c, http_c, vid_c, client_name).await
-                        });
+            joined = set.join_next() => {
+                let Some(joined) = joined else {
+                    return sd_backup;
+                };
+                if let Ok(Some((winner, opts, audio))) = joined {
+                    if has_hd_streams(&opts) {
+                        set.abort_all();
+                        if winner != "YTDLP" {
+                            if let Some(lock) = last_working_client {
+                                save_working_client(lock, winner);
+                            }
+                        }
+                        return Some((opts, audio));
+                    }
+                    if sd_backup.is_none() {
+                        sd_backup = Some((opts, audio));
+                    }
+                }
+                if wave1_innertube_left > 0 {
+                    wave1_innertube_left -= 1;
+                    if wave1_innertube_left == 0 && !wave2_spawned {
+                        wave2_spawned = true;
+                        for client_name in ["ANDROID", "MWEB"] {
+                            if !wave1.contains(&client_name) {
+                                let yt_c = yt.clone();
+                                let http_c = http.clone();
+                                let vid_c = video_id.to_string();
+                                set.spawn(async move {
+                                    resolve_single_client_streams(yt_c, http_c, vid_c, client_name).await
+                                });
+                            }
+                        }
                     }
                 }
             }
         }
     }
-
-    None
 }
 
 async fn verify_stream_url(http: &reqwest::Client, url: &str) -> bool {
@@ -6244,6 +6273,28 @@ mod tests {
         assert_eq!(status.like_count_text.as_deref(), Some("28K"));
         assert_eq!(status.view_count_text.as_deref(), Some("2,412,000 views"));
         assert_eq!(status.published_date.as_deref(), Some("10 days ago"));
+    }
+
+    #[test]
+    fn has_hd_streams_detects_hd_above_360p() {
+        let sd_only = vec![super::StreamOption {
+            label: "360p".to_string(),
+            url: "https://example.com/360".to_string(),
+            height: 360,
+            is_muxed: true,
+        }];
+        assert!(!super::has_hd_streams(&sd_only));
+
+        let with_hd = vec![
+            super::StreamOption {
+                label: "720p".to_string(),
+                url: "https://example.com/720".to_string(),
+                height: 720,
+                is_muxed: false,
+            },
+            sd_only[0].clone(),
+        ];
+        assert!(super::has_hd_streams(&with_hd));
     }
 
     #[test]
