@@ -14413,7 +14413,6 @@ fn find_local_update_script() -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg(not(target_os = "windows"))]
 fn resolve_restart_executable() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let s = exe.to_string_lossy();
